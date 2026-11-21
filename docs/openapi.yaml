@@ -1,0 +1,33 @@
+openapi: 3.0.3
+info:
+  title: Toi Yêu Yuriiiii Online Judge (TYYOJ) API
+  version: 0.1.0
+  description: Official REST API for TYYOJ online judge platform.
+servers:
+  - url: http://localhost:80/api
+    description: Dev Port 80 Localhost
+paths:
+  /v2/users:
+    get:
+      summary: List users
+      responses:
+        '200':
+          description: A list of users
+  /v2/problems:
+    get:
+      summary: List problems
+      responses:
+        '200':
+          description: A list of problems
+  /v2/contests:
+    get:
+      summary: List contests
+      responses:
+        '200':
+          description: A list of contests
+  /v2/submissions:
+    get:
+      summary: List submissions
+      responses:
+        '200':
+          description: A list of submissions

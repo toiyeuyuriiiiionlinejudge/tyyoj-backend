@@ -1,0 +1,74 @@
+
+# ==========================================
+# MANDATORY AI IGNORE BLOCK
+# ==========================================
+AI_REQUIREMENTS.md.local
+AI_NOTES.md
+AI_SCRATCH.md
+.ai/
+.ai-cache/
+.claude/
+.cursor/
+.cursorrules
+.aider*
+.continue/
+.copilot/
+.copilot-instructions.md
+.gemini/
+.windsurf/
+.windsurfrules
+.codeium/
+.clinerules
+.roorules
+.rules
+.llm/
+.anthropic/
+.ollama/
+.llm-cache/
+prompt_history/
+*.prompt.md
+CLAUDE.md
+AGENTS.md
+GEMINI.md
+PROMPT.md
+PROMPTS.md
+
+# ==========================================
+# OS & EDITOR
+# ==========================================
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.idea/
+.vscode/
+*.sublime-project
+*.sublime-workspace
+
+# ==========================================
+# SECRETS & ENVIRONMENT
+# ==========================================
+.env
+.env.*.local
+*.pem
+*.key
+
+# ==========================================
+# LOGS
+# ==========================================
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+
+# ==========================================
+# RUST BUILD ARTIFACTS
+# ==========================================
+/target/
+**/*.rs.bk
+Cargo.lock.bak
+
