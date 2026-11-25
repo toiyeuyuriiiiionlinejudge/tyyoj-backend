@@ -1,0 +1,3772 @@
+use super::problem_meta::{
+    can_user_edit_problem, can_user_view_problem, create_full_problem, fetch_problem_roles,
+    is_user_banned_from_problem, update_full_problem, FullProblemPayload,
+};
+use crate::permissions::{AuthUser, OptionalAuthUser};
+use axum::{
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::{delete, get, post, put},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgPool, Row};
+use tyyoj_shared::rating::{calculate_ratings, ParticipantRating};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PaginationQuery {
+    pub page: Option<i64>,
+    pub limit: Option<i64>,
+    pub problem: Option<String>,
+    pub user: Option<String>,
+    pub language: Option<String>,
+    pub lang: Option<String>,
+    pub verdict: Option<String>,
+    pub search: Option<String>,
+    pub order_by: Option<String>,
+    pub difficulty: Option<i16>,
+    pub problem_type: Option<String>,
+    pub problem_group: Option<String>,
+    pub tag: Option<String>,
+}
+
+pub fn resolve_lang(
+    requested_lang: Option<&str>,
+    auth: &OptionalAuthUser,
+    headers: &HeaderMap,
+) -> String {
+    if let Some(l) = requested_lang {
+        let l_clean = l.trim().to_lowercase();
+        if l_clean == "vi" || l_clean == "en" {
+            return l_clean;
+        }
+    }
+
+    if let Some(accept) = headers.get(header::ACCEPT_LANGUAGE) {
+        if let Ok(accept_str) = accept.to_str() {
+            let lower = accept_str.to_lowercase();
+            if lower.starts_with("en") {
+                return "en".to_string();
+            } else if lower.starts_with("vi") {
+                return "vi".to_string();
+            }
+        }
+    }
+
+    "vi".to_string()
+}
+
+pub fn escape_like_pattern(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() * 2);
+    for c in term.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '%' => out.push_str("\\%"),
+            '_' => out.push_str("\\_"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProblemSortOrder {
+    CodeAsc,
+    CodeDesc,
+    NameAsc,
+    NameDesc,
+    PointsAsc,
+    PointsDesc,
+    DifficultyAsc,
+    DifficultyDesc,
+}
+
+impl ProblemSortOrder {
+    pub fn parse(s: Option<&str>) -> Result<Self, &'static str> {
+        match s.map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            None | Some("code_asc") | Some("code") => Ok(ProblemSortOrder::CodeAsc),
+            Some("code_desc") => Ok(ProblemSortOrder::CodeDesc),
+            Some("name_asc") | Some("name") => Ok(ProblemSortOrder::NameAsc),
+            Some("name_desc") => Ok(ProblemSortOrder::NameDesc),
+            Some("points_asc") | Some("points") => Ok(ProblemSortOrder::PointsAsc),
+            Some("points_desc") => Ok(ProblemSortOrder::PointsDesc),
+            Some("difficulty_asc") | Some("difficulty") => Ok(ProblemSortOrder::DifficultyAsc),
+            Some("difficulty_desc") => Ok(ProblemSortOrder::DifficultyDesc),
+            _ => Err("Invalid sort parameter. Allowed values: code_asc, code_desc, name_asc, name_desc, points_asc, points_desc, difficulty_asc, difficulty_desc"),
+        }
+    }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            ProblemSortOrder::CodeAsc => "code_asc",
+            ProblemSortOrder::CodeDesc => "code_desc",
+            ProblemSortOrder::NameAsc => "name_asc",
+            ProblemSortOrder::NameDesc => "name_desc",
+            ProblemSortOrder::PointsAsc => "points_asc",
+            ProblemSortOrder::PointsDesc => "points_desc",
+            ProblemSortOrder::DifficultyAsc => "difficulty_asc",
+            ProblemSortOrder::DifficultyDesc => "difficulty_desc",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserSortOrder {
+    PointsDesc,
+    PointsAsc,
+    RatingDesc,
+    RatingAsc,
+    UsernameAsc,
+    UsernameDesc,
+}
+
+impl UserSortOrder {
+    pub fn parse(s: Option<&str>) -> Result<Self, &'static str> {
+        match s.map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            None | Some("points_desc") | Some("points") => Ok(UserSortOrder::PointsDesc),
+            Some("points_asc") => Ok(UserSortOrder::PointsAsc),
+            Some("rating_desc") | Some("rating") => Ok(UserSortOrder::RatingDesc),
+            Some("rating_asc") => Ok(UserSortOrder::RatingAsc),
+            Some("username_asc") | Some("username") => Ok(UserSortOrder::UsernameAsc),
+            Some("username_desc") => Ok(UserSortOrder::UsernameDesc),
+            _ => Err("Invalid sort parameter. Allowed values: points_desc, points_asc, rating_desc, rating_asc, username_asc, username_desc"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmissionSortOrder {
+    IdDesc,
+    IdAsc,
+    TimeDesc,
+    MemoryDesc,
+}
+
+impl SubmissionSortOrder {
+    pub fn parse(s: Option<&str>) -> Result<Self, &'static str> {
+        match s.map(|v| v.trim()).filter(|v| !v.is_empty()) {
+            None | Some("id_desc") | Some("id") => Ok(SubmissionSortOrder::IdDesc),
+            Some("id_asc") => Ok(SubmissionSortOrder::IdAsc),
+            Some("time_desc") | Some("time") => Ok(SubmissionSortOrder::TimeDesc),
+            Some("memory_desc") | Some("memory") => Ok(SubmissionSortOrder::MemoryDesc),
+            _ => Err("Invalid sort parameter. Allowed values: id_desc, id_asc, time_desc, memory_desc"),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SubmitPayload {
+    pub problem_code: String,
+    pub language: String,
+    pub source_code: String,
+    pub contest_id: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ContestRegisterPayload {
+    pub access_code: Option<String>,
+    pub is_virtual: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateOrgPayload {
+    pub slug: String,
+    pub name: String,
+    pub about: Option<String>,
+    pub access_code: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct JoinOrgPayload {
+    pub access_code: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommentPayload {
+    pub problem_code: Option<String>,
+    pub contest_key: Option<String>,
+    pub blog_id: Option<i32>,
+    pub parent_id: Option<i32>,
+    pub body: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BlogPayload {
+    pub title: String,
+    pub content: String,
+    pub slug: Option<String>,
+    pub is_pinned: Option<bool>,
+    pub organization_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateContestPayload {
+    pub key: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub start_time: chrono::DateTime<chrono::Utc>,
+    pub end_time: chrono::DateTime<chrono::Utc>,
+    pub format: Option<String>,
+    pub is_frozen: Option<bool>,
+    pub is_rated: Option<bool>,
+    pub is_private: Option<bool>,
+    pub organization_id: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TicketPayload {
+    pub title: String,
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TicketReplyPayload {
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ShortenPayload {
+    pub target_url: String,
+}
+
+pub fn router(pool: PgPool) -> Router {
+    Router::new()
+        .route("/auth/me", get(get_current_user).patch(update_current_user))
+        .route("/users", get(list_users))
+        .route("/user/{username}", get(get_user))
+        .route("/status", get(get_judge_status))
+        .route("/problems", get(list_problems).post(create_problem))
+        .route("/problem/{code}", get(get_problem).put(update_problem))
+        .route("/problem/{code}/translations/{lang}", put(save_problem_translation).delete(delete_problem_translation))
+        .route("/contests", get(list_contests).post(create_contest))
+        .route("/contest/{key}", get(get_contest))
+        .route("/contest/{key}/translations/{lang}", put(save_contest_translation).delete(delete_contest_translation))
+        .route("/contest/{key}/scoreboard", get(get_contest_scoreboard))
+        .route("/contest/{key}/register", post(register_contest))
+        .route("/contest/{key}/rate", post(rate_contest))
+        .route("/submissions", get(list_submissions).post(create_submission))
+        .route("/submission/submit", post(create_submission))
+        .route("/submission/{id}", get(get_submission))
+        .route("/submission/{id}/source", get(get_submission_source))
+        .route("/organizations", get(super::organizations::list_organizations).post(create_organization))
+        .route("/organization/{slug}", get(super::organizations::get_organization))
+        .route("/organization/{slug}/translations/{lang}", put(save_organization_translation).delete(delete_organization_translation))
+        .route("/organization/{slug}/join", post(super::organizations::join_organization))
+        .route("/organization/{slug}/leave", post(super::organizations::leave_organization))
+        .route("/organization/{slug}/members", get(super::organizations::list_org_members))
+        .route("/organization/{slug}/members/{username}", delete(super::organizations::remove_org_member))
+        .route("/organization/{slug}/problems", get(super::organizations::list_org_problems))
+        .route("/organization/{slug}/contests", get(super::organizations::list_org_contests))
+        .route("/organization/{slug}/submissions", get(super::organizations::list_org_submissions))
+        .route("/organization/{slug}/blogs", get(super::organizations::list_org_blogs))
+        .route("/organization/{slug}/requests", get(super::organizations::list_org_requests))
+        .route("/organization/{slug}/requests/{req_id}/approve", post(super::organizations::approve_org_request))
+        .route("/organization/{slug}/requests/{req_id}/reject", post(super::organizations::reject_org_request))
+        .route("/organization/{slug}/settings", put(super::organizations::update_org_settings))
+        .route(
+            "/organization/{slug}/tags",
+            get(super::organizations::list_org_tags)
+                .post(super::organizations::create_org_tag)
+                .delete(super::organizations::delete_org_tag_by_query),
+        )
+        .route("/organization/{slug}/tags/{tag_id}", delete(super::organizations::delete_org_tag_by_id))
+        .route("/comments", get(list_comments).post(create_comment))
+        .route("/blogs", get(list_blogs).post(create_blog))
+        .route("/blog", get(list_blogs))
+        .route("/blog/{id}", get(get_blog_by_slug))
+        .route("/blog/{slug}/translations/{lang}", put(save_blog_translation).delete(delete_blog_translation))
+        .route("/tickets", get(list_tickets).post(create_ticket))
+        .route("/ticket/{id}", get(get_ticket))
+        .route("/ticket/{id}/reply", post(reply_ticket))
+        .route("/shorten", post(create_short_url))
+        .route("/s/{code}", get(resolve_short_url))
+        .route("/languages", get(list_languages))
+        .route("/navbar", get(list_navbar))
+        .route("/ide/run", post(crate::ide_runner::run_live_ide))
+        .with_state(pool)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProblemTranslationPayload {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub input_format: Option<String>,
+    pub output_format: Option<String>,
+    pub constraints: Option<String>,
+    pub notes: Option<String>,
+    pub editorial: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ContestTranslationPayload {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub rules: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OrganizationTranslationPayload {
+    pub name: Option<String>,
+    pub about: Option<String>,
+    pub notice: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BlogPostTranslationPayload {
+    pub title: Option<String>,
+    pub content: Option<String>,
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateProfilePayload {
+    pub site_theme: Option<String>,
+    pub about: Option<String>,
+    pub language: Option<String>,
+}
+
+// 1. Current user & permissions
+async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl IntoResponse {
+    let site_theme: String = sqlx::query_scalar("SELECT site_theme FROM profiles WHERE user_id = $1")
+        .bind(user.id)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "system".to_string());
+
+    let language: String = sqlx::query_scalar("SELECT language FROM profiles WHERE user_id = $1")
+        .bind(user.id)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "vi".to_string());
+
+    let perms: Vec<_> = user.permissions.into_iter().collect();
+    Json(serde_json::json!({
+        "status": "success",
+        "data": {
+            "id": user.id,
+            "username": user.username,
+            "email": user.email,
+            "is_staff": user.is_staff,
+            "is_superuser": user.is_superuser,
+            "is_active": user.is_active,
+            "is_banned": user.is_banned,
+            "is_muted": user.is_muted,
+            "site_theme": site_theme,
+            "language": language,
+            "permissions": perms,
+        }
+    }))
+    .into_response()
+}
+
+async fn update_current_user(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    crate::error::AppJson(payload): crate::error::AppJson<UpdateProfilePayload>,
+) -> impl IntoResponse {
+    if let Some(ref theme) = payload.site_theme {
+        let theme_lower = theme.trim().to_lowercase();
+        if theme_lower != "light" && theme_lower != "dark" && theme_lower != "system" {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Invalid theme value. Allowed: light, dark, system"
+                })),
+            )
+                .into_response();
+        }
+        let res = sqlx::query(
+            r#"
+            INSERT INTO profiles (user_id, site_theme)
+            VALUES ($1, $2)
+            ON CONFLICT (user_id) DO UPDATE SET site_theme = $2
+            "#,
+        )
+        .bind(user.id)
+        .bind(&theme_lower)
+        .execute(&pool)
+        .await;
+
+        if let Err(e) = res {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    }
+
+    if let Some(ref lang) = payload.language {
+        let lang_lower = lang.trim().to_lowercase();
+        if lang_lower == "vi" || lang_lower == "en" {
+            let res = sqlx::query(
+                r#"
+                INSERT INTO profiles (user_id, language)
+                VALUES ($1, $2)
+                ON CONFLICT (user_id) DO UPDATE SET language = $2
+                "#,
+            )
+            .bind(user.id)
+            .bind(&lang_lower)
+            .execute(&pool)
+            .await;
+
+            if let Err(e) = res {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    if let Some(ref about) = payload.about {
+        let res = sqlx::query(
+            r#"
+            INSERT INTO profiles (user_id, about)
+            VALUES ($1, $2)
+            ON CONFLICT (user_id) DO UPDATE SET about = $2
+            "#,
+        )
+        .bind(user.id)
+        .bind(about)
+        .execute(&pool)
+        .await;
+
+        if let Err(e) = res {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    }
+
+    let site_theme: String = sqlx::query_scalar("SELECT site_theme FROM profiles WHERE user_id = $1")
+        .bind(user.id)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "system".to_string());
+
+    let language: String = sqlx::query_scalar("SELECT language FROM profiles WHERE user_id = $1")
+        .bind(user.id)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "vi".to_string());
+
+    let perms: Vec<_> = user.permissions.into_iter().collect();
+    Json(serde_json::json!({
+        "status": "success",
+        "data": {
+            "id": user.id,
+            "username": user.username,
+            "email": user.email,
+            "is_staff": user.is_staff,
+            "is_superuser": user.is_superuser,
+            "is_active": user.is_active,
+            "is_banned": user.is_banned,
+            "is_muted": user.is_muted,
+            "site_theme": site_theme,
+            "language": language,
+            "permissions": perms,
+        }
+    }))
+    .into_response()
+}
+
+// 2. Users
+async fn list_users(
+    State(pool): State<PgPool>,
+    Query(params): Query<PaginationQuery>,
+) -> impl IntoResponse {
+    let sort = match UserSortOrder::parse(params.order_by.as_deref()) {
+        Ok(s) => s,
+        Err(err) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
+    };
+
+    let page = params.page.unwrap_or(1).max(1);
+    let limit = params.limit.unwrap_or(50).clamp(1, 100);
+    let offset = (page - 1) * limit;
+
+    let search_pattern = params.search.map(|s| format!("%{}%", escape_like_pattern(s.trim())));
+
+    let rows = match sort {
+        UserSortOrder::PointsDesc => {
+            sqlx::query(
+                r#"
+                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating
+                FROM users u
+                LEFT JOIN profiles p ON u.id = p.user_id
+                WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
+                ORDER BY p.points DESC NULLS LAST, u.id ASC
+                LIMIT $2 OFFSET $3
+                "#,
+            )
+            .bind(search_pattern).bind(limit).bind(offset)
+            .fetch_all(&pool).await
+        }
+        UserSortOrder::PointsAsc => {
+            sqlx::query(
+                r#"
+                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating
+                FROM users u
+                LEFT JOIN profiles p ON u.id = p.user_id
+                WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
+                ORDER BY p.points ASC NULLS FIRST, u.id ASC
+                LIMIT $2 OFFSET $3
+                "#,
+            )
+            .bind(search_pattern).bind(limit).bind(offset)
+            .fetch_all(&pool).await
+        }
+        UserSortOrder::RatingDesc => {
+            sqlx::query(
+                r#"
+                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating
+                FROM users u
+                LEFT JOIN profiles p ON u.id = p.user_id
+                WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
+                ORDER BY p.rating DESC NULLS LAST, u.id ASC
+                LIMIT $2 OFFSET $3
+                "#,
+            )
+            .bind(search_pattern).bind(limit).bind(offset)
+            .fetch_all(&pool).await
+        }
+        UserSortOrder::RatingAsc => {
+            sqlx::query(
+                r#"
+                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating
+                FROM users u
+                LEFT JOIN profiles p ON u.id = p.user_id
+                WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
+                ORDER BY p.rating ASC NULLS FIRST, u.id ASC
+                LIMIT $2 OFFSET $3
+                "#,
+            )
+            .bind(search_pattern).bind(limit).bind(offset)
+            .fetch_all(&pool).await
+        }
+        UserSortOrder::UsernameAsc => {
+            sqlx::query(
+                r#"
+                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating
+                FROM users u
+                LEFT JOIN profiles p ON u.id = p.user_id
+                WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
+                ORDER BY u.username ASC
+                LIMIT $2 OFFSET $3
+                "#,
+            )
+            .bind(search_pattern).bind(limit).bind(offset)
+            .fetch_all(&pool).await
+        }
+        UserSortOrder::UsernameDesc => {
+            sqlx::query(
+                r#"
+                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating
+                FROM users u
+                LEFT JOIN profiles p ON u.id = p.user_id
+                WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
+                ORDER BY u.username DESC
+                LIMIT $2 OFFSET $3
+                "#,
+            )
+            .bind(search_pattern).bind(limit).bind(offset)
+            .fetch_all(&pool).await
+        }
+    };
+
+    match rows {
+        Ok(users) => {
+            let data: Vec<_> = users
+                .into_iter()
+                .map(|u| {
+                    serde_json::json!({
+                        "id": u.get::<i32, _>("id"),
+                        "username": u.get::<String, _>("username"),
+                        "display_rank": u.get::<Option<String>, _>("display_rank").unwrap_or_else(|| "user".into()),
+                        "points": u.get::<Option<f64>, _>("points").unwrap_or(0.0),
+                        "rating": u.get::<Option<i32>, _>("rating").unwrap_or(1500),
+                        "is_staff": u.get::<bool, _>("is_staff"),
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_user(
+    auth: OptionalAuthUser,
+    State(pool): State<PgPool>,
+    Path(username): Path<String>,
+) -> impl IntoResponse {
+    let user_row = sqlx::query(
+        r#"
+        SELECT u.id, u.username, u.is_staff, u.is_superuser, u.is_banned, u.date_joined,
+               p.display_rank, p.points, p.performance_points, p.rating, p.about, p.site_theme, p.language
+        FROM users u
+        LEFT JOIN profiles p ON u.id = p.user_id
+        WHERE u.username = $1
+        "#,
+    )
+    .bind(&username)
+    .fetch_optional(&pool)
+    .await;
+
+    let u = match user_row {
+        Ok(Some(row)) => row,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "User not found" })),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    };
+
+    let is_banned = u.get::<bool, _>("is_banned");
+    let caller_is_staff = auth.0.as_ref().map_or(false, |cu| cu.is_staff || cu.is_superuser);
+
+    if is_banned && !caller_is_staff {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "User not found" })),
+        )
+            .into_response();
+    }
+
+    let target_user_id = u.get::<i32, _>("id");
+
+    // Solved problems: distinct problem codes
+    let solved_rows = sqlx::query(
+        r#"
+        SELECT DISTINCT p.code
+        FROM submissions s
+        JOIN problems p ON s.problem_id = p.id
+        WHERE s.user_id = $1 AND s.verdict = 'AC'
+        ORDER BY p.code ASC
+        "#,
+    )
+    .bind(target_user_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default();
+
+    let solved_problems: Vec<String> = solved_rows.into_iter().map(|r| r.get::<String, _>("code")).collect();
+    let problem_count = solved_problems.len() as i64;
+
+    // Recent submissions (up to 10)
+    let sub_rows = sqlx::query(
+        r#"
+        SELECT s.id, p.code as problem_code, p.title as problem_title, s.verdict, s.points as score,
+               s.time_taken as time_ms, s.memory_taken as memory_kb, s.language, s.created_at
+        FROM submissions s
+        JOIN problems p ON s.problem_id = p.id
+        WHERE s.user_id = $1
+        ORDER BY s.id DESC
+        LIMIT 10
+        "#,
+    )
+    .bind(target_user_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default();
+
+    let recent_submissions: Vec<_> = sub_rows
+        .into_iter()
+        .map(|s| {
+            serde_json::json!({
+                "id": s.get::<i32, _>("id"),
+                "problem_code": s.get::<String, _>("problem_code"),
+                "problem_title": s.get::<String, _>("problem_title"),
+                "verdict": s.get::<String, _>("verdict"),
+                "score": s.get::<f64, _>("score"),
+                "time_ms": s.get::<f64, _>("time_ms"),
+                "memory_kb": s.get::<i32, _>("memory_kb"),
+                "language": s.get::<String, _>("language"),
+                "created_at": s.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+            })
+        })
+        .collect();
+
+    // Organizations
+    let org_rows = sqlx::query(
+        r#"
+        SELECT o.slug, o.name
+        FROM organization_members om
+        JOIN organizations o ON om.organization_id = o.id
+        WHERE om.user_id = $1
+        ORDER BY o.name ASC
+        "#,
+    )
+    .bind(target_user_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default();
+
+    let organizations: Vec<_> = org_rows
+        .into_iter()
+        .map(|o| {
+            serde_json::json!({
+                "slug": o.get::<String, _>("slug"),
+                "name": o.get::<String, _>("name"),
+            })
+        })
+        .collect();
+
+    let points = u.get::<Option<f64>, _>("points").unwrap_or(0.0);
+    let perf_points = u.get::<Option<f64>, _>("performance_points").unwrap_or(points);
+
+    Json(serde_json::json!({
+        "status": "success",
+        "data": {
+            "id": target_user_id,
+            "username": u.get::<String, _>("username"),
+            "display_rank": u.get::<Option<String>, _>("display_rank").unwrap_or_else(|| "user".into()),
+            "points": points,
+            "performance_points": perf_points,
+            "rating": u.get::<Option<i32>, _>("rating").unwrap_or(1500),
+            "problem_count": problem_count,
+            "about": u.get::<Option<String>, _>("about").unwrap_or_default(),
+            "site_theme": u.get::<Option<String>, _>("site_theme").unwrap_or_else(|| "system".into()),
+            "language": u.get::<Option<String>, _>("language").unwrap_or_else(|| "vi".into()),
+            "date_joined": u.get::<chrono::DateTime<chrono::Utc>, _>("date_joined"),
+            "organizations": organizations,
+            "badges": Vec::<String>::new(),
+            "rating_history": Vec::<serde_json::Value>::new(),
+            "solved_problems": solved_problems,
+            "submissions": recent_submissions,
+        }
+    }))
+    .into_response()
+}
+
+async fn get_judge_status(
+    auth: OptionalAuthUser,
+    State(pool): State<PgPool>,
+) -> impl IntoResponse {
+    let is_admin = auth.0.as_ref().map_or(false, |u| {
+        u.is_staff || u.is_superuser || u.permissions.contains("view_judge") || u.permissions.contains("manage_judges")
+    });
+
+    let rows = sqlx::query(
+        r#"
+        SELECT name, auth_key, is_blocked, online, start_time, ping_ms, load, description, storage_roots, grading_slots, languages
+        FROM judge_judge
+        ORDER BY id ASC
+        "#,
+    )
+    .fetch_all(&pool)
+    .await;
+
+    match rows {
+        Ok(judges) => {
+            let data: Vec<_> = judges
+                .into_iter()
+                .map(|j| {
+                    if is_admin {
+                        serde_json::json!({
+                            "name": j.get::<String, _>("name"),
+                            "online": j.get::<bool, _>("online"),
+                            "ping_ms": j.get::<f64, _>("ping_ms"),
+                            "load": j.get::<f64, _>("load"),
+                            "start_time": j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("start_time"),
+                            "is_blocked": j.get::<bool, _>("is_blocked"),
+                            "description": j.get::<String, _>("description"),
+                            "storage_roots": j.get::<String, _>("storage_roots"),
+                            "grading_slots": j.get::<i32, _>("grading_slots"),
+                            "languages": j.get::<serde_json::Value, _>("languages"),
+                        })
+                    } else {
+                        // Strict role-based redaction for regular users & guests:
+                        // ONLY name, online status, supported languages
+                        serde_json::json!({
+                            "name": j.get::<String, _>("name"),
+                            "online": j.get::<bool, _>("online"),
+                            "languages": j.get::<serde_json::Value, _>("languages"),
+                        })
+                    }
+                })
+                .collect();
+
+            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// 3. Problems with Object-Level Authorization & Rich Metadata
+async fn list_problems(
+    auth: OptionalAuthUser,
+    headers: HeaderMap,
+    State(pool): State<PgPool>,
+    Query(params): Query<PaginationQuery>,
+) -> impl IntoResponse {
+    let resolved_lang = resolve_lang(params.lang.as_deref(), &auth, &headers);
+    let sort = match ProblemSortOrder::parse(params.order_by.as_deref()) {
+        Ok(s) => s,
+        Err(err) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
+    };
+    let sort_key = sort.as_key();
+
+    let page = params.page.unwrap_or(1).max(1);
+    let limit = params.limit.unwrap_or(50).clamp(1, 100);
+    let offset = (page - 1) * limit;
+
+    let search_pattern = params.search.map(|s| format!("%{}%", escape_like_pattern(s.trim())));
+    let filter_diff = params.difficulty.filter(|&d| (1..=5).contains(&d));
+    let filter_type = params.problem_type.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let filter_group = params.problem_group.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+    let filter_tag = params.tag.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+
+    let can_see_private = auth.0.as_ref().map(|u| {
+        u.is_superuser || u.has_perm("see_private_problem") || u.has_perm("edit_all_problem")
+    }).unwrap_or(false);
+
+    let user_id = auth.0.as_ref().map(|u| u.id).unwrap_or(-1);
+
+    let rows = sqlx::query(
+        r#"
+        SELECT p.code,
+               COALESCE(pt.name, p.name) AS name,
+               p.points,
+               p.time_limit,
+               p.memory_limit,
+               p.is_public,
+               p.is_organization_private,
+               p.difficulty,
+               p.problem_group,
+               p.problem_types,
+               p.problem_tags,
+               ARRAY(
+                   SELECT u2.username
+                   FROM problem_authors pa
+                   JOIN users u2 ON pa.user_id = u2.id
+                   WHERE pa.problem_id = p.id
+                   ORDER BY u2.username ASC
+               ) AS authors
+        FROM problems p
+        LEFT JOIN judge_problemtranslation pt ON p.id = pt.problem_id AND pt.lang = $1
+        WHERE (
+            $2 = TRUE
+            OR (p.is_public = TRUE AND p.is_organization_private = FALSE)
+            OR ($3 > 0 AND p.author_id = $3)
+            OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_authors pa2 WHERE pa2.problem_id = p.id AND pa2.user_id = $3))
+            OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_curators pc2 WHERE pc2.problem_id = p.id AND pc2.user_id = $3))
+            OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_testers pt2 WHERE pt2.problem_id = p.id AND pt2.user_id = $3))
+            OR ($3 > 0 AND p.is_organization_private = TRUE AND p.organization_id IS NOT NULL AND EXISTS(
+                SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3
+            ))
+        )
+        AND ($4::text IS NULL OR p.code ILIKE $4 ESCAPE '\' OR COALESCE(pt.name, p.name) ILIKE $4 ESCAPE '\')
+        AND ($5::smallint IS NULL OR p.difficulty = $5)
+        AND ($6::text IS NULL OR $6 = ANY(p.problem_types))
+        AND ($7::text IS NULL OR p.problem_group = $7)
+        AND ($8::text IS NULL OR $8 = ANY(p.problem_tags))
+        ORDER BY
+            (CASE WHEN $9 = 'code_asc' THEN p.code END) ASC,
+            (CASE WHEN $9 = 'code_desc' THEN p.code END) DESC,
+            (CASE WHEN $9 = 'name_asc' THEN COALESCE(pt.name, p.name) END) ASC,
+            (CASE WHEN $9 = 'name_desc' THEN COALESCE(pt.name, p.name) END) DESC,
+            (CASE WHEN $9 = 'points_asc' THEN p.points END) ASC,
+            (CASE WHEN $9 = 'points_desc' THEN p.points END) DESC,
+            (CASE WHEN $9 = 'difficulty_asc' THEN p.difficulty END) ASC,
+            (CASE WHEN $9 = 'difficulty_desc' THEN p.difficulty END) DESC,
+            p.code ASC
+        LIMIT $10 OFFSET $11
+        "#,
+    )
+    .bind(&resolved_lang)
+    .bind(can_see_private)
+    .bind(user_id)
+    .bind(search_pattern)
+    .bind(filter_diff)
+    .bind(filter_type)
+    .bind(filter_group)
+    .bind(filter_tag)
+    .bind(sort_key)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await;
+
+    match rows {
+        Ok(problems) => {
+            let data: Vec<_> = problems
+                .into_iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "code": p.get::<String, _>("code"),
+                        "name": p.get::<String, _>("name"),
+                        "points": p.get::<i32, _>("points"),
+                        "time_limit": p.get::<f64, _>("time_limit"),
+                        "memory_limit": p.get::<i32, _>("memory_limit"),
+                        "is_public": p.get::<bool, _>("is_public"),
+                        "is_organization_private": p.get::<bool, _>("is_organization_private"),
+                        "difficulty": p.get::<i16, _>("difficulty"),
+                        "problem_group": p.get::<String, _>("problem_group"),
+                        "problem_types": p.get::<Vec<String>, _>("problem_types"),
+                        "problem_tags": p.get::<Vec<String>, _>("problem_tags"),
+                        "authors": p.get::<Vec<String>, _>("authors"),
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+        }
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn get_problem(
+    auth: OptionalAuthUser,
+    headers: HeaderMap,
+    State(pool): State<PgPool>,
+    Path(code): Path<String>,
+    Query(params): Query<PaginationQuery>,
+) -> impl IntoResponse {
+    let resolved_lang = resolve_lang(params.lang.as_deref(), &auth, &headers);
+
+    let row = sqlx::query(
+        r#"
+        SELECT id, code, name, description, points, time_limit, memory_limit, is_public, author_id,
+               difficulty, is_manually_managed, publish_date, is_organization_private,
+               organization_id::bigint AS organization_id,
+               submission_source_visibility, testcase_visibility, testcase_result_visibility,
+               allow_view_feedback, allow_full_markdown, allow_source_access,
+               pdf_url, source, license, partial_points, short_circuit,
+               problem_group, problem_types, problem_tags, allowed_languages
+        FROM problems
+        WHERE code = $1
+        "#,
+    )
+    .bind(&code)
+    .fetch_optional(&pool)
+    .await;
+
+    match row {
+        Ok(Some(p)) => {
+            let prob_id: i32 = p.get("id");
+            let is_public: bool = p.get("is_public");
+            let author_id: Option<i32> = p.get("author_id");
+            let is_org_private: bool = p.get("is_organization_private");
+            let organization_id: Option<i64> = p.get("organization_id");
+
+            // Check object-level authorization for private / org-restricted problems
+            if !is_public || is_org_private {
+                if auth.0.is_none() {
+                    return crate::error::sanitized_error(
+                        StatusCode::UNAUTHORIZED,
+                        "Unauthenticated guest attempted access to restricted problem",
+                    )
+                    .into_response();
+                }
+
+                if !can_user_view_problem(
+                    &pool,
+                    prob_id,
+                    is_public,
+                    author_id,
+                    is_org_private,
+                    organization_id,
+                    auth.0.as_ref(),
+                )
+                .await
+                {
+                    return crate::error::sanitized_error(
+                        StatusCode::FORBIDDEN,
+                        "Unauthorized access to restricted problem",
+                    )
+                    .into_response();
+                }
+            }
+
+            let can_edit = match auth.0.as_ref() {
+                Some(u) => can_user_edit_problem(&pool, prob_id, author_id, u).await,
+                None => false,
+            };
+
+            let roles = fetch_problem_roles(&pool, prob_id).await;
+
+            // Fetch organization name if bound
+            let organization_name: Option<String> = if let Some(oid) = organization_id.and_then(|v| i32::try_from(v).ok()) {
+                sqlx::query_scalar("SELECT name FROM organizations WHERE id = $1")
+                    .bind(oid)
+                    .fetch_optional(&pool)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+
+            // Fetch translations from judge_problemtranslation
+            let trans_rows = sqlx::query(
+                r#"
+                SELECT lang, name, description, input_format, output_format, constraints, notes, editorial
+                FROM judge_problemtranslation
+                WHERE problem_id = $1
+                "#,
+            )
+            .bind(prob_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
+
+            let mut available_languages = Vec::new();
+            let mut translations_map = serde_json::Map::new();
+            let mut cur_trans: Option<serde_json::Value> = None;
+            let mut fallback_trans: Option<serde_json::Value> = None;
+
+            for tr in trans_rows {
+                let l: String = tr.get("lang");
+                available_languages.push(l.clone());
+                let t_val = serde_json::json!({
+                    "name": tr.get::<String, _>("name"),
+                    "description": tr.get::<String, _>("description"),
+                    "input_format": tr.get::<String, _>("input_format"),
+                    "output_format": tr.get::<String, _>("output_format"),
+                    "constraints": tr.get::<String, _>("constraints"),
+                    "notes": tr.get::<String, _>("notes"),
+                    "editorial": tr.get::<String, _>("editorial"),
+                });
+                if l == resolved_lang {
+                    cur_trans = Some(t_val.clone());
+                } else if fallback_trans.is_none() {
+                    fallback_trans = Some(t_val.clone());
+                }
+                translations_map.insert(l, t_val);
+            }
+
+            if available_languages.is_empty() {
+                available_languages = vec!["vi".into(), "en".into()];
+            }
+
+            let active = cur_trans.or(fallback_trans);
+            let name = active.as_ref().and_then(|t| t.get("name")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| p.get::<String, _>("name"));
+            let description = active.as_ref().and_then(|t| t.get("description")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| p.get::<String, _>("description"));
+            let input_format = active.as_ref().and_then(|t| t.get("input_format")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let output_format = active.as_ref().and_then(|t| t.get("output_format")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let constraints = active.as_ref().and_then(|t| t.get("constraints")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let notes = active.as_ref().and_then(|t| t.get("notes")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let editorial = active.as_ref().and_then(|t| t.get("editorial")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+            #[derive(Serialize)]
+            struct ProblemDetailDto {
+                id: i32,
+                code: String,
+                name: String,
+                description: String,
+                input_format: String,
+                output_format: String,
+                constraints: String,
+                notes: String,
+                editorial: String,
+                points: i32,
+                time_limit: f64,
+                memory_limit: i32,
+                is_public: bool,
+                difficulty: i16,
+                is_manually_managed: bool,
+                publish_date: chrono::DateTime<chrono::Utc>,
+                is_organization_private: bool,
+                organization_id: Option<i64>,
+                organization_name: Option<String>,
+                submission_source_visibility: String,
+                testcase_visibility: String,
+                testcase_result_visibility: String,
+                allow_view_feedback: bool,
+                allow_full_markdown: bool,
+                pdf_url: String,
+                source: String,
+                license: String,
+                partial_points: bool,
+                short_circuit: bool,
+                problem_group: String,
+                problem_types: Vec<String>,
+                problem_tags: Vec<String>,
+                allowed_languages: Vec<String>,
+                authors: Vec<String>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                curators: Option<Vec<String>>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                testers: Option<Vec<String>>,
+                can_edit: bool,
+                lang: String,
+                available_languages: Vec<String>,
+                translations: serde_json::Map<String, serde_json::Value>,
+            }
+
+            let dto = ProblemDetailDto {
+                id: prob_id,
+                code: p.get::<String, _>("code"),
+                name,
+                description,
+                input_format,
+                output_format,
+                constraints,
+                notes,
+                editorial,
+                points: p.get::<i32, _>("points"),
+                time_limit: p.get::<f64, _>("time_limit"),
+                memory_limit: p.get::<i32, _>("memory_limit"),
+                is_public,
+                difficulty: p.get::<i16, _>("difficulty"),
+                is_manually_managed: p.get::<bool, _>("is_manually_managed"),
+                publish_date: p.get::<chrono::DateTime<chrono::Utc>, _>("publish_date"),
+                is_organization_private: is_org_private,
+                organization_id,
+                organization_name,
+                submission_source_visibility: p.get::<String, _>("submission_source_visibility"),
+                testcase_visibility: p.get::<String, _>("testcase_visibility"),
+                testcase_result_visibility: p.get::<String, _>("testcase_result_visibility"),
+                allow_view_feedback: p.get::<bool, _>("allow_view_feedback"),
+                allow_full_markdown: p.get::<bool, _>("allow_full_markdown"),
+                pdf_url: p.get::<String, _>("pdf_url"),
+                source: p.get::<String, _>("source"),
+                license: p.get::<String, _>("license"),
+                partial_points: p.get::<bool, _>("partial_points"),
+                short_circuit: p.get::<bool, _>("short_circuit"),
+                problem_group: p.get::<String, _>("problem_group"),
+                problem_types: p.get::<Vec<String>, _>("problem_types"),
+                problem_tags: p.get::<Vec<String>, _>("problem_tags"),
+                allowed_languages: p.get::<Vec<String>, _>("allowed_languages"),
+                authors: roles.authors,
+                curators: if can_edit { Some(roles.curators) } else { None },
+                testers: if can_edit { Some(roles.testers) } else { None },
+                can_edit,
+                lang: resolved_lang,
+                available_languages,
+                translations: translations_map,
+            };
+
+            Json(serde_json::json!({
+                "status": "success",
+                "data": dto
+            }))
+            .into_response()
+        }
+        Ok(None) => crate::error::sanitized_error(StatusCode::NOT_FOUND, "Problem not found").into_response(),
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn save_problem_translation(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path((code, lang)): Path<(String, String)>,
+    crate::error::AppJson(payload): crate::error::AppJson<ProblemTranslationPayload>,
+) -> impl IntoResponse {
+    let lang_lower = lang.trim().to_lowercase();
+    if lang_lower != "vi" && lang_lower != "en" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid language. Allowed values: vi, en" })),
+        )
+            .into_response();
+    }
+
+    let prob = sqlx::query("SELECT id, author_id FROM problems WHERE code = $1")
+        .bind(&code)
+        .fetch_optional(&pool)
+        .await;
+
+    let (prob_id, author_id) = match prob {
+        Ok(Some(row)) => (row.get::<i32, _>("id"), row.get::<Option<i32>, _>("author_id")),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Problem not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    if !can_user_edit_problem(&pool, prob_id, author_id, &user).await {
+        return crate::error::sanitized_error(
+            StatusCode::FORBIDDEN,
+            "Permission denied to edit this problem translation",
+        )
+        .into_response();
+    }
+
+    let name = payload.name.unwrap_or_default();
+    let desc = payload.description.unwrap_or_default();
+    let input_fmt = payload.input_format.unwrap_or_default();
+    let output_fmt = payload.output_format.unwrap_or_default();
+    let constraints = payload.constraints.unwrap_or_default();
+    let notes = payload.notes.unwrap_or_default();
+    let editorial = payload.editorial.unwrap_or_default();
+
+    let res = sqlx::query(
+        r#"
+        INSERT INTO judge_problemtranslation (problem_id, lang, name, description, input_format, output_format, constraints, notes, editorial, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
+        ON CONFLICT (problem_id, lang) DO UPDATE SET
+            name = EXCLUDED.name,
+            description = EXCLUDED.description,
+            input_format = EXCLUDED.input_format,
+            output_format = EXCLUDED.output_format,
+            constraints = EXCLUDED.constraints,
+            notes = EXCLUDED.notes,
+            editorial = EXCLUDED.editorial,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(prob_id)
+    .bind(&lang_lower)
+    .bind(&name)
+    .bind(&desc)
+    .bind(&input_fmt)
+    .bind(&output_fmt)
+    .bind(&constraints)
+    .bind(&notes)
+    .bind(&editorial)
+    .execute(&pool)
+    .await;
+
+    match res {
+        Ok(_) => Json(serde_json::json!({
+            "status": "success",
+            "message": "Problem translation saved successfully",
+            "lang": lang_lower
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_problem_translation(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path((code, lang)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let lang_lower = lang.trim().to_lowercase();
+    if lang_lower != "vi" && lang_lower != "en" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid language. Allowed values: vi, en" })),
+        )
+            .into_response();
+    }
+
+    let prob = sqlx::query("SELECT id, author_id FROM problems WHERE code = $1")
+        .bind(&code)
+        .fetch_optional(&pool)
+        .await;
+
+    let (prob_id, author_id) = match prob {
+        Ok(Some(row)) => (row.get::<i32, _>("id"), row.get::<Option<i32>, _>("author_id")),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Problem not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    if !can_user_edit_problem(&pool, prob_id, author_id, &user).await {
+        return crate::error::sanitized_error(
+            StatusCode::FORBIDDEN,
+            "Permission denied to delete this problem translation",
+        )
+        .into_response();
+    }
+
+    let _ = sqlx::query("DELETE FROM judge_problemtranslation WHERE problem_id = $1 AND lang = $2")
+        .bind(prob_id)
+        .bind(&lang_lower)
+        .execute(&pool)
+        .await;
+
+    Json(serde_json::json!({
+        "status": "success",
+        "message": "Problem translation deleted successfully"
+    }))
+    .into_response()
+}
+
+async fn create_problem(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    crate::error::AppJson(payload): crate::error::AppJson<FullProblemPayload>,
+) -> impl IntoResponse {
+    let mut can_create =
+        user.has_perm("edit_own_problem") || user.has_perm("edit_all_problem") || user.is_superuser;
+    if !can_create {
+        if let Some(Some(org_id)) = payload.organization_id {
+            if super::organizations::is_org_admin_user(&pool, org_id as i32, &user).await {
+                can_create = true;
+            }
+        }
+    }
+    if !can_create {
+        return crate::error::sanitized_error(
+            StatusCode::FORBIDDEN,
+            "Permission 'edit_own_problem' required to create problems",
+        )
+        .into_response();
+    }
+
+    match create_full_problem(&pool, user.id, payload).await {
+        Ok((id, code)) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "status": "success",
+                "message": format!("Problem {} created successfully", code),
+                "id": id,
+                "code": code
+            })),
+        )
+            .into_response(),
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn update_problem(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(code): Path<String>,
+    crate::error::AppJson(payload): crate::error::AppJson<FullProblemPayload>,
+) -> impl IntoResponse {
+    let prob = sqlx::query("SELECT id, author_id FROM problems WHERE code = $1")
+        .bind(&code)
+        .fetch_optional(&pool)
+        .await;
+
+    match prob {
+        Ok(Some(row)) => {
+            let prob_id: i32 = row.get("id");
+            let author_id: Option<i32> = row.get("author_id");
+            if !can_user_edit_problem(&pool, prob_id, author_id, &user).await {
+                return crate::error::sanitized_error(
+                    StatusCode::FORBIDDEN,
+                    "Permission denied to edit problem",
+                )
+                .into_response();
+            }
+            match update_full_problem(&pool, &code, payload).await {
+                Ok(_) => Json(serde_json::json!({
+                    "status": "success",
+                    "message": format!("Problem {} updated successfully", code),
+                    "code": code
+                }))
+                .into_response(),
+                Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+            }
+        }
+        Ok(None) => crate::error::sanitized_error(StatusCode::NOT_FOUND, "Problem not found").into_response(),
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn create_contest(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    crate::error::AppJson(payload): crate::error::AppJson<CreateContestPayload>,
+) -> impl IntoResponse {
+    if user.is_banned {
+        return crate::error::sanitized_error(StatusCode::FORBIDDEN, "Banned user").into_response();
+    }
+    let mut allowed =
+        user.is_superuser || user.has_perm("edit_all_contest") || user.has_perm("edit_own_contest");
+    if !allowed {
+        if let Some(org_id) = payload.organization_id {
+            if super::organizations::is_org_admin_user(&pool, org_id as i32, &user).await {
+                allowed = true;
+            }
+        }
+    }
+    if !allowed {
+        return crate::error::sanitized_error(StatusCode::FORBIDDEN, "Contest creation forbidden")
+            .into_response();
+    }
+
+    let key = payload.key.trim().to_string();
+    let name = payload.name.trim().to_string();
+    if key.is_empty() || name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Contest key and name are required." })),
+        )
+            .into_response();
+    }
+
+    let res = sqlx::query(
+        r#"
+        INSERT INTO contests (key, name, description, start_time, end_time, format, is_frozen, is_rated, is_private, organization_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        RETURNING id
+        "#,
+    )
+    .bind(&key)
+    .bind(&name)
+    .bind(payload.description.unwrap_or_default())
+    .bind(payload.start_time)
+    .bind(payload.end_time)
+    .bind(payload.format.unwrap_or_else(|| "tyyoj".into()))
+    .bind(payload.is_frozen.unwrap_or(false))
+    .bind(payload.is_rated.unwrap_or(true))
+    .bind(payload.is_private.unwrap_or(false))
+    .bind(payload.organization_id)
+    .fetch_one(&pool)
+    .await;
+
+    match res {
+        Ok(r) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "status": "success",
+                "id": r.get::<i32, _>("id"),
+                "key": key,
+                "message": "Contest created successfully"
+            })),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Failed to create contest (key may already exist)." })),
+        )
+            .into_response(),
+    }
+}
+
+// 4. Contests with Object-Level Authorization
+async fn list_contests(
+    auth: OptionalAuthUser,
+    headers: HeaderMap,
+    State(pool): State<PgPool>,
+    Query(params): Query<PaginationQuery>,
+) -> impl IntoResponse {
+    let resolved_lang = resolve_lang(params.lang.as_deref(), &auth, &headers);
+    let can_see_private = auth.0.as_ref().map(|u| {
+        u.is_superuser || u.is_staff || u.has_perm("see_private_contest") || u.has_perm("edit_all_contest")
+    }).unwrap_or(false);
+    let viewer_id = auth.0.as_ref().map(|u| u.id).unwrap_or(-1);
+
+    let rows = sqlx::query(
+        r#"
+        SELECT c.key, COALESCE(ct.name, c.name) as name, COALESCE(ct.description, c.description) as description,
+               c.start_time, c.end_time, c.format, c.is_frozen, c.is_rated, c.is_private,
+               c.organization_id::bigint AS organization_id
+        FROM contests c
+        LEFT JOIN judge_contesttranslation ct ON c.id = ct.contest_id AND ct.lang = $1
+        WHERE ($2 = TRUE OR c.is_private = FALSE OR (
+            c.organization_id IS NOT NULL AND EXISTS (
+                SELECT 1 FROM organization_members om WHERE om.organization_id = c.organization_id::int AND om.user_id = $3
+            )
+        ))
+        ORDER BY c.start_time DESC
+        LIMIT 50
+        "#,
+    )
+    .bind(&resolved_lang)
+    .bind(can_see_private)
+    .bind(viewer_id)
+    .fetch_all(&pool)
+    .await;
+
+    match rows {
+        Ok(contests) => {
+            let data: Vec<_> = contests
+                .into_iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "key": c.get::<String, _>("key"),
+                        "name": c.get::<String, _>("name"),
+                        "description": c.get::<String, _>("description"),
+                        "start_time": c.get::<chrono::DateTime<chrono::Utc>, _>("start_time"),
+                        "end_time": c.get::<chrono::DateTime<chrono::Utc>, _>("end_time"),
+                        "format": c.get::<String, _>("format"),
+                        "is_frozen": c.get::<bool, _>("is_frozen"),
+                        "is_rated": c.get::<bool, _>("is_rated"),
+                        "is_private": c.get::<bool, _>("is_private"),
+                        "organization_id": c.get::<Option<i64>, _>("organization_id"),
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_contest(
+    auth: OptionalAuthUser,
+    headers: HeaderMap,
+    State(pool): State<PgPool>,
+    Path(key): Path<String>,
+    Query(params): Query<PaginationQuery>,
+) -> impl IntoResponse {
+    let resolved_lang = resolve_lang(params.lang.as_deref(), &auth, &headers);
+
+    let row = sqlx::query(
+        r#"
+        SELECT id, key, name, description, start_time, end_time, format, is_frozen, is_rated, is_private
+        FROM contests
+        WHERE key = $1
+        "#,
+    )
+    .bind(&key)
+    .fetch_optional(&pool)
+    .await;
+
+    match row {
+        Ok(Some(c)) => {
+            let contest_id: i32 = c.get("id");
+            let is_private: bool = c.get("is_private");
+            if is_private {
+                let user = match auth.0 {
+                    Some(ref u) => u,
+                    None => {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({ "error": "Authentication required for private contests" })),
+                        )
+                            .into_response();
+                    }
+                };
+
+                if !user.can_access_contest(is_private) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "error": "Access denied: Private contest requires 'see_private_contest'" })),
+                    )
+                        .into_response();
+                }
+            }
+
+            // Fetch translations from judge_contesttranslation
+            let trans_rows = sqlx::query(
+                r#"
+                SELECT lang, name, description, rules
+                FROM judge_contesttranslation
+                WHERE contest_id = $1
+                "#,
+            )
+            .bind(contest_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
+
+            let mut available_languages = Vec::new();
+            let mut translations_map = serde_json::Map::new();
+            let mut cur_trans: Option<serde_json::Value> = None;
+            let mut fallback_trans: Option<serde_json::Value> = None;
+
+            for tr in trans_rows {
+                let l: String = tr.get("lang");
+                available_languages.push(l.clone());
+                let t_val = serde_json::json!({
+                    "name": tr.get::<String, _>("name"),
+                    "description": tr.get::<String, _>("description"),
+                    "rules": tr.get::<String, _>("rules"),
+                });
+                if l == resolved_lang {
+                    cur_trans = Some(t_val.clone());
+                } else if fallback_trans.is_none() {
+                    fallback_trans = Some(t_val.clone());
+                }
+                translations_map.insert(l, t_val);
+            }
+
+            if available_languages.is_empty() {
+                available_languages = vec!["vi".into(), "en".into()];
+            }
+
+            let active = cur_trans.or(fallback_trans);
+            let name = active.as_ref().and_then(|t| t.get("name")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| c.get::<String, _>("name"));
+            let description = active.as_ref().and_then(|t| t.get("description")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| c.get::<String, _>("description"));
+            let rules = active.as_ref().and_then(|t| t.get("rules")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+            Json(serde_json::json!({
+                "status": "success",
+                "data": {
+                    "id": contest_id,
+                    "key": c.get::<String, _>("key"),
+                    "name": name,
+                    "description": description,
+                    "rules": rules,
+                    "start_time": c.get::<chrono::DateTime<chrono::Utc>, _>("start_time"),
+                    "end_time": c.get::<chrono::DateTime<chrono::Utc>, _>("end_time"),
+                    "format": c.get::<String, _>("format"),
+                    "is_frozen": c.get::<bool, _>("is_frozen"),
+                    "is_rated": c.get::<bool, _>("is_rated"),
+                    "is_private": is_private,
+                    "lang": resolved_lang,
+                    "available_languages": available_languages,
+                    "translations": translations_map,
+                }
+            }))
+            .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Contest not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn save_contest_translation(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path((key, lang)): Path<(String, String)>,
+    crate::error::AppJson(payload): crate::error::AppJson<ContestTranslationPayload>,
+) -> impl IntoResponse {
+    let lang_lower = lang.trim().to_lowercase();
+    if lang_lower != "vi" && lang_lower != "en" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid language. Allowed values: vi, en" })),
+        )
+            .into_response();
+    }
+
+    let contest = sqlx::query("SELECT id FROM contests WHERE key = $1")
+        .bind(&key)
+        .fetch_optional(&pool)
+        .await;
+
+    let contest_id = match contest {
+        Ok(Some(row)) => row.get::<i32, _>("id"),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Contest not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let can_edit = user.is_superuser
+        || user.is_staff
+        || user.has_perm("edit_all_contest")
+        || user.has_perm("edit_own_contest");
+
+    if !can_edit {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission denied to edit this contest translation" })),
+        )
+            .into_response();
+    }
+
+    let name = payload.name.unwrap_or_default();
+    let desc = payload.description.unwrap_or_default();
+    let rules = payload.rules.unwrap_or_default();
+
+    let res = sqlx::query(
+        r#"
+        INSERT INTO judge_contesttranslation (contest_id, lang, name, description, rules, updated_at)
+        VALUES ($1, $2, $3, $4, $5, NOW())
+        ON CONFLICT (contest_id, lang) DO UPDATE SET
+            name = EXCLUDED.name,
+            description = EXCLUDED.description,
+            rules = EXCLUDED.rules,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(contest_id)
+    .bind(&lang_lower)
+    .bind(&name)
+    .bind(&desc)
+    .bind(&rules)
+    .execute(&pool)
+    .await;
+
+    match res {
+        Ok(_) => Json(serde_json::json!({
+            "status": "success",
+            "message": "Contest translation saved successfully",
+            "lang": lang_lower
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_contest_translation(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path((key, lang)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let lang_lower = lang.trim().to_lowercase();
+    if lang_lower != "vi" && lang_lower != "en" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid language. Allowed values: vi, en" })),
+        )
+            .into_response();
+    }
+
+    let contest = sqlx::query("SELECT id FROM contests WHERE key = $1")
+        .bind(&key)
+        .fetch_optional(&pool)
+        .await;
+
+    let contest_id = match contest {
+        Ok(Some(row)) => row.get::<i32, _>("id"),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Contest not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let can_edit = user.is_superuser
+        || user.is_staff
+        || user.has_perm("edit_all_contest")
+        || user.has_perm("edit_own_contest");
+
+    if !can_edit {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission denied to delete this contest translation" })),
+        )
+            .into_response();
+    }
+
+    let _ = sqlx::query("DELETE FROM judge_contesttranslation WHERE contest_id = $1 AND lang = $2")
+        .bind(contest_id)
+        .bind(&lang_lower)
+        .execute(&pool)
+        .await;
+
+    Json(serde_json::json!({
+        "status": "success",
+        "message": "Contest translation deleted successfully"
+    }))
+    .into_response()
+}
+
+async fn get_contest_scoreboard(
+    auth: OptionalAuthUser,
+    State(pool): State<PgPool>,
+    Path(key): Path<String>,
+) -> impl IntoResponse {
+    let contest_row = sqlx::query(
+        r#"
+        SELECT id, key, format, is_frozen, freeze_time, is_private, organization_id::bigint AS organization_id
+        FROM contests
+        WHERE key = $1
+        "#,
+    )
+    .bind(&key)
+    .fetch_optional(&pool)
+    .await;
+
+    let contest = match contest_row {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Contest not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let is_private: bool = contest.get("is_private");
+    let is_frozen: bool = contest.get("is_frozen");
+    let freeze_time: Option<chrono::DateTime<chrono::Utc>> = contest.get("freeze_time");
+    let contest_id: i32 = contest.get("id");
+    let contest_org_id: Option<i64> = contest.get("organization_id");
+    let format: String = contest.get("format");
+
+    let is_curator = auth.0.as_ref().map(|u| {
+        u.is_superuser || u.is_staff || u.has_perm("see_private_contest") || u.has_perm("edit_all_contest")
+    }).unwrap_or(false);
+
+    let is_org_member_viewer = if let (Some(u), Some(oid)) = (auth.0.as_ref(), contest_org_id) {
+        super::organizations::is_org_member_user(&pool, oid as i32, u.id).await
+    } else {
+        false
+    };
+
+    if is_private && !is_curator && !is_org_member_viewer {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Private contest scoreboard access restricted" })),
+        )
+            .into_response();
+    }
+
+    let sub_rows = sqlx::query(
+        r#"
+        SELECT s.id, u.username, s.points, s.verdict, s.submitted_at, p.code as problem_code,
+               COALESCE((
+                   SELECT o.short_name
+                   FROM organization_members om
+                   JOIN organizations o ON om.organization_id = o.id
+                   WHERE om.user_id = u.id AND o.short_name <> ''
+                   ORDER BY (o.id::bigint = $2) DESC, om.joined_at ASC
+                   LIMIT 1
+               ), '') AS org_short_name
+        FROM submissions s
+        JOIN users u ON s.user_id = u.id
+        JOIN problems p ON s.problem_id = p.id
+        WHERE s.contest_id = $1
+        ORDER BY s.submitted_at ASC
+        "#,
+    )
+    .bind(contest_id)
+    .bind(contest_org_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default();
+
+    let now = chrono::Utc::now();
+    let is_currently_frozen = is_frozen && freeze_time.map(|ft| now >= ft).unwrap_or(false);
+
+    let mut standings = Vec::new();
+    for row in sub_rows {
+        let submitted_at: chrono::DateTime<chrono::Utc> = row.get("submitted_at");
+        let mut verdict: String = row.get("verdict");
+        let mut points: f64 = row.get("points");
+
+        // Apply freeze mask for regular users
+        if is_currently_frozen && !is_curator {
+            if let Some(ft) = freeze_time {
+                if submitted_at >= ft {
+                    verdict = "?".to_string();
+                    points = 0.0;
+                }
+            }
+        }
+
+        standings.push(serde_json::json!({
+            "user": row.get::<String, _>("username"),
+            "org_short_name": row.get::<String, _>("org_short_name"),
+            "problem": row.get::<String, _>("problem_code"),
+            "points": points,
+            "verdict": verdict,
+            "submitted_at": submitted_at
+        }));
+    }
+
+    Json(serde_json::json!({
+        "status": "success",
+        "data": {
+            "contest_key": key,
+            "format": format,
+            "is_frozen": is_frozen,
+            "is_currently_frozen": is_currently_frozen,
+            "standings": standings
+        }
+    }))
+    .into_response()
+}
+
+async fn register_contest(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(key): Path<String>,
+    crate::error::AppJson(payload): crate::error::AppJson<ContestRegisterPayload>,
+) -> impl IntoResponse {
+    let contest = sqlx::query("SELECT id, access_code FROM contests WHERE key = $1")
+        .bind(&key)
+        .fetch_optional(&pool)
+        .await;
+
+    match contest {
+        Ok(Some(c)) => {
+            let contest_id: i32 = c.get("id");
+            let req_code: Option<String> = c.get("access_code");
+
+            if let Some(expected_code) = req_code {
+                if payload.access_code.as_deref() != Some(&expected_code) && !user.is_superuser {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "error": "Invalid contest access code" })),
+                    )
+                        .into_response();
+                }
+            }
+
+            let is_virtual = payload.is_virtual.unwrap_or(false);
+            let virtual_start = if is_virtual { Some(chrono::Utc::now()) } else { None };
+
+            let res = sqlx::query(
+                r#"
+                INSERT INTO contest_registrations (contest_id, user_id, is_virtual, virtual_start_time)
+                VALUES ($1, $2, $3, $4)
+                ON CONFLICT (contest_id, user_id) DO UPDATE
+                SET is_virtual = EXCLUDED.is_virtual, virtual_start_time = EXCLUDED.virtual_start_time
+                "#,
+            )
+            .bind(contest_id)
+            .bind(user.id)
+            .bind(is_virtual)
+            .bind(virtual_start)
+            .execute(&pool)
+            .await;
+
+            match res {
+                Ok(_) => Json(serde_json::json!({
+                    "status": "success",
+                    "message": format!("Registered user {} for contest {}", user.username, key),
+                    "is_virtual": is_virtual
+                }))
+                .into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Contest not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn rate_contest(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(key): Path<String>,
+) -> impl IntoResponse {
+    if !user.has_perm("contest_rating") && !user.is_superuser {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission 'contest_rating' required" })),
+        )
+            .into_response();
+    }
+
+    let contest_row = sqlx::query("SELECT id FROM contests WHERE key = $1")
+        .bind(&key)
+        .fetch_optional(&pool)
+        .await;
+
+    let contest_id: i32 = match contest_row {
+        Ok(Some(c)) => c.get("id"),
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Contest not found" })),
+            )
+                .into_response();
+        }
+    };
+
+    let sub_rows = sqlx::query(
+        r#"
+        SELECT u.id as user_id, u.username, COALESCE(p.rating, 1500) as rating, COALESCE(SUM(s.points), 0.0) as total_score
+        FROM contest_registrations cr
+        JOIN users u ON cr.user_id = u.id
+        LEFT JOIN profiles p ON u.id = p.user_id
+        LEFT JOIN submissions s ON s.contest_id = cr.contest_id AND s.user_id = u.id
+        WHERE cr.contest_id = $1
+        GROUP BY u.id, u.username, p.rating
+        ORDER BY total_score DESC
+        "#,
+    )
+    .bind(contest_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default();
+
+    let mut participants = Vec::new();
+    for (rank, row) in sub_rows.iter().enumerate() {
+        let uid: i32 = row.get("user_id");
+        let r: i32 = row.get("rating");
+        participants.push(ParticipantRating {
+            user_id: uid as i64,
+            current_rating: r as f64,
+            current_volatility: 400.0,
+            rank: rank + 1,
+        });
+    }
+
+    let changes = calculate_ratings(&participants);
+
+    for change in &changes {
+        let new_r = change.new_rating.round() as i32;
+        let _ = sqlx::query("UPDATE profiles SET rating = $1 WHERE user_id = $2")
+            .bind(new_r)
+            .bind(change.user_id as i32)
+            .execute(&pool)
+            .await;
+    }
+
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO audit_logs (actor_id, action, target_type, target_id, details)
+        VALUES ($1, 'rate_contest', 'contest', $2, $3)
+        "#,
+    )
+    .bind(user.id)
+    .bind(contest_id)
+    .bind(serde_json::json!({ "participants_rated": participants.len() }))
+    .execute(&pool)
+    .await;
+
+    Json(serde_json::json!({
+        "status": "success",
+        "message": format!("Successfully recalculated ratings for contest {}", key),
+        "participants_rated": participants.len()
+    }))
+    .into_response()
+}
+
+// 5. Submissions
+async fn list_submissions(
+    State(pool): State<PgPool>,
+    Query(params): Query<PaginationQuery>,
+) -> impl IntoResponse {
+    let sort = match SubmissionSortOrder::parse(params.order_by.as_deref()) {
+        Ok(s) => s,
+        Err(err) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
+    };
+
+    let page = params.page.unwrap_or(1).max(1);
+    let limit = params.limit.unwrap_or(50).clamp(1, 100);
+    let offset = (page - 1) * limit;
+
+    let rows = match sort {
+        SubmissionSortOrder::IdDesc => {
+            sqlx::query(
+                r#"
+                SELECT s.id, u.username, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
+                FROM submissions s
+                JOIN users u ON s.user_id = u.id
+                JOIN problems p ON s.problem_id = p.id
+                WHERE ($1::text IS NULL OR p.code = $1)
+                  AND ($2::text IS NULL OR u.username = $2)
+                  AND ($3::text IS NULL OR s.language = $3)
+                  AND ($4::text IS NULL OR s.verdict = $4)
+                ORDER BY s.id DESC
+                LIMIT $5 OFFSET $6
+                "#,
+            )
+            .bind(params.problem).bind(params.user).bind(params.language).bind(params.verdict).bind(limit).bind(offset)
+            .fetch_all(&pool).await
+        }
+        SubmissionSortOrder::IdAsc => {
+            sqlx::query(
+                r#"
+                SELECT s.id, u.username, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
+                FROM submissions s
+                JOIN users u ON s.user_id = u.id
+                JOIN problems p ON s.problem_id = p.id
+                WHERE ($1::text IS NULL OR p.code = $1)
+                  AND ($2::text IS NULL OR u.username = $2)
+                  AND ($3::text IS NULL OR s.language = $3)
+                  AND ($4::text IS NULL OR s.verdict = $4)
+                ORDER BY s.id ASC
+                LIMIT $5 OFFSET $6
+                "#,
+            )
+            .bind(params.problem).bind(params.user).bind(params.language).bind(params.verdict).bind(limit).bind(offset)
+            .fetch_all(&pool).await
+        }
+        SubmissionSortOrder::TimeDesc => {
+            sqlx::query(
+                r#"
+                SELECT s.id, u.username, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
+                FROM submissions s
+                JOIN users u ON s.user_id = u.id
+                JOIN problems p ON s.problem_id = p.id
+                WHERE ($1::text IS NULL OR p.code = $1)
+                  AND ($2::text IS NULL OR u.username = $2)
+                  AND ($3::text IS NULL OR s.language = $3)
+                  AND ($4::text IS NULL OR s.verdict = $4)
+                ORDER BY s.time_taken DESC, s.id DESC
+                LIMIT $5 OFFSET $6
+                "#,
+            )
+            .bind(params.problem).bind(params.user).bind(params.language).bind(params.verdict).bind(limit).bind(offset)
+            .fetch_all(&pool).await
+        }
+        SubmissionSortOrder::MemoryDesc => {
+            sqlx::query(
+                r#"
+                SELECT s.id, u.username, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
+                FROM submissions s
+                JOIN users u ON s.user_id = u.id
+                JOIN problems p ON s.problem_id = p.id
+                WHERE ($1::text IS NULL OR p.code = $1)
+                  AND ($2::text IS NULL OR u.username = $2)
+                  AND ($3::text IS NULL OR s.language = $3)
+                  AND ($4::text IS NULL OR s.verdict = $4)
+                ORDER BY s.memory_taken DESC, s.id DESC
+                LIMIT $5 OFFSET $6
+                "#,
+            )
+            .bind(params.problem).bind(params.user).bind(params.language).bind(params.verdict).bind(limit).bind(offset)
+            .fetch_all(&pool).await
+        }
+    };
+
+    match rows {
+        Ok(submissions) => {
+            let data: Vec<_> = submissions
+                .into_iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "id": s.get::<i32, _>("id"),
+                        "username": s.get::<String, _>("username"),
+                        "problem": s.get::<String, _>("problem_code"),
+                        "language": s.get::<String, _>("language"),
+                        "verdict": s.get::<String, _>("verdict"),
+                        "points": s.get::<f64, _>("points"),
+                        "time_taken": s.get::<f64, _>("time_taken"),
+                        "memory_taken": s.get::<i32, _>("memory_taken"),
+                        "submitted_at": s.get::<chrono::DateTime<chrono::Utc>, _>("submitted_at"),
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_submission(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    crate::error::AppJson(payload): crate::error::AppJson<SubmitPayload>,
+) -> impl IntoResponse {
+    if user.is_banned {
+        return crate::error::sanitized_error(
+            StatusCode::FORBIDDEN,
+            "Banned user attempted submission",
+        )
+        .into_response();
+    }
+
+    let prob = sqlx::query(
+        "SELECT id, is_public, author_id, is_organization_private, organization_id::bigint AS organization_id, allowed_languages FROM problems WHERE code = $1",
+    )
+    .bind(&payload.problem_code)
+    .fetch_optional(&pool)
+    .await;
+
+    let problem_id: i32 = match prob {
+        Ok(Some(p)) => {
+            let pid: i32 = p.get("id");
+            let is_public: bool = p.get("is_public");
+            let author_id: Option<i32> = p.get("author_id");
+            let is_org_private: bool = p.get("is_organization_private");
+            let organization_id: Option<i64> = p.get("organization_id");
+            let allowed_languages: Vec<String> = p.get("allowed_languages");
+
+            if is_user_banned_from_problem(&pool, pid, user.id).await {
+                return crate::error::sanitized_error(
+                    StatusCode::FORBIDDEN,
+                    "User banned from this problem attempted submission",
+                )
+                .into_response();
+            }
+
+            if !can_user_view_problem(
+                &pool,
+                pid,
+                is_public,
+                author_id,
+                is_org_private,
+                organization_id,
+                Some(&user),
+            )
+            .await
+            {
+                return crate::error::sanitized_error(
+                    StatusCode::FORBIDDEN,
+                    "Unauthorized user attempted submission to restricted problem",
+                )
+                .into_response();
+            }
+
+            if !allowed_languages.is_empty() {
+                let req_lang = payload.language.trim().to_uppercase();
+                let family_lang = match req_lang.as_str() {
+                    "CPP20" | "CPP23" | "CPP" => "CPP14",
+                    "C" => "C11",
+                    other => other,
+                };
+                let lang_ok = allowed_languages
+                    .iter()
+                    .any(|al| al.eq_ignore_ascii_case(&req_lang) || al.eq_ignore_ascii_case(family_lang));
+                if !lang_ok {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "Selected language is not allowed for this problem." })),
+                    )
+                        .into_response();
+                }
+            }
+
+            pid
+        }
+        _ => {
+            return crate::error::sanitized_error(
+                StatusCode::NOT_FOUND,
+                "Problem not found for submission",
+            )
+            .into_response();
+        }
+    };
+
+    let insert_res = sqlx::query(
+        r#"
+        INSERT INTO submissions (user_id, problem_id, contest_id, language, source_code, verdict, points)
+        VALUES ($1, $2, $3, $4, $5, 'QU', 0.0)
+        RETURNING id, submitted_at
+        "#,
+    )
+    .bind(user.id)
+    .bind(problem_id)
+    .bind(payload.contest_id)
+    .bind(&payload.language)
+    .bind(&payload.source_code)
+    .fetch_one(&pool)
+    .await;
+
+    match insert_res {
+        Ok(row) => {
+            let sub_id: i32 = row.get("id");
+
+            // Query problem limits & policy flags
+            let prob_info = sqlx::query(
+                "SELECT time_limit, memory_limit, short_circuit, partial_points FROM problems WHERE id = $1",
+            )
+            .bind(problem_id)
+            .fetch_one(&pool)
+            .await;
+
+            let (time_limit_s, memory_limit_kb, short_circuit, partial_points) = match prob_info {
+                Ok(p) => (
+                    p.get::<f64, _>("time_limit"),
+                    p.get::<i32, _>("memory_limit") as u64,
+                    p.get::<bool, _>("short_circuit"),
+                    p.get::<bool, _>("partial_points"),
+                ),
+                _ => (1.0, 65536u64, false, true),
+            };
+            let time_limit_ms = (time_limit_s * 1000.0) as u64;
+
+            // Query problem_data config if configured
+            let pdata_row = sqlx::query(
+                r#"
+                SELECT grader, io_method, io_input_file, io_output_file,
+                       checker, checker_args, custom_checker_file, output_limit_length
+                FROM problem_data
+                WHERE problem_id = $1
+                "#,
+            )
+            .bind(problem_id as i64)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten();
+
+            let (
+                grader,
+                io_method,
+                io_input_file,
+                io_output_file,
+                checker,
+                checker_args,
+                custom_checker_file,
+                output_limit_length,
+            ) = if let Some(ref pd) = pdata_row {
+                (
+                    pd.get::<String, _>("grader"),
+                    pd.get::<String, _>("io_method"),
+                    pd.get::<String, _>("io_input_file"),
+                    pd.get::<String, _>("io_output_file"),
+                    pd.get::<String, _>("checker"),
+                    pd.get::<String, _>("checker_args"),
+                    pd.get::<String, _>("custom_checker_file"),
+                    pd.get::<Option<i64>, _>("output_limit_length").map(|v| v as u64),
+                )
+            } else {
+                (
+                    "standard".to_string(),
+                    "standard".to_string(),
+                    String::new(),
+                    String::new(),
+                    "standard".to_string(),
+                    String::new(),
+                    String::new(),
+                    None,
+                )
+            };
+
+            // Query uploaded problem_testcases first; fall back to legacy testcases table
+            let ptc_rows = sqlx::query(
+                r#"
+                SELECT id, case_type, input_file, output_file, points, is_pretest, batch_number
+                FROM problem_testcases
+                WHERE problem_id = $1
+                ORDER BY order_index ASC, id ASC
+                "#,
+            )
+            .bind(problem_id as i64)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
+
+            let mut testcase_jobs = Vec::new();
+            let mut use_problem_dir = false;
+
+            if !ptc_rows.is_empty() {
+                use_problem_dir = true;
+                let mut batch_points_map: std::collections::HashMap<i32, f64> =
+                    std::collections::HashMap::new();
+                for r in &ptc_rows {
+                    let ctype: String = r.get("case_type");
+                    if ctype == "batch_start" {
+                        let bn: i32 = r.get("batch_number");
+                        let bpts: f64 = r.get("points");
+                        batch_points_map.insert(bn, bpts);
+                    }
+                }
+                for r in ptc_rows {
+                    let ctype: String = r.get("case_type");
+                    if ctype != "normal" {
+                        continue;
+                    }
+                    let bn: i32 = r.get("batch_number");
+                    let bpts = *batch_points_map.get(&bn).unwrap_or(&0.0);
+                    testcase_jobs.push(tyyoj_shared::bridge::TestCaseJob {
+                        id: r.get::<i64, _>("id") as i32,
+                        input_data: String::new(),
+                        output_data: String::new(),
+                        points: r.get::<f64, _>("points"),
+                        case_type: ctype,
+                        input_file: r.get("input_file"),
+                        output_file: r.get("output_file"),
+                        batch_number: bn,
+                        batch_points: bpts,
+                        is_pretest: r.get("is_pretest"),
+                    });
+                }
+            }
+
+            if testcase_jobs.is_empty() {
+                let tc_rows = sqlx::query(
+                    "SELECT id, input_data, output_data, points, is_pretest FROM testcases WHERE problem_id = $1 ORDER BY order_num ASC",
+                )
+                .bind(problem_id)
+                .fetch_all(&pool)
+                .await
+                .unwrap_or_default();
+
+                for tc in tc_rows {
+                    testcase_jobs.push(tyyoj_shared::bridge::TestCaseJob {
+                        id: tc.get("id"),
+                        input_data: tc.get("input_data"),
+                        output_data: tc.get("output_data"),
+                        points: tc.get::<i32, _>("points") as f64,
+                        case_type: "normal".to_string(),
+                        input_file: String::new(),
+                        output_file: String::new(),
+                        batch_number: 0,
+                        batch_points: 0.0,
+                        is_pretest: tc.get("is_pretest"),
+                    });
+                }
+            }
+
+            if testcase_jobs.is_empty() {
+                testcase_jobs.push(tyyoj_shared::bridge::TestCaseJob {
+                    id: 1,
+                    input_data: "2 3\n".into(),
+                    output_data: "5\n".into(),
+                    points: 100.0,
+                    case_type: "normal".to_string(),
+                    input_file: String::new(),
+                    output_file: String::new(),
+                    batch_number: 0,
+                    batch_points: 0.0,
+                    is_pretest: false,
+                });
+            }
+
+            let job = tyyoj_shared::bridge::SubmissionJob {
+                submission_id: sub_id,
+                problem_code: payload.problem_code.clone(),
+                language: payload.language.clone(),
+                source_code: payload.source_code.clone(),
+                time_limit_ms,
+                memory_limit_kb,
+                testcases: testcase_jobs,
+                grader,
+                io_method,
+                io_input_file,
+                io_output_file,
+                checker,
+                checker_args,
+                custom_checker_file,
+                output_limit_length,
+                short_circuit,
+                partial_points,
+                use_problem_dir,
+            };
+
+            let mut final_verdict = "QU".to_string();
+            let mut final_time = 0.0;
+            let mut final_memory = 0;
+
+            if let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
+                // Dispatch to connected judge daemon with a timeout
+                if let Ok(res) = dispatcher.dispatch(job, std::time::Duration::from_secs(30)).await {
+                    final_verdict = res.verdict.clone();
+                    final_time = res.time_taken_ms as f64 / 1000.0;
+                    final_memory = res.memory_taken_kb as i32;
+
+                    // Update submission record
+                    let _ = sqlx::query(
+                        r#"
+                        UPDATE submissions
+                        SET verdict = $1, points = $2, time_taken = $3, memory_taken = $4
+                        WHERE id = $5
+                        "#,
+                    )
+                    .bind(&res.verdict)
+                    .bind(res.points)
+                    .bind(final_time)
+                    .bind(final_memory)
+                    .bind(sub_id)
+                    .execute(&pool)
+                    .await;
+
+                    // Insert testcase telemetry
+                    for tc in res.testcases {
+                        let _ = sqlx::query(
+                            r#"
+                            INSERT INTO submission_testcases (submission_id, testcase_id, verdict, points, time_taken, memory_taken, stdout, stderr)
+                            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                            "#,
+                        )
+                        .bind(sub_id)
+                        .bind(tc.testcase_id)
+                        .bind(&tc.verdict)
+                        .bind(tc.points)
+                        .bind(tc.time_taken_ms as f64 / 1000.0)
+                        .bind(tc.memory_taken_kb as i32)
+                        .bind(&tc.stdout)
+                        .bind(&tc.stderr)
+                        .execute(&pool)
+                        .await;
+                    }
+                }
+            }
+
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "status": "success",
+                    "submission_id": sub_id,
+                    "verdict": final_verdict,
+                    "problem": payload.problem_code,
+                    "language": payload.language,
+                    "memory_taken": final_memory,
+                    "time_taken": final_time,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_submission(State(pool): State<PgPool>, Path(id): Path<i32>) -> impl IntoResponse {
+    let row = sqlx::query(
+        r#"
+        SELECT s.id, u.username, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
+        FROM submissions s
+        JOIN users u ON s.user_id = u.id
+        JOIN problems p ON s.problem_id = p.id
+        WHERE s.id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(&pool)
+    .await;
+
+    match row {
+        Ok(Some(s)) => {
+            let tc_rows = sqlx::query(
+                r#"
+                SELECT testcase_id, verdict, points, time_taken, memory_taken, stdout, stderr
+                FROM submission_testcases
+                WHERE submission_id = $1
+                ORDER BY id ASC
+                "#,
+            )
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
+
+            let testcases: Vec<_> = tc_rows
+                .into_iter()
+                .map(|tc| {
+                    serde_json::json!({
+                        "testcase_id": tc.get::<Option<i32>, _>("testcase_id"),
+                        "verdict": tc.get::<String, _>("verdict"),
+                        "points": tc.get::<f64, _>("points"),
+                        "time_taken": tc.get::<f64, _>("time_taken"),
+                        "memory_taken": tc.get::<i32, _>("memory_taken"),
+                        "stdout": tc.get::<Option<String>, _>("stdout"),
+                        "stderr": tc.get::<Option<String>, _>("stderr"),
+                    })
+                })
+                .collect();
+
+            Json(serde_json::json!({
+                "status": "success",
+                "data": {
+                    "id": s.get::<i32, _>("id"),
+                    "username": s.get::<String, _>("username"),
+                    "problem": s.get::<String, _>("problem_code"),
+                    "language": s.get::<String, _>("language"),
+                    "verdict": s.get::<String, _>("verdict"),
+                    "points": s.get::<f64, _>("points"),
+                    "time_taken": s.get::<f64, _>("time_taken"),
+                    "memory_taken": s.get::<i32, _>("memory_taken"),
+                    "submitted_at": s.get::<chrono::DateTime<chrono::Utc>, _>("submitted_at"),
+                    "testcases": testcases,
+                }
+            }))
+            .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Submission not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_submission_source(
+    auth: OptionalAuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i32>,
+) -> impl IntoResponse {
+    let row = sqlx::query(
+        r#"
+        SELECT s.id, s.user_id, s.source_code, s.language, p.is_public, p.allow_source_access, p.submission_source_visibility, p.id as problem_id
+        FROM submissions s
+        JOIN problems p ON s.problem_id = p.id
+        WHERE s.id = $1
+        "#,
+    )
+    .bind(id)
+    .fetch_optional(&pool)
+    .await;
+
+    match row {
+        Ok(Some(s)) => {
+            let sub_user_id: i32 = s.get("user_id");
+            let problem_is_public: bool = s.get("is_public");
+            let allow_source_access: bool = s.get("allow_source_access");
+            let sub_vis: String = s.get("submission_source_visibility");
+            let problem_id: i32 = s.get("problem_id");
+
+            let user = match auth.0 {
+                Some(u) => u,
+                None => {
+                    return crate::error::sanitized_error(
+                        StatusCode::UNAUTHORIZED,
+                        "Unauthenticated source view attempt",
+                    )
+                    .into_response();
+                }
+            };
+
+            let ac_check = sqlx::query(
+                "SELECT 1 FROM submissions WHERE user_id = $1 AND problem_id = $2 AND verdict = 'AC' LIMIT 1"
+            )
+            .bind(user.id)
+            .bind(problem_id)
+            .fetch_optional(&pool)
+            .await;
+
+            let has_ac = matches!(ac_check, Ok(Some(_)));
+
+            let allowed = match sub_vis.as_str() {
+                "hidden" => user.is_superuser || user.has_perm("view_all_submission") || user.id == sub_user_id,
+                "always" => user.is_superuser || user.has_perm("view_all_submission") || user.id == sub_user_id || problem_is_public,
+                "after_ac" => user.can_access_submission_source(sub_user_id, problem_is_public, has_ac, true),
+                _ => user.can_access_submission_source(sub_user_id, problem_is_public, has_ac, allow_source_access),
+            };
+
+            if !allowed {
+                return crate::error::sanitized_error(
+                    StatusCode::FORBIDDEN,
+                    "Submission source access denied",
+                )
+                .into_response();
+            }
+
+            Json(serde_json::json!({
+                "status": "success",
+                "data": {
+                    "id": id,
+                    "language": s.get::<String, _>("language"),
+                    "source_code": s.get::<String, _>("source_code"),
+                }
+            }))
+            .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Submission not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// 6. Organizations (core handlers delegated to api::organizations)
+async fn create_organization(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    crate::error::AppJson(payload): crate::error::AppJson<CreateOrgPayload>,
+) -> impl IntoResponse {
+    let res = sqlx::query(
+        r#"
+        INSERT INTO organizations (slug, name, about, access_code)
+        VALUES ($1, $2, $3, COALESCE($4, ''))
+        RETURNING id
+        "#,
+    )
+    .bind(&payload.slug)
+    .bind(&payload.name)
+    .bind(payload.about.unwrap_or_default())
+    .bind(payload.access_code)
+    .fetch_one(&pool)
+    .await;
+
+    match res {
+        Ok(row) => {
+            let org_id: i32 = row.get("id");
+            let _ = sqlx::query(
+                "INSERT INTO organization_members (organization_id, user_id, is_admin) VALUES ($1, $2, TRUE) ON CONFLICT (organization_id, user_id) DO UPDATE SET is_admin = TRUE"
+            )
+            .bind(org_id)
+            .bind(user.id)
+            .execute(&pool)
+            .await;
+            let _ = sqlx::query(
+                "INSERT INTO organization_admins (organization_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+            )
+            .bind(org_id as i64)
+            .bind(user.id as i64)
+            .execute(&pool)
+            .await;
+
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "status": "success",
+                    "message": "Organization created",
+                    "id": org_id,
+                    "slug": payload.slug
+                })),
+            )
+                .into_response()
+        }
+        Err(_) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Failed to create organization." })),
+        )
+            .into_response(),
+    }
+}
+
+async fn save_organization_translation(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path((slug, lang)): Path<(String, String)>,
+    crate::error::AppJson(payload): crate::error::AppJson<OrganizationTranslationPayload>,
+) -> impl IntoResponse {
+    let lang_lower = lang.trim().to_lowercase();
+    if lang_lower != "vi" && lang_lower != "en" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid language. Allowed values: vi, en" })),
+        )
+            .into_response();
+    }
+
+    let org = sqlx::query("SELECT id FROM organizations WHERE slug = $1")
+        .bind(&slug)
+        .fetch_optional(&pool)
+        .await;
+
+    let org_id = match org {
+        Ok(Some(row)) => row.get::<i32, _>("id"),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Organization not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let can_edit = super::organizations::is_org_admin_user(&pool, org_id, &user).await;
+
+    if !can_edit {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission denied to edit this organization translation" })),
+        )
+            .into_response();
+    }
+
+    let name = payload.name.unwrap_or_default();
+    let about = payload.about.unwrap_or_default();
+    let notice = payload.notice.unwrap_or_default();
+
+    let res = sqlx::query(
+        r#"
+        INSERT INTO judge_organizationtranslation (organization_id, lang, name, about, notice, updated_at)
+        VALUES ($1, $2, $3, $4, $5, NOW())
+        ON CONFLICT (organization_id, lang) DO UPDATE SET
+            name = EXCLUDED.name,
+            about = EXCLUDED.about,
+            notice = EXCLUDED.notice,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(org_id)
+    .bind(&lang_lower)
+    .bind(&name)
+    .bind(&about)
+    .bind(&notice)
+    .execute(&pool)
+    .await;
+
+    match res {
+        Ok(_) => Json(serde_json::json!({
+            "status": "success",
+            "message": "Organization translation saved successfully",
+            "lang": lang_lower
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_organization_translation(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path((slug, lang)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let lang_lower = lang.trim().to_lowercase();
+    if lang_lower != "vi" && lang_lower != "en" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid language. Allowed values: vi, en" })),
+        )
+            .into_response();
+    }
+
+    let org = sqlx::query("SELECT id FROM organizations WHERE slug = $1")
+        .bind(&slug)
+        .fetch_optional(&pool)
+        .await;
+
+    let org_id = match org {
+        Ok(Some(row)) => row.get::<i32, _>("id"),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Organization not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let can_edit = super::organizations::is_org_admin_user(&pool, org_id, &user).await;
+
+    if !can_edit {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission denied to delete this organization translation" })),
+        )
+            .into_response();
+    }
+
+    let _ = sqlx::query("DELETE FROM judge_organizationtranslation WHERE organization_id = $1 AND lang = $2")
+        .bind(org_id)
+        .bind(&lang_lower)
+        .execute(&pool)
+        .await;
+
+    Json(serde_json::json!({
+        "status": "success",
+        "message": "Organization translation deleted successfully"
+    }))
+    .into_response()
+}
+
+// join_organization moved to api::organizations
+
+// 7. Comments
+async fn list_comments(State(pool): State<PgPool>, Query(params): Query<PaginationQuery>) -> impl IntoResponse {
+    let page = params.page.unwrap_or(1).max(1);
+    let limit = params.limit.unwrap_or(50).clamp(1, 100);
+    let offset = (page - 1) * limit;
+
+    let rows = sqlx::query(
+        r#"
+        SELECT c.id, u.username, c.body, c.score, c.is_locked, c.created_at, p.code as problem_code
+        FROM comments c
+        JOIN users u ON c.user_id = u.id
+        LEFT JOIN problems p ON c.problem_id = p.id
+        WHERE ($1::text IS NULL OR p.code = $1)
+        ORDER BY c.id ASC
+        LIMIT $2 OFFSET $3
+        "#,
+    )
+    .bind(params.problem)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&pool)
+    .await;
+
+    match rows {
+        Ok(comments) => {
+            let data: Vec<_> = comments
+                .into_iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "id": c.get::<i32, _>("id"),
+                        "username": c.get::<String, _>("username"),
+                        "body": c.get::<String, _>("body"),
+                        "score": c.get::<i32, _>("score"),
+                        "is_locked": c.get::<bool, _>("is_locked"),
+                        "created_at": c.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_comment(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    crate::error::AppJson(payload): crate::error::AppJson<CommentPayload>,
+) -> impl IntoResponse {
+    if user.is_muted {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Muted users cannot post comments" })),
+        )
+            .into_response();
+    }
+
+    let mut problem_id: Option<i32> = None;
+    if let Some(code) = payload.problem_code {
+        let prob = sqlx::query("SELECT id FROM problems WHERE code = $1")
+            .bind(&code)
+            .fetch_optional(&pool)
+            .await;
+        if let Ok(Some(p)) = prob {
+            problem_id = Some(p.get("id"));
+        }
+    }
+
+    let res = sqlx::query(
+        r#"
+        INSERT INTO comments (user_id, problem_id, body)
+        VALUES ($1, $2, $3)
+        RETURNING id, created_at
+        "#,
+    )
+    .bind(user.id)
+    .bind(problem_id)
+    .bind(&payload.body)
+    .fetch_one(&pool)
+    .await;
+
+    match res {
+        Ok(row) => (
+            StatusCode::CREATED,
+            Json(serde_json::json!({
+                "status": "success",
+                "id": row.get::<i32, _>("id"),
+                "username": user.username,
+                "body": payload.body,
+                "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+            })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// 8. Blogs
+async fn list_blogs(
+    auth: OptionalAuthUser,
+    headers: HeaderMap,
+    State(pool): State<PgPool>,
+    Query(params): Query<PaginationQuery>,
+) -> impl IntoResponse {
+    let resolved_lang = resolve_lang(params.lang.as_deref(), &auth, &headers);
+    let rows = sqlx::query(
+        r#"
+        SELECT b.id, b.slug, COALESCE(bt.title, b.title) as title, COALESCE(bt.content, b.content) as content,
+               b.is_pinned, b.created_at, u.username, b.organization_id::bigint AS organization_id
+        FROM blogs b
+        JOIN users u ON b.user_id = u.id
+        LEFT JOIN judge_blogposttranslation bt ON b.id = bt.blogpost_id AND bt.lang = $1
+        ORDER BY b.is_pinned DESC, b.created_at DESC
+        LIMIT 50
+        "#,
+    )
+    .bind(&resolved_lang)
+    .fetch_all(&pool)
+    .await;
+
+    match rows {
+        Ok(blogs) => {
+            let data: Vec<_> = blogs
+                .into_iter()
+                .map(|b| {
+                    let slug: Option<String> = b.get("slug");
+                    serde_json::json!({
+                        "id": b.get::<i32, _>("id"),
+                        "slug": slug.unwrap_or_else(|| format!("{}", b.get::<i32, _>("id"))),
+                        "title": b.get::<String, _>("title"),
+                        "content": b.get::<String, _>("content"),
+                        "is_pinned": b.get::<bool, _>("is_pinned"),
+                        "organization_id": b.get::<Option<i64>, _>("organization_id"),
+                        "created_at": b.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+                        "author": b.get::<String, _>("username"),
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_blog_by_slug(
+    auth: OptionalAuthUser,
+    headers: HeaderMap,
+    State(pool): State<PgPool>,
+    Path(slug): Path<String>,
+    Query(params): Query<PaginationQuery>,
+) -> impl IntoResponse {
+    let resolved_lang = resolve_lang(params.lang.as_deref(), &auth, &headers);
+
+    let row = sqlx::query(
+        r#"
+        SELECT b.id, b.slug, b.title, b.content, b.is_pinned, b.created_at, u.username, b.user_id
+        FROM blogs b
+        JOIN users u ON b.user_id = u.id
+        WHERE b.slug = $1 OR b.id::text = $1
+        "#,
+    )
+    .bind(&slug)
+    .fetch_optional(&pool)
+    .await;
+
+    match row {
+        Ok(Some(b)) => {
+            let blog_id: i32 = b.get("id");
+
+            // Fetch translations from judge_blogposttranslation
+            let trans_rows = sqlx::query(
+                r#"
+                SELECT lang, title, content, summary
+                FROM judge_blogposttranslation
+                WHERE blogpost_id = $1
+                "#,
+            )
+            .bind(blog_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
+
+            let mut available_languages = Vec::new();
+            let mut translations_map = serde_json::Map::new();
+            let mut cur_trans: Option<serde_json::Value> = None;
+            let mut fallback_trans: Option<serde_json::Value> = None;
+
+            for tr in trans_rows {
+                let l: String = tr.get("lang");
+                available_languages.push(l.clone());
+                let t_val = serde_json::json!({
+                    "title": tr.get::<String, _>("title"),
+                    "content": tr.get::<String, _>("content"),
+                    "summary": tr.get::<String, _>("summary"),
+                });
+                if l == resolved_lang {
+                    cur_trans = Some(t_val.clone());
+                } else if fallback_trans.is_none() {
+                    fallback_trans = Some(t_val.clone());
+                }
+                translations_map.insert(l, t_val);
+            }
+
+            if available_languages.is_empty() {
+                available_languages = vec!["vi".into(), "en".into()];
+            }
+
+            let active = cur_trans.or(fallback_trans);
+            let title = active.as_ref().and_then(|t| t.get("title")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| b.get::<String, _>("title"));
+            let content = active.as_ref().and_then(|t| t.get("content")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| b.get::<String, _>("content"));
+            let summary = active.as_ref().and_then(|t| t.get("summary")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+            Json(serde_json::json!({
+                "status": "success",
+                "data": {
+                    "id": blog_id,
+                    "slug": b.get::<Option<String>, _>("slug").unwrap_or_else(|| blog_id.to_string()),
+                    "title": title,
+                    "content": content,
+                    "summary": summary,
+                    "is_pinned": b.get::<bool, _>("is_pinned"),
+                    "created_at": b.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+                    "author": b.get::<String, _>("username"),
+                    "lang": resolved_lang,
+                    "available_languages": available_languages,
+                    "translations": translations_map,
+                }
+            }))
+            .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Blog post not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn save_blog_translation(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path((slug, lang)): Path<(String, String)>,
+    crate::error::AppJson(payload): crate::error::AppJson<BlogPostTranslationPayload>,
+) -> impl IntoResponse {
+    let lang_lower = lang.trim().to_lowercase();
+    if lang_lower != "vi" && lang_lower != "en" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid language. Allowed values: vi, en" })),
+        )
+            .into_response();
+    }
+
+    let blog = sqlx::query("SELECT id, user_id FROM blogs WHERE slug = $1 OR id::text = $1")
+        .bind(&slug)
+        .fetch_optional(&pool)
+        .await;
+
+    let (blog_id, author_id) = match blog {
+        Ok(Some(row)) => (row.get::<i32, _>("id"), row.get::<i32, _>("user_id")),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Blog post not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let can_edit = user.is_superuser
+        || user.is_staff
+        || user.has_perm("edit_all_post")
+        || user.has_perm("change_blogpost")
+        || (user.id == author_id);
+
+    if !can_edit {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission denied to edit this blog post translation" })),
+        )
+            .into_response();
+    }
+
+    let title = payload.title.unwrap_or_default();
+    let content = payload.content.unwrap_or_default();
+    let summary = payload.summary.unwrap_or_default();
+
+    let res = sqlx::query(
+        r#"
+        INSERT INTO judge_blogposttranslation (blogpost_id, lang, title, content, summary, updated_at)
+        VALUES ($1, $2, $3, $4, $5, NOW())
+        ON CONFLICT (blogpost_id, lang) DO UPDATE SET
+            title = EXCLUDED.title,
+            content = EXCLUDED.content,
+            summary = EXCLUDED.summary,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(blog_id)
+    .bind(&lang_lower)
+    .bind(&title)
+    .bind(&content)
+    .bind(&summary)
+    .execute(&pool)
+    .await;
+
+    match res {
+        Ok(_) => Json(serde_json::json!({
+            "status": "success",
+            "message": "Blog post translation saved successfully",
+            "lang": lang_lower
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_blog_translation(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path((slug, lang)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let lang_lower = lang.trim().to_lowercase();
+    if lang_lower != "vi" && lang_lower != "en" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid language. Allowed values: vi, en" })),
+        )
+            .into_response();
+    }
+
+    let blog = sqlx::query("SELECT id, user_id FROM blogs WHERE slug = $1 OR id::text = $1")
+        .bind(&slug)
+        .fetch_optional(&pool)
+        .await;
+
+    let (blog_id, author_id) = match blog {
+        Ok(Some(row)) => (row.get::<i32, _>("id"), row.get::<i32, _>("user_id")),
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Blog post not found" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let can_edit = user.is_superuser
+        || user.is_staff
+        || user.has_perm("edit_all_post")
+        || user.has_perm("change_blogpost")
+        || (user.id == author_id);
+
+    if !can_edit {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Permission denied to delete this blog post translation" })),
+        )
+            .into_response();
+    }
+
+    let _ = sqlx::query("DELETE FROM judge_blogposttranslation WHERE blogpost_id = $1 AND lang = $2")
+        .bind(blog_id)
+        .bind(&lang_lower)
+        .execute(&pool)
+        .await;
+
+    Json(serde_json::json!({
+        "status": "success",
+        "message": "Blog post translation deleted successfully"
+    }))
+    .into_response()
+}
+
+async fn create_blog(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    crate::error::AppJson(payload): crate::error::AppJson<BlogPayload>,
+) -> impl IntoResponse {
+    if let Some(org_id) = payload.organization_id {
+        if !super::organizations::is_org_admin_user(&pool, org_id as i32, &user).await {
+            return crate::error::sanitized_error(
+                StatusCode::FORBIDDEN,
+                "Organization admin required to post org blog",
+            )
+            .into_response();
+        }
+    }
+
+    let is_pinned = payload.is_pinned.unwrap_or(false) && (user.is_staff || user.is_superuser);
+    let slug = payload.slug.unwrap_or_else(|| {
+        let clean: String = payload.title.to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let trimmed = clean.trim_matches('-');
+        if trimmed.is_empty() {
+            format!("post-{}", chrono::Utc::now().timestamp())
+        } else {
+            format!("{}-{}", trimmed, chrono::Utc::now().timestamp())
+        }
+    });
+
+    let res = sqlx::query(
+        r#"
+        INSERT INTO blogs (user_id, slug, title, content, is_pinned, organization_id)
+        VALUES ($1, $2, $3, $4, $5, $6)
+        RETURNING id, slug, created_at
+        "#,
+    )
+    .bind(user.id)
+    .bind(&slug)
+    .bind(&payload.title)
+    .bind(&payload.content)
+    .bind(is_pinned)
+    .bind(payload.organization_id)
+    .fetch_one(&pool)
+    .await;
+
+    match res {
+        Ok(row) => {
+            let blog_id: i32 = row.get("id");
+            let blog_slug: String = row.get("slug");
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO judge_blogposttranslation (blogpost_id, lang, title, content, summary)
+                VALUES ($1, 'vi', $2, $3, $4)
+                ON CONFLICT (blogpost_id, lang) DO NOTHING
+                "#,
+            )
+            .bind(blog_id)
+            .bind(&payload.title)
+            .bind(&payload.content)
+            .bind(&payload.title)
+            .execute(&pool)
+            .await;
+
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "status": "success",
+                    "id": blog_id,
+                    "slug": blog_slug,
+                    "title": payload.title,
+                    "author": user.username,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// 9. Support Tickets
+async fn list_tickets(user: AuthUser, State(pool): State<PgPool>) -> impl IntoResponse {
+    let rows = if user.is_staff || user.is_superuser || user.has_perm("view_ticket") {
+        sqlx::query(
+            r#"
+            SELECT t.id, t.title, t.status, t.created_at, u.username
+            FROM tickets t
+            JOIN users u ON t.user_id = u.id
+            ORDER BY t.created_at DESC
+            "#,
+        )
+        .fetch_all(&pool)
+        .await
+    } else {
+        sqlx::query(
+            r#"
+            SELECT t.id, t.title, t.status, t.created_at, u.username
+            FROM tickets t
+            JOIN users u ON t.user_id = u.id
+            WHERE t.user_id = $1
+            ORDER BY t.created_at DESC
+            "#,
+        )
+        .bind(user.id)
+        .fetch_all(&pool)
+        .await
+    };
+
+    match rows {
+        Ok(tickets) => {
+            let data: Vec<_> = tickets
+                .into_iter()
+                .map(|t| {
+                    serde_json::json!({
+                        "id": t.get::<i32, _>("id"),
+                        "title": t.get::<String, _>("title"),
+                        "status": t.get::<String, _>("status"),
+                        "created_at": t.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+                        "author": t.get::<String, _>("username"),
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn create_ticket(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    crate::error::AppJson(payload): crate::error::AppJson<TicketPayload>,
+) -> impl IntoResponse {
+    let ticket_res = sqlx::query(
+        "INSERT INTO tickets (user_id, title, status) VALUES ($1, $2, 'open') RETURNING id"
+    )
+    .bind(user.id)
+    .bind(&payload.title)
+    .fetch_one(&pool)
+    .await;
+
+    match ticket_res {
+        Ok(row) => {
+            let ticket_id: i32 = row.get("id");
+            let _ = sqlx::query(
+                "INSERT INTO ticket_messages (ticket_id, user_id, message) VALUES ($1, $2, $3)"
+            )
+            .bind(ticket_id)
+            .bind(user.id)
+            .bind(&payload.message)
+            .execute(&pool)
+            .await;
+
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "status": "success",
+                    "ticket_id": ticket_id,
+                    "title": payload.title,
+                })),
+            )
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_ticket(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i32>,
+) -> impl IntoResponse {
+    let ticket = sqlx::query(
+        "SELECT t.id, t.user_id, t.title, t.status, t.created_at, u.username FROM tickets t JOIN users u ON t.user_id = u.id WHERE t.id = $1"
+    )
+    .bind(id)
+    .fetch_optional(&pool)
+    .await;
+
+    match ticket {
+        Ok(Some(t)) => {
+            let ticket_user_id: i32 = t.get("user_id");
+            if ticket_user_id != user.id && !user.is_staff && !user.is_superuser && !user.has_perm("view_ticket") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Access denied to ticket" })),
+                )
+                    .into_response();
+            }
+
+            let msg_rows = sqlx::query(
+                r#"
+                SELECT tm.id, tm.message, tm.created_at, u.username
+                FROM ticket_messages tm
+                JOIN users u ON tm.user_id = u.id
+                WHERE tm.ticket_id = $1
+                ORDER BY tm.created_at ASC
+                "#,
+            )
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
+
+            let messages: Vec<_> = msg_rows
+                .into_iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.get::<i32, _>("id"),
+                        "message": m.get::<String, _>("message"),
+                        "author": m.get::<String, _>("username"),
+                        "created_at": m.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+                    })
+                })
+                .collect();
+
+            Json(serde_json::json!({
+                "status": "success",
+                "data": {
+                    "id": t.get::<i32, _>("id"),
+                    "title": t.get::<String, _>("title"),
+                    "status": t.get::<String, _>("status"),
+                    "author": t.get::<String, _>("username"),
+                    "created_at": t.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+                    "messages": messages
+                }
+            }))
+            .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Ticket not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn reply_ticket(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i32>,
+    crate::error::AppJson(payload): crate::error::AppJson<TicketReplyPayload>,
+) -> impl IntoResponse {
+    let ticket = sqlx::query("SELECT user_id FROM tickets WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&pool)
+        .await;
+
+    match ticket {
+        Ok(Some(t)) => {
+            let ticket_user_id: i32 = t.get("user_id");
+            if ticket_user_id != user.id && !user.is_staff && !user.is_superuser && !user.has_perm("reply_ticket") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Access denied to reply to this ticket" })),
+                )
+                    .into_response();
+            }
+
+            let res = sqlx::query(
+                "INSERT INTO ticket_messages (ticket_id, user_id, message) VALUES ($1, $2, $3)"
+            )
+            .bind(id)
+            .bind(user.id)
+            .bind(&payload.message)
+            .execute(&pool)
+            .await;
+
+            match res {
+                Ok(_) => Json(serde_json::json!({
+                    "status": "success",
+                    "message": "Reply posted"
+                }))
+                .into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Ticket not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// 10. URL Shortener
+async fn create_short_url(State(pool): State<PgPool>, crate::error::AppJson(payload): crate::error::AppJson<ShortenPayload>) -> impl IntoResponse {
+    let code = format!("{:x}", rand::random::<u32>());
+
+    let res = sqlx::query("INSERT INTO short_urls (code, target_url) VALUES ($1, $2)")
+        .bind(&code)
+        .bind(&payload.target_url)
+        .execute(&pool)
+        .await;
+
+    match res {
+        Ok(_) => Json(serde_json::json!({
+            "status": "success",
+            "code": code,
+            "short_url": format!("/s/{}", code),
+            "target_url": payload.target_url
+        }))
+        .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn resolve_short_url(State(pool): State<PgPool>, Path(code): Path<String>) -> impl IntoResponse {
+    let row = sqlx::query("SELECT target_url FROM short_urls WHERE code = $1")
+        .bind(&code)
+        .fetch_optional(&pool)
+        .await;
+
+    match row {
+        Ok(Some(r)) => {
+            let _ = sqlx::query("UPDATE short_urls SET clicks = clicks + 1 WHERE code = $1")
+                .bind(&code)
+                .execute(&pool)
+                .await;
+            Json(serde_json::json!({
+                "status": "success",
+                "target_url": r.get::<String, _>("target_url")
+            }))
+            .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Short URL not found" })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// 11. Languages & Navbar
+async fn list_languages(State(pool): State<PgPool>) -> impl IntoResponse {
+    let rows = sqlx::query(
+        "SELECT id, key, name, short_name, common_name, ace_mode FROM languages ORDER BY id ASC"
+    )
+    .fetch_all(&pool)
+    .await;
+
+    match rows {
+        Ok(langs) => {
+            let data: Vec<_> = langs
+                .into_iter()
+                .map(|l| {
+                    serde_json::json!({
+                        "id": l.get::<i32, _>("id"),
+                        "key": l.get::<String, _>("key"),
+                        "name": l.get::<String, _>("name"),
+                        "short_name": l.get::<String, _>("short_name"),
+                        "common_name": l.get::<String, _>("common_name"),
+                        "ace_mode": l.get::<String, _>("ace_mode"),
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_navbar(State(pool): State<PgPool>) -> impl IntoResponse {
+    let rows = sqlx::query("SELECT key, label, path, order_num FROM navbar ORDER BY order_num ASC")
+        .fetch_all(&pool)
+        .await;
+
+    match rows {
+        Ok(items) => {
+            let data: Vec<_> = items
+                .into_iter()
+                .map(|i| {
+                    serde_json::json!({
+                        "key": i.get::<String, _>("key"),
+                        "label": i.get::<String, _>("label"),
+                        "path": i.get::<String, _>("path"),
+                        "order": i.get::<i32, _>("order_num"),
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+        }
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}

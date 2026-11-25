@@ -1,0 +1,38 @@
+[package]
+name = "tyyoj-backend"
+version = "0.1.0"
+edition = "2024"
+authors = ["nmkdeveloper <nguyenminhkhoi.nmk.dev@gmail.com>", "toiyeuyuriiiii <toiyeuyuriiiii+github@gmail.com>"]
+license = "AGPL-3.0"
+description = "Core REST API, PostgreSQL backend, auth, TCP bridge daemon, and fixture seeder for TYYOJ."
+
+[dependencies]
+axum = { version = "0.8.1", features = ["macros", "multipart"] }
+tokio = { version = "1.43.0", features = ["full"] }
+tower = "0.5.2"
+tower-http = { version = "0.6.2", features = ["cors", "trace", "fs"] }
+serde = { version = "1.0.218", features = ["derive"] }
+serde_json = "1.0.138"
+sqlx = { version = "0.8.3", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono", "uuid", "json", "migrate", "macros"] }
+argon2 = "0.5.3"
+pbkdf2 = { version = "0.12.2", features = ["simple"] }
+sha2 = "0.10.8"
+hmac = "0.12.1"
+base64 = "0.22.1"
+subtle = "2.6.1"
+totp-rs = { version = "5.7.2", features = ["otpauth", "gen_secret"] }
+uuid = { version = "1.13.1", features = ["v4", "serde"] }
+chrono = { version = "0.4.39", features = ["serde"] }
+tracing = "0.1.41"
+tracing-subscriber = { version = "0.3.19", features = ["env-filter"] }
+flate2 = "1.0.35"
+byteorder = "1.5.0"
+dotenvy = "0.15.7"
+rand = "0.8.5"
+hex = "0.4.3"
+tyyoj-shared = { path = "../tyyoj-shared" }
+reqwest = { version = "0.13.5", features = ["rustls"] }
+sha1 = "0.11.0"
+zip = { version = "2.2.2", default-features = false, features = ["deflate"] }
+roxmltree = "0.20.0"
+serde_yml = "0.0.12"

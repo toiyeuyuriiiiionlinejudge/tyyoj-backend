@@ -1,0 +1,15 @@
+* text=auto eol=lf
+*.rs text eol=lf diff=rust
+*.ts text eol=lf
+*.tsx text eol=lf
+*.js text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.sh text eol=lf eol=lf
+*.jpg binary
+*.webp binary
+*.png binary
+*.ico binary
+*.pdf binary
+*.zip binary
+
