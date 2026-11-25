@@ -49,6 +49,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sqlx::raw_sql(problem_test_data_sql).execute(&pool).await?;
     let full_orgs_sql = include_str!("../migrations/009_full_organizations.sql");
     sqlx::raw_sql(full_orgs_sql).execute(&pool).await?;
+    let user_settings_sql = include_str!("../migrations/010_user_settings_and_custom_script.sql");
+    sqlx::raw_sql(user_settings_sql).execute(&pool).await?;
 
     // Seed fixtures (demo.json, languages, navbar, admin user)
     db::seed_database(&pool).await?;

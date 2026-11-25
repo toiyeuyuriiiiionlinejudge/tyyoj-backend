@@ -4,6 +4,7 @@ pub mod organizations;
 pub mod polygon_routes;
 pub mod problem_data;
 pub mod problem_meta;
+pub mod user_settings;
 pub mod v2_routes;
 
 use axum::{

@@ -233,6 +233,47 @@ pub struct ShortenPayload {
 pub fn router(pool: PgPool) -> Router {
     Router::new()
         .route("/auth/me", get(get_current_user).patch(update_current_user))
+        .route(
+            "/user/settings",
+            get(super::user_settings::get_user_settings)
+                .patch(super::user_settings::update_user_settings),
+        )
+        .route(
+            "/user/settings/password",
+            post(super::user_settings::change_user_password),
+        )
+        .route(
+            "/user/settings/tokens",
+            post(super::user_settings::create_user_api_token),
+        )
+        .route(
+            "/user/settings/tokens/{id}",
+            delete(super::user_settings::revoke_user_api_token),
+        )
+        .route(
+            "/user/settings/2fa/totp/setup",
+            post(super::user_settings::totp_setup),
+        )
+        .route(
+            "/user/settings/2fa/totp/enable",
+            post(super::user_settings::totp_enable),
+        )
+        .route(
+            "/user/settings/2fa/totp/disable",
+            post(super::user_settings::totp_disable),
+        )
+        .route(
+            "/user/settings/2fa/scratch-codes",
+            post(super::user_settings::regenerate_scratch_codes),
+        )
+        .route(
+            "/user/settings/2fa/webauthn",
+            post(super::user_settings::register_webauthn_key),
+        )
+        .route(
+            "/user/settings/2fa/webauthn/{id}",
+            delete(super::user_settings::delete_webauthn_key),
+        )
         .route("/users", get(list_users))
         .route("/user/{username}", get(get_user))
         .route("/status", get(get_judge_status))
@@ -319,31 +360,9 @@ pub struct BlogPostTranslationPayload {
     pub summary: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct UpdateProfilePayload {
-    pub site_theme: Option<String>,
-    pub about: Option<String>,
-    pub language: Option<String>,
-}
-
 // 1. Current user & permissions
 async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl IntoResponse {
-    let site_theme: String = sqlx::query_scalar("SELECT site_theme FROM profiles WHERE user_id = $1")
-        .bind(user.id)
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "system".to_string());
-
-    let language: String = sqlx::query_scalar("SELECT language FROM profiles WHERE user_id = $1")
-        .bind(user.id)
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "vi".to_string());
-
+    let settings = super::user_settings::fetch_owner_settings_data(&pool, user.id).await;
     let perms: Vec<_> = user.permissions.into_iter().collect();
     Json(serde_json::json!({
         "status": "success",
@@ -356,8 +375,16 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
             "is_active": user.is_active,
             "is_banned": user.is_banned,
             "is_muted": user.is_muted,
-            "site_theme": site_theme,
-            "language": language,
+            "site_theme": settings.site_theme,
+            "language": settings.language,
+            "ace_theme": settings.ace_theme,
+            "math_engine": settings.math_engine,
+            "timezone": settings.timezone,
+            "default_language": settings.default_language,
+            "about": settings.about,
+            "custom_script": settings.custom_script,
+            "custom_script_enabled": settings.custom_script_enabled,
+            "current_organization_id": settings.current_organization_id,
             "permissions": perms,
         }
     }))
@@ -367,121 +394,12 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
 async fn update_current_user(
     user: AuthUser,
     State(pool): State<PgPool>,
-    crate::error::AppJson(payload): crate::error::AppJson<UpdateProfilePayload>,
+    crate::error::AppJson(payload): crate::error::AppJson<super::user_settings::UserSettingsPayload>,
 ) -> impl IntoResponse {
-    if let Some(ref theme) = payload.site_theme {
-        let theme_lower = theme.trim().to_lowercase();
-        if theme_lower != "light" && theme_lower != "dark" && theme_lower != "system" {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": "Invalid theme value. Allowed: light, dark, system"
-                })),
-            )
-                .into_response();
-        }
-        let res = sqlx::query(
-            r#"
-            INSERT INTO profiles (user_id, site_theme)
-            VALUES ($1, $2)
-            ON CONFLICT (user_id) DO UPDATE SET site_theme = $2
-            "#,
-        )
-        .bind(user.id)
-        .bind(&theme_lower)
-        .execute(&pool)
-        .await;
-
-        if let Err(e) = res {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
+    if let Err(resp) = super::user_settings::apply_user_settings_update(&pool, user.id, &payload).await {
+        return resp;
     }
-
-    if let Some(ref lang) = payload.language {
-        let lang_lower = lang.trim().to_lowercase();
-        if lang_lower == "vi" || lang_lower == "en" {
-            let res = sqlx::query(
-                r#"
-                INSERT INTO profiles (user_id, language)
-                VALUES ($1, $2)
-                ON CONFLICT (user_id) DO UPDATE SET language = $2
-                "#,
-            )
-            .bind(user.id)
-            .bind(&lang_lower)
-            .execute(&pool)
-            .await;
-
-            if let Err(e) = res {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
-                    .into_response();
-            }
-        }
-    }
-
-    if let Some(ref about) = payload.about {
-        let res = sqlx::query(
-            r#"
-            INSERT INTO profiles (user_id, about)
-            VALUES ($1, $2)
-            ON CONFLICT (user_id) DO UPDATE SET about = $2
-            "#,
-        )
-        .bind(user.id)
-        .bind(about)
-        .execute(&pool)
-        .await;
-
-        if let Err(e) = res {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
-                .into_response();
-        }
-    }
-
-    let site_theme: String = sqlx::query_scalar("SELECT site_theme FROM profiles WHERE user_id = $1")
-        .bind(user.id)
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "system".to_string());
-
-    let language: String = sqlx::query_scalar("SELECT language FROM profiles WHERE user_id = $1")
-        .bind(user.id)
-        .fetch_optional(&pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "vi".to_string());
-
-    let perms: Vec<_> = user.permissions.into_iter().collect();
-    Json(serde_json::json!({
-        "status": "success",
-        "data": {
-            "id": user.id,
-            "username": user.username,
-            "email": user.email,
-            "is_staff": user.is_staff,
-            "is_superuser": user.is_superuser,
-            "is_active": user.is_active,
-            "is_banned": user.is_banned,
-            "is_muted": user.is_muted,
-            "site_theme": site_theme,
-            "language": language,
-            "permissions": perms,
-        }
-    }))
-    .into_response()
+    get_current_user(user, State(pool)).await.into_response()
 }
 
 // 2. Users
