@@ -92,6 +92,31 @@ pub async fn is_org_member_user(pool: &PgPool, org_id: i32, user_id: i32) -> boo
     hit > 0
 }
 
+async fn resolve_authorized_org_member(
+    pool: &PgPool,
+    slug: &str,
+    user: &AuthUser,
+) -> Result<i32, Response> {
+    let org_id: i32 = match sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
+        .bind(slug)
+        .fetch_optional(pool)
+        .await
+    {
+        Ok(Some(id)) => id,
+        Ok(None) => return Err(err_resp(StatusCode::NOT_FOUND, "Organization not found")),
+        Err(e) => return Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)),
+    };
+
+    let authorized = user.is_superuser
+        || user.is_staff
+        || is_org_member_user(pool, org_id, user.id).await;
+    if !authorized {
+        return Err(err_resp(StatusCode::FORBIDDEN, "Organization membership required"));
+    }
+
+    Ok(org_id)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct JoinOrgRequestPayload {
     pub access_code: Option<String>,
@@ -541,70 +566,81 @@ pub async fn get_organization(
     .await
     .unwrap_or(0);
 
-    let member_rows = sqlx::query(
-        r#"
-        SELECT u.username, om.is_admin, om.joined_at
-        FROM organization_members om
-        JOIN users u ON om.user_id = u.id
-        WHERE om.organization_id = $1
-        ORDER BY om.joined_at ASC
-        LIMIT 200
-        "#,
-    )
-    .bind(org_id)
-    .fetch_all(&pool)
-    .await
-    .unwrap_or_default();
-
-    let members: Vec<_> = member_rows
-        .into_iter()
-        .map(|m| {
-            serde_json::json!({
-                "username": m.get::<String, _>("username"),
-                "is_admin": m.get::<bool, _>("is_admin"),
-                "joined_at": m.get::<chrono::DateTime<chrono::Utc>, _>("joined_at"),
-            })
-        })
-        .collect();
-
-    let administrators = fetch_org_admins(&pool, org_id).await;
     let can_see_private = is_member || is_org_admin || is_staff;
 
-    let recent_prob_rows = sqlx::query(
-        r#"
-        SELECT p.code, COALESCE(NULLIF(pt.name, ''), p.name) AS name, p.points, p.difficulty,
-               p.is_public, p.is_organization_private, p.created_at
-        FROM problems p
-        LEFT JOIN judge_problemtranslation pt ON p.id = pt.problem_id AND pt.lang = $2
-        WHERE p.organization_id = $1
-          AND ($3 = TRUE OR (p.is_public = TRUE AND p.is_organization_private = FALSE))
-        ORDER BY p.created_at DESC
-        LIMIT 8
-        "#,
-    )
-    .bind(org_id)
-    .bind(&resolved_lang)
-    .bind(can_see_private)
-    .fetch_all(&pool)
-    .await
-    .unwrap_or_default();
+    let members: Vec<serde_json::Value> = if can_see_private {
+        let member_rows = sqlx::query(
+            r#"
+            SELECT u.username, om.is_admin, om.joined_at
+            FROM organization_members om
+            JOIN users u ON om.user_id = u.id
+            WHERE om.organization_id = $1
+            ORDER BY om.joined_at ASC
+            LIMIT 200
+            "#,
+        )
+        .bind(org_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_default();
 
-    let recent_problems: Vec<_> = recent_prob_rows
-        .into_iter()
-        .map(|p| {
-            serde_json::json!({
-                "code": p.get::<String, _>("code"),
-                "name": p.get::<String, _>("name"),
-                "points": p.get::<i32, _>("points"),
-                "difficulty": p.get::<i16, _>("difficulty"),
-                "is_public": p.get::<bool, _>("is_public"),
-                "is_organization_private": p.get::<bool, _>("is_organization_private"),
-                "created_at": p.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+        member_rows
+            .into_iter()
+            .map(|m| {
+                serde_json::json!({
+                    "username": m.get::<String, _>("username"),
+                    "is_admin": m.get::<bool, _>("is_admin"),
+                    "joined_at": m.get::<chrono::DateTime<chrono::Utc>, _>("joined_at"),
+                })
             })
-        })
-        .collect();
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    let tags = fetch_org_tags(&pool, org_id).await;
+    let administrators = fetch_org_admins(&pool, org_id).await;
+
+    let recent_problems: Vec<serde_json::Value> = if can_see_private {
+        let recent_prob_rows = sqlx::query(
+            r#"
+            SELECT p.code, COALESCE(NULLIF(pt.name, ''), p.name) AS name, p.points, p.difficulty,
+                   p.is_public, p.is_organization_private, p.created_at
+            FROM problems p
+            LEFT JOIN judge_problemtranslation pt ON p.id = pt.problem_id AND pt.lang = $2
+            WHERE p.organization_id = $1
+            ORDER BY p.created_at DESC
+            LIMIT 8
+            "#,
+        )
+        .bind(org_id)
+        .bind(&resolved_lang)
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_default();
+
+        recent_prob_rows
+            .into_iter()
+            .map(|p| {
+                serde_json::json!({
+                    "code": p.get::<String, _>("code"),
+                    "name": p.get::<String, _>("name"),
+                    "points": p.get::<i32, _>("points"),
+                    "difficulty": p.get::<i16, _>("difficulty"),
+                    "is_public": p.get::<bool, _>("is_public"),
+                    "is_organization_private": p.get::<bool, _>("is_organization_private"),
+                    "created_at": p.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let tags: Vec<serde_json::Value> = if can_see_private {
+        fetch_org_tags(&pool, org_id).await
+    } else {
+        Vec::new()
+    };
 
     let (paid_credit, current_consumed_credit, quota_grants, pending_request_count) =
         if is_org_admin || is_staff {
@@ -866,17 +902,13 @@ pub async fn leave_organization(
 }
 
 pub async fn list_org_members(
+    user: AuthUser,
     State(pool): State<PgPool>,
     Path(slug): Path<String>,
 ) -> impl IntoResponse {
-    let org_id: i32 = match sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
-        .bind(&slug)
-        .fetch_optional(&pool)
-        .await
-    {
-        Ok(Some(id)) => id,
-        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Organization not found"),
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let org_id = match resolve_authorized_org_member(&pool, &slug, &user).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
 
     let rows = sqlx::query(
@@ -988,28 +1020,18 @@ pub async fn remove_org_member(
 }
 
 pub async fn list_org_problems(
-    auth: OptionalAuthUser,
+    user: AuthUser,
     headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(slug): Path<String>,
     Query(params): Query<PaginationQuery>,
 ) -> impl IntoResponse {
-    let resolved_lang = resolve_lang(params.lang.as_deref(), &auth, &headers);
-    let org_id: i32 = match sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
-        .bind(&slug)
-        .fetch_optional(&pool)
-        .await
-    {
-        Ok(Some(id)) => id,
-        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Organization not found"),
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let org_id = match resolve_authorized_org_member(&pool, &slug, &user).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
-
-    let can_see_private = if let Some(ref u) = auth.0 {
-        u.is_superuser || u.is_staff || is_org_member_user(&pool, org_id, u.id).await
-    } else {
-        false
-    };
+    let opt_auth = OptionalAuthUser(Some(user));
+    let resolved_lang = resolve_lang(params.lang.as_deref(), &opt_auth, &headers);
 
     let rows = sqlx::query(
         r#"
@@ -1020,14 +1042,12 @@ pub async fn list_org_problems(
         FROM problems p
         LEFT JOIN judge_problemtranslation pt ON p.id = pt.problem_id AND pt.lang = $2
         WHERE p.organization_id = $1
-          AND ($3 = TRUE OR (p.is_public = TRUE AND p.is_organization_private = FALSE))
         ORDER BY p.created_at DESC
         LIMIT 100
         "#,
     )
     .bind(org_id)
     .bind(&resolved_lang)
-    .bind(can_see_private)
     .fetch_all(&pool)
     .await;
 
@@ -1060,31 +1080,18 @@ pub async fn list_org_problems(
 }
 
 pub async fn list_org_contests(
-    auth: OptionalAuthUser,
+    user: AuthUser,
     headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(slug): Path<String>,
     Query(params): Query<PaginationQuery>,
 ) -> impl IntoResponse {
-    let resolved_lang = resolve_lang(params.lang.as_deref(), &auth, &headers);
-    let org_id: i32 = match sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
-        .bind(&slug)
-        .fetch_optional(&pool)
-        .await
-    {
-        Ok(Some(id)) => id,
-        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Organization not found"),
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let org_id = match resolve_authorized_org_member(&pool, &slug, &user).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
-
-    let can_see_private = if let Some(ref u) = auth.0 {
-        u.is_superuser
-            || u.is_staff
-            || u.has_perm("see_private_contest")
-            || is_org_member_user(&pool, org_id, u.id).await
-    } else {
-        false
-    };
+    let opt_auth = OptionalAuthUser(Some(user));
+    let resolved_lang = resolve_lang(params.lang.as_deref(), &opt_auth, &headers);
 
     let rows = sqlx::query(
         r#"
@@ -1094,14 +1101,12 @@ pub async fn list_org_contests(
         FROM contests c
         LEFT JOIN judge_contesttranslation ct ON c.id = ct.contest_id AND ct.lang = $2
         WHERE c.organization_id = $1::bigint
-          AND ($3 = TRUE OR c.is_private = FALSE)
         ORDER BY c.start_time DESC
         LIMIT 100
         "#,
     )
     .bind(org_id as i64)
     .bind(&resolved_lang)
-    .bind(can_see_private)
     .fetch_all(&pool)
     .await;
 
@@ -1131,27 +1136,13 @@ pub async fn list_org_contests(
 }
 
 pub async fn list_org_submissions(
-    auth: OptionalAuthUser,
+    user: AuthUser,
     State(pool): State<PgPool>,
     Path(slug): Path<String>,
 ) -> impl IntoResponse {
-    let org_id: i32 = match sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
-        .bind(&slug)
-        .fetch_optional(&pool)
-        .await
-    {
-        Ok(Some(id)) => id,
-        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Organization not found"),
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-
-    let can_see_private = if let Some(ref u) = auth.0 {
-        u.is_superuser
-            || u.is_staff
-            || u.has_perm("see_private_problem")
-            || is_org_member_user(&pool, org_id, u.id).await
-    } else {
-        false
+    let org_id = match resolve_authorized_org_member(&pool, &slug, &user).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
 
     let rows = sqlx::query(
@@ -1163,13 +1154,11 @@ pub async fn list_org_submissions(
         JOIN problems p ON s.problem_id = p.id
         LEFT JOIN contests c ON s.contest_id = c.id
         WHERE (p.organization_id = $1 OR c.organization_id = $1::bigint)
-          AND ($2 = TRUE OR (p.is_public = TRUE AND p.is_organization_private = FALSE))
         ORDER BY s.submitted_at DESC
         LIMIT 100
         "#,
     )
     .bind(org_id)
-    .bind(can_see_private)
     .fetch_all(&pool)
     .await;
 
@@ -1582,17 +1571,13 @@ pub async fn update_org_settings(
 }
 
 pub async fn list_org_tags(
+    user: AuthUser,
     State(pool): State<PgPool>,
     Path(slug): Path<String>,
 ) -> impl IntoResponse {
-    let org_id: i32 = match sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
-        .bind(&slug)
-        .fetch_optional(&pool)
-        .await
-    {
-        Ok(Some(id)) => id,
-        Ok(None) => return err_resp(StatusCode::NOT_FOUND, "Organization not found"),
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    let org_id = match resolve_authorized_org_member(&pool, &slug, &user).await {
+        Ok(id) => id,
+        Err(resp) => return resp,
     };
 
     let tags = fetch_org_tags(&pool, org_id).await;
