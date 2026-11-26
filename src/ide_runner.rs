@@ -190,6 +190,7 @@ pub async fn run_live_ide(
     // 6. Compile if required
     if let Some(c_cmd) = compile_cmd {
         let compile_output = Command::new("podman")
+            .current_dir(&temp_dir)
             .args([
                 "run",
                 "--rm",
@@ -257,6 +258,7 @@ pub async fn run_live_ide(
     let memory_str = format!("{}m", applied_memory_limit);
 
     let child = match Command::new("podman")
+        .current_dir(&temp_dir)
         .args([
             "run",
             "--rm",
@@ -382,6 +384,7 @@ pub async fn run_live_ide(
         Err(_) => {
             // TLE: Container timed out - force kill container
             let _ = Command::new("podman")
+                .current_dir(&temp_dir)
                 .args(["kill", &container_name])
                 .output()
                 .await;
