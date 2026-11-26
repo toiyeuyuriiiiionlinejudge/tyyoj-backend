@@ -76,7 +76,7 @@ mod tests {
         // Let's generate a known Django PBKDF2 hash
         let salt = b"testsalt";
         let mut computed = [0u8; 32];
-        pbkdf2::<Hmac<Sha256>>(b"demo_password", salt, 10000, &mut computed);
+        let _ = pbkdf2::<Hmac<Sha256>>(b"demo_password", salt, 10000, &mut computed);
         let b64 = BASE64.encode(computed);
         let stored = format!("pbkdf2_sha256$10000$testsalt${}", b64);
 

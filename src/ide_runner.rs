@@ -6,10 +6,8 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
-use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -36,21 +34,6 @@ pub struct IdeRunResponse {
     pub applied_memory_limit: i64, // MB
 }
 
-static RATE_LIMITER: LazyLock<Mutex<HashMap<i32, Vec<Instant>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn check_rate_limit(user_id: i32) -> bool {
-    let mut map = RATE_LIMITER.lock().unwrap();
-    let now = Instant::now();
-    let timestamps = map.entry(user_id).or_default();
-    timestamps.retain(|&t| now.duration_since(t) < Duration::from_secs(60));
-    if timestamps.len() >= 10 {
-        return false;
-    }
-    timestamps.push(now);
-    true
-}
-
 pub async fn run_live_ide(
     user: AuthUser,
     State(pool): State<PgPool>,
@@ -58,21 +41,7 @@ pub async fn run_live_ide(
 ) -> impl IntoResponse {
     // 1. Check if user is banned
     if user.is_banned {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Account is banned" })),
-        )
-            .into_response();
-    }
-
-    // 2. Sliding window rate limit (10 runs / 60 seconds per user, superusers exempt)
-    if !user.is_superuser && !check_rate_limit(user.id) {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(serde_json::json!({
-                "error": "Rate limit exceeded. Maximum 10 runs per minute."
-            })),
-        )
+        return crate::error::sanitized_error(StatusCode::FORBIDDEN, "Banned user denied IDE run")
             .into_response();
     }
 
@@ -272,14 +241,13 @@ pub async fn run_live_ide(
                 }
             }
             Err(e) => {
+                tracing::error!("IDE compilation execution failure: {}", e);
                 let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-                return (
+                return crate::error::sanitized_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({
-                        "error": format!("Compilation execution failure: {}", e)
-                    })),
+                    "IDE compilation service unavailable",
                 )
-                    .into_response();
+                .into_response();
             }
         }
     }
@@ -288,7 +256,7 @@ pub async fn run_live_ide(
     let timed_run_cmd = format!("/usr/bin/time -f \"RESOURCE: %e %M\" sh -c \"{}\"", run_cmd);
     let memory_str = format!("{}m", applied_memory_limit);
 
-    let mut child = match Command::new("podman")
+    let child = match Command::new("podman")
         .args([
             "run",
             "--rm",
@@ -331,14 +299,13 @@ pub async fn run_live_ide(
     {
         Ok(c) => c,
         Err(e) => {
+            tracing::error!("IDE runner spawn failure: {}", e);
             let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-            return (
+            return crate::error::sanitized_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": format!("Runner spawn failure: {}", e)
-                })),
+                "IDE sandbox runner unavailable",
             )
-                .into_response();
+            .into_response();
         }
     };
 
@@ -351,7 +318,7 @@ pub async fn run_live_ide(
         Ok(Ok(output)) => {
             let exit_code = output.status.code().unwrap_or(-1);
             let mut raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let mut raw_stderr = String::from_utf8_lossy(&output.stderr).to_string();
+            let raw_stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
             // Parse RESOURCE: %e %M from stderr
             let mut parsed_time = 0.0;

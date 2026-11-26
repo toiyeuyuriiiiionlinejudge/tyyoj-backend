@@ -96,22 +96,22 @@ async fn resolve_authorized_org_member(
     pool: &PgPool,
     slug: &str,
     user: &AuthUser,
-) -> Result<i32, Response> {
+) -> Result<i32, Box<Response>> {
     let org_id: i32 = match sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
         .bind(slug)
         .fetch_optional(pool)
         .await
     {
         Ok(Some(id)) => id,
-        Ok(None) => return Err(err_resp(StatusCode::NOT_FOUND, "Organization not found")),
-        Err(e) => return Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)),
+        Ok(None) => return Err(Box::new(err_resp(StatusCode::NOT_FOUND, "Organization not found"))),
+        Err(e) => return Err(Box::new(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))),
     };
 
     let authorized = user.is_superuser
         || user.is_staff
         || is_org_member_user(pool, org_id, user.id).await;
     if !authorized {
-        return Err(err_resp(StatusCode::FORBIDDEN, "Organization membership required"));
+        return Err(Box::new(err_resp(StatusCode::FORBIDDEN, "Organization membership required")));
     }
 
     Ok(org_id)
@@ -142,7 +142,6 @@ pub struct OrgSettingsPayload {
 pub struct OrgTagPayload {
     pub name: String,
     pub slug: Option<String>,
-    pub id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -776,11 +775,10 @@ pub async fn join_organization(
 
     let code_matches = !expected_code.is_empty() && provided_code == Some(expected_code.as_str());
 
-    if let Some(code) = provided_code {
-        if !expected_code.is_empty() && code != expected_code && !user.is_superuser {
+    if let Some(code) = provided_code
+        && !expected_code.is_empty() && code != expected_code && !user.is_superuser {
             return err_resp(StatusCode::FORBIDDEN, "Invalid organization access code");
         }
-    }
 
     if is_open || code_matches || user.is_superuser {
         if let Err(e) = sqlx::query(
@@ -908,7 +906,7 @@ pub async fn list_org_members(
 ) -> impl IntoResponse {
     let org_id = match resolve_authorized_org_member(&pool, &slug, &user).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let rows = sqlx::query(
@@ -1028,7 +1026,7 @@ pub async fn list_org_problems(
 ) -> impl IntoResponse {
     let org_id = match resolve_authorized_org_member(&pool, &slug, &user).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let opt_auth = OptionalAuthUser(Some(user));
     let resolved_lang = resolve_lang(params.lang.as_deref(), &opt_auth, &headers);
@@ -1088,7 +1086,7 @@ pub async fn list_org_contests(
 ) -> impl IntoResponse {
     let org_id = match resolve_authorized_org_member(&pool, &slug, &user).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
     let opt_auth = OptionalAuthUser(Some(user));
     let resolved_lang = resolve_lang(params.lang.as_deref(), &opt_auth, &headers);
@@ -1142,7 +1140,7 @@ pub async fn list_org_submissions(
 ) -> impl IntoResponse {
     let org_id = match resolve_authorized_org_member(&pool, &slug, &user).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let rows = sqlx::query(
@@ -1461,6 +1459,9 @@ pub async fn update_org_settings(
         if let Err(msg) = validate_logo_url(url) {
             return bad_req(msg);
         }
+        if let Err(msg) = crate::security::validate_safe_http_url(url, Some("/media/")).await {
+            return bad_req(msg);
+        }
     }
     let clean_short = match payload.short_name.as_deref() {
         Some(sn) => match validate_short_name(sn) {
@@ -1469,11 +1470,10 @@ pub async fn update_org_settings(
         },
         None => None,
     };
-    if let Some(ms) = payload.max_size {
-        if let Err(msg) = validate_max_size(ms) {
+    if let Some(ms) = payload.max_size
+        && let Err(msg) = validate_max_size(ms) {
             return bad_req(msg);
         }
-    }
 
     if let Err(e) = sqlx::query(
         r#"
@@ -1577,7 +1577,7 @@ pub async fn list_org_tags(
 ) -> impl IntoResponse {
     let org_id = match resolve_authorized_org_member(&pool, &slug, &user).await {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let tags = fetch_org_tags(&pool, org_id).await;
@@ -1859,7 +1859,12 @@ pub async fn create_admin_organization(
     };
     let logo_override_image =
         match validate_logo_url(payload.logo_override_image.as_deref().unwrap_or("")) {
-            Ok(u) => u,
+            Ok(u) => {
+                if let Err(msg) = crate::security::validate_safe_http_url(&u, Some("/media/")).await {
+                    return bad_req(msg);
+                }
+                u
+            }
             Err(msg) => return bad_req(msg),
         };
     let max_size = match validate_max_size(payload.max_size.flatten()) {
@@ -1921,17 +1926,15 @@ pub async fn create_admin_organization(
 
     let org_id: i32 = row.get("id");
 
-    if payload.administrators.is_some() {
-        if let Err(e) = sync_org_admins_and_members(&mut tx, org_id, &admin_ids).await {
+    if payload.administrators.is_some()
+        && let Err(e) = sync_org_admins_and_members(&mut tx, org_id, &admin_ids).await {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
-    }
 
-    if let Some(ref grants) = payload.quota_grants {
-        if let Err(e) = sync_org_quota_grants(&mut tx, org_id, grants).await {
+    if let Some(ref grants) = payload.quota_grants
+        && let Err(e) = sync_org_quota_grants(&mut tx, org_id, grants).await {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
-    }
 
     if let Err(e) = tx.commit().await {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
@@ -1956,6 +1959,9 @@ pub async fn update_admin_organization(
         if let Err(msg) = validate_logo_url(logo) {
             return bad_req(msg);
         }
+        if let Err(msg) = crate::security::validate_safe_http_url(logo, Some("/media/")).await {
+            return bad_req(msg);
+        }
     }
     let clean_short = match payload.short_name.as_deref() {
         Some(sn) => match validate_short_name(sn) {
@@ -1964,11 +1970,10 @@ pub async fn update_admin_organization(
         },
         None => None,
     };
-    if let Some(ms) = payload.max_size {
-        if let Err(msg) = validate_max_size(ms) {
+    if let Some(ms) = payload.max_size
+        && let Err(msg) = validate_max_size(ms) {
             return bad_req(msg);
         }
-    }
     if let Some(ref grants) = payload.quota_grants {
         for g in grants {
             if !g.delete && g.start_date > g.end_date {
@@ -2035,17 +2040,15 @@ pub async fn update_admin_organization(
 
     let org_id: i32 = row.get("id");
 
-    if let Some(ref admin_ids) = admin_ids_opt {
-        if let Err(e) = sync_org_admins_and_members(&mut tx, org_id, admin_ids).await {
+    if let Some(ref admin_ids) = admin_ids_opt
+        && let Err(e) = sync_org_admins_and_members(&mut tx, org_id, admin_ids).await {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
-    }
 
-    if let Some(ref grants) = payload.quota_grants {
-        if let Err(e) = sync_org_quota_grants(&mut tx, org_id, grants).await {
+    if let Some(ref grants) = payload.quota_grants
+        && let Err(e) = sync_org_quota_grants(&mut tx, org_id, grants).await {
             return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
-    }
 
     if let Err(e) = tx.commit().await {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);

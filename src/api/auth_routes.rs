@@ -1,13 +1,29 @@
 use crate::auth::{generate_api_token, hash_password, validate_password, verify_password};
+use crate::error::sanitized_error;
+use crate::middleware::rate_limit::{check_account_lockout, clear_failed_login, record_failed_login};
+use crate::permissions::{extract_token_from_headers, AuthUser};
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
 use serde::Deserialize;
 use sqlx::{PgPool, Row};
+
+fn build_session_cookie(headers: &HeaderMap, token: &str, max_age_secs: i64) -> String {
+    let is_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.eq_ignore_ascii_case("https"))
+        .unwrap_or(false);
+    let secure_attr = if is_https { "; Secure" } else { "" };
+    format!(
+        "tyyoj_session={}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{}",
+        token, max_age_secs, secure_attr
+    )
+}
 
 #[derive(Debug, Deserialize)]
 pub struct LoginPayload {
@@ -39,16 +55,35 @@ pub fn router(pool: PgPool) -> Router {
 
 async fn login(
     State(pool): State<PgPool>,
+    headers: HeaderMap,
     crate::error::AppJson(payload): crate::error::AppJson<LoginPayload>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    let username_trimmed = payload.username.trim();
+    if username_trimmed.is_empty() {
+        return sanitized_error(StatusCode::UNAUTHORIZED, "Invalid username or password").into_response();
+    }
+
+    if let Some(retry_after) = check_account_lockout(username_trimmed).await {
+        let mut resp = sanitized_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Account temporarily locked due to repeated failed logins",
+        )
+        .into_response();
+        if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+            resp.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        return resp;
+    }
+
     let user = sqlx::query(
         r#"
-        SELECT id, username, email, password_hash, is_active, is_staff, is_superuser
+        SELECT id, username, email, password_hash, is_active, is_staff, is_superuser,
+               COALESCE(admin_tier, 'none') AS admin_tier, media_quota_bytes
         FROM users
         WHERE username = $1
         "#,
     )
-    .bind(&payload.username)
+    .bind(username_trimmed)
     .fetch_optional(&pool)
     .await;
 
@@ -56,18 +91,15 @@ async fn login(
         Ok(Some(u)) => {
             let is_active: bool = u.get("is_active");
             if !is_active {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({ "error": "Account not activated" })),
-                )
-                    .into_response();
+                return sanitized_error(StatusCode::FORBIDDEN, "Account not activated").into_response();
             }
 
             let stored_hash: String = u.get("password_hash");
             if verify_password(&payload.password, &stored_hash) {
+                clear_failed_login(username_trimmed).await;
                 let token = generate_api_token();
                 let user_id: i32 = u.get("id");
-                let _ = sqlx::query(
+                if let Err(e) = sqlx::query(
                     r#"
                     INSERT INTO user_tokens (user_id, token, name)
                     VALUES ($1, $2, 'Web Session')
@@ -76,9 +108,13 @@ async fn login(
                 .bind(user_id)
                 .bind(&token)
                 .execute(&pool)
-                .await;
+                .await
+                {
+                    tracing::error!("Failed to create web session token: {}", e);
+                    return sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, "Session creation failed").into_response();
+                }
 
-                Json(serde_json::json!({
+                let mut resp = Json(serde_json::json!({
                     "status": "success",
                     "token": token,
                     "user": {
@@ -87,27 +123,29 @@ async fn login(
                         "email": u.get::<String, _>("email"),
                         "is_staff": u.get::<bool, _>("is_staff"),
                         "is_superuser": u.get::<bool, _>("is_superuser"),
+                        "admin_tier": u.get::<String, _>("admin_tier"),
+                        "media_quota_bytes": u.get::<Option<i64>, _>("media_quota_bytes"),
                     }
                 }))
-                .into_response()
+                .into_response();
+                let cookie = build_session_cookie(&headers, &token, 2_592_000);
+                if let Ok(hv) = HeaderValue::from_str(&cookie) {
+                    resp.headers_mut().insert(header::SET_COOKIE, hv);
+                }
+                resp
             } else {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    Json(serde_json::json!({ "error": "Invalid username or password" })),
-                )
-                    .into_response()
+                record_failed_login(username_trimmed).await;
+                sanitized_error(StatusCode::UNAUTHORIZED, "Invalid username or password").into_response()
             }
         }
-        Ok(None) => (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "error": "Invalid username or password" })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Ok(None) => {
+            record_failed_login(username_trimmed).await;
+            sanitized_error(StatusCode::UNAUTHORIZED, "Invalid username or password").into_response()
+        }
+        Err(e) => {
+            tracing::error!("Login DB query failed: {}", e);
+            sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, "Authentication service unavailable").into_response()
+        }
     }
 }
 
@@ -169,38 +207,60 @@ async fn register(
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::warn!("User registration failed: {}", e);
+            sanitized_error(
+                StatusCode::BAD_REQUEST,
+                "Registration failed: username or email is unavailable",
+            )
+            .into_response()
+        }
     }
 }
 
-async fn activate(Path(key): Path<String>) -> impl IntoResponse {
+async fn activate(Path(_key): Path<String>) -> impl IntoResponse {
     Json(serde_json::json!({
         "status": "success",
-        "message": format!("Account activated for key {}", key)
+        "message": "Account activation processed"
     }))
 }
 
-async fn logout() -> impl IntoResponse {
-    Json(serde_json::json!({ "status": "success", "message": "Logged out" }))
+async fn logout(State(pool): State<PgPool>, headers: HeaderMap) -> impl IntoResponse {
+    if let Some(token) = extract_token_from_headers(&headers) {
+        let _ = sqlx::query("DELETE FROM user_tokens WHERE token = $1")
+            .bind(&token)
+            .execute(&pool)
+            .await;
+    }
+    let mut resp = Json(serde_json::json!({ "status": "success", "message": "Logged out" }))
+        .into_response();
+    let clear_cookie = build_session_cookie(&headers, "", 0);
+    if let Ok(hv) = HeaderValue::from_str(&clear_cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
 }
 
 async fn create_token(
+    user: AuthUser,
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<TokenCreatePayload>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    let clean_name = payload.name.trim();
+    if clean_name.is_empty() || clean_name.len() > 80 {
+        return sanitized_error(StatusCode::BAD_REQUEST, "Token name must be 1..80 characters")
+            .into_response();
+    }
     let token = generate_api_token();
     let result = sqlx::query(
         r#"
         INSERT INTO user_tokens (user_id, token, name)
-        VALUES (1, $1, $2)
+        VALUES ($1, $2, $3)
         "#,
     )
+    .bind(user.id)
     .bind(&token)
-    .bind(&payload.name)
+    .bind(clean_name)
     .execute(&pool)
     .await;
 
@@ -208,26 +268,27 @@ async fn create_token(
         Ok(_) => Json(serde_json::json!({
             "status": "success",
             "token": token,
-            "name": payload.name
+            "name": clean_name
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!("Failed to create API token for user {}: {}", user.id, e);
+            sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to create API token")
+                .into_response()
+        }
     }
 }
 
-async fn list_tokens(State(pool): State<PgPool>) -> impl IntoResponse {
+async fn list_tokens(user: AuthUser, State(pool): State<PgPool>) -> axum::response::Response {
     let tokens = sqlx::query(
         r#"
-        SELECT token, name, created_at
+        SELECT id, name, created_at
         FROM user_tokens
-        WHERE user_id = 1
+        WHERE user_id = $1
         ORDER BY id DESC
         "#,
     )
+    .bind(user.id)
     .fetch_all(&pool)
     .await;
 
@@ -237,7 +298,7 @@ async fn list_tokens(State(pool): State<PgPool>) -> impl IntoResponse {
                 .into_iter()
                 .map(|tok| {
                     serde_json::json!({
-                        "token": tok.get::<String, _>("token"),
+                        "id": tok.get::<i32, _>("id"),
                         "name": tok.get::<String, _>("name"),
                         "created_at": tok.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
                     })
@@ -245,10 +306,10 @@ async fn list_tokens(State(pool): State<PgPool>) -> impl IntoResponse {
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!("Failed to list API tokens for user {}: {}", user.id, e);
+            sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to list API tokens")
+                .into_response()
+        }
     }
 }

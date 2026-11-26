@@ -7,7 +7,7 @@ use crate::problems::archive_parser::{
     build_zip_from_files, normalize_and_synthesize_yaml, parse_archive_structure, problem_dir_for,
     safe_extract_zip, sanitize_problem_code, sanitize_zip_entry_path, validate_archive_format,
     validate_checker, validate_grader, validate_io_filename, validate_io_method,
-    ProblemTestcaseRow, MAX_ZIP_UPLOAD_BYTES,
+    ProblemTestcaseRow, SynthesizeManifestConfig, MAX_ZIP_UPLOAD_BYTES,
 };
 use axum::{
     body::Body,
@@ -23,12 +23,12 @@ use std::path::PathBuf;
 
 pub const DEFAULT_OUTPUT_LIMIT_MAX_BYTES: i64 = 512 * 1024 * 1024; // 512 MB cap
 
-struct AuthorizedProblem {
-    id: i32,
-    code: String,
-    name: String,
-    partial_points: bool,
-    short_circuit: bool,
+pub struct AuthorizedProblem {
+    pub id: i32,
+    pub code: String,
+    pub name: String,
+    pub partial_points: bool,
+    pub short_circuit: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,19 +53,19 @@ where
     Deserialize::deserialize(de).map(Some)
 }
 
-async fn require_data_editor(
+pub async fn require_data_editor(
     pool: &PgPool,
     user: &AuthUser,
     code: &str,
-) -> Result<AuthorizedProblem, Response> {
+) -> Result<AuthorizedProblem, Box<Response>> {
     if user.is_banned {
-        return Err(sanitized_error(StatusCode::FORBIDDEN, "Banned user"));
+        return Err(Box::new(sanitized_error(StatusCode::FORBIDDEN, "Banned user")));
     }
 
     let safe_code = match sanitize_problem_code(code) {
         Ok(c) => c,
         Err(msg) => {
-            return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response());
+            return Err(Box::new((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response()));
         }
     };
 
@@ -79,11 +79,11 @@ async fn require_data_editor(
     .bind(&safe_code)
     .fetch_optional(pool)
     .await
-    .map_err(|e| sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    .map_err(|e| Box::new(sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)))?;
 
     let p = match row {
         Some(r) => r,
-        None => return Err(sanitized_error(StatusCode::NOT_FOUND, "Problem not found")),
+        None => return Err(Box::new(sanitized_error(StatusCode::NOT_FOUND, "Problem not found"))),
     };
 
     let problem_id: i32 = p.get("id");
@@ -114,7 +114,7 @@ async fn require_data_editor(
     }
 
     if !allowed {
-        return Err(sanitized_error(StatusCode::FORBIDDEN, "Missing problem edit permission"));
+        return Err(Box::new(sanitized_error(StatusCode::FORBIDDEN, "Missing problem edit permission")));
     }
 
     Ok(AuthorizedProblem {
@@ -129,7 +129,7 @@ async fn require_data_editor(
 async fn load_problem_data_response(
     pool: &PgPool,
     prob: &AuthorizedProblem,
-) -> Result<serde_json::Value, Response> {
+) -> Result<serde_json::Value, Box<Response>> {
     let data_row = sqlx::query(
         r#"
         SELECT zip_filename, zip_size, archive_format, grader, io_method,
@@ -143,7 +143,7 @@ async fn load_problem_data_response(
     .bind(prob.id as i64)
     .fetch_optional(pool)
     .await
-    .map_err(|e| sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    .map_err(|e| Box::new(sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)))?;
 
     let tc_rows = sqlx::query(
         r#"
@@ -156,7 +156,7 @@ async fn load_problem_data_response(
     .bind(prob.id as i64)
     .fetch_all(pool)
     .await
-    .map_err(|e| sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    .map_err(|e| Box::new(sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)))?;
 
     let testcases: Vec<ProblemTestcaseRow> = tc_rows
         .into_iter()
@@ -207,17 +207,19 @@ async fn load_problem_data_response(
         }))
     } else {
         let (_, default_yaml) = normalize_and_synthesize_yaml(
-            "",
-            "standard",
-            "standard",
-            "",
-            "",
-            "standard",
-            "",
-            "",
-            None,
-            prob.short_circuit,
-            prob.partial_points,
+            SynthesizeManifestConfig {
+                zip_filename: "",
+                grader: "standard",
+                io_method: "standard",
+                io_input_file: "",
+                io_output_file: "",
+                checker: "standard",
+                checker_args: "",
+                custom_checker_file: "",
+                output_limit_length: None,
+                short_circuit: prob.short_circuit,
+                partial_points: prob.partial_points,
+            },
             Vec::new(),
         )
         .unwrap_or_default();
@@ -258,12 +260,12 @@ pub async fn get_problem_data(
 ) -> impl IntoResponse {
     let prob = match require_data_editor(&pool, &user, &code).await {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     match load_problem_data_response(&pool, &prob).await {
         Ok(json) => Json(json).into_response(),
-        Err(resp) => resp,
+        Err(resp) => *resp,
     }
 }
 
@@ -274,7 +276,7 @@ pub async fn download_problem_zip(
 ) -> impl IntoResponse {
     let prob = match require_data_editor(&pool, &user, &code).await {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let row = sqlx::query("SELECT zip_filename FROM problem_data WHERE problem_id = $1")
@@ -324,7 +326,7 @@ pub async fn upload_problem_data_zip(
 ) -> impl IntoResponse {
     let prob = match require_data_editor(&pool, &user, &code).await {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let mut requested_format = "auto".to_string();
@@ -436,7 +438,7 @@ pub async fn build_problem_data_zip(
 ) -> impl IntoResponse {
     let prob = match require_data_editor(&pool, &user, &code).await {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let mut requested_format = "auto".to_string();
@@ -509,7 +511,7 @@ pub async fn build_problem_data_zip(
     .await
 }
 
-async fn process_archive_and_checker_save(
+pub async fn process_archive_and_checker_save(
     pool: &PgPool,
     prob: &AuthorizedProblem,
     zip_bytes: Option<Vec<u8>>,
@@ -691,17 +693,19 @@ async fn process_archive_and_checker_save(
     };
 
     let (normalized_tcs, yaml) = match normalize_and_synthesize_yaml(
-        &cur_zip_filename,
-        &cur_grader,
-        &cur_io_method,
-        &cur_io_input,
-        &cur_io_output,
-        &cur_checker,
-        &cur_checker_args,
-        &cur_custom_checker,
-        cur_output_limit,
-        prob.short_circuit,
-        prob.partial_points,
+        SynthesizeManifestConfig {
+            zip_filename: &cur_zip_filename,
+            grader: &cur_grader,
+            io_method: &cur_io_method,
+            io_input_file: &cur_io_input,
+            io_output_file: &cur_io_output,
+            checker: &cur_checker,
+            checker_args: &cur_checker_args,
+            custom_checker_file: &cur_custom_checker,
+            output_limit_length: cur_output_limit,
+            short_circuit: prob.short_circuit,
+            partial_points: prob.partial_points,
+        },
         rows_for_yaml,
     ) {
         Ok(v) => v,
@@ -806,7 +810,7 @@ async fn process_archive_and_checker_save(
 
     match load_problem_data_response(pool, prob).await {
         Ok(json) => Json(json).into_response(),
-        Err(resp) => resp,
+        Err(resp) => *resp,
     }
 }
 
@@ -818,7 +822,7 @@ pub async fn save_problem_data(
 ) -> impl IntoResponse {
     let prob = match require_data_editor(&pool, &user, &code).await {
         Ok(p) => p,
-        Err(resp) => return resp,
+        Err(resp) => return *resp,
     };
 
     let existing = sqlx::query(
@@ -1022,17 +1026,19 @@ pub async fn save_problem_data(
     };
 
     let (normalized_tcs, yaml) = match normalize_and_synthesize_yaml(
-        &zip_filename,
-        &grader,
-        &io_method,
-        &io_input_file,
-        &io_output_file,
-        &checker,
-        &checker_args,
-        &custom_checker_file,
-        output_limit_length,
-        prob.short_circuit,
-        prob.partial_points,
+        SynthesizeManifestConfig {
+            zip_filename: &zip_filename,
+            grader: &grader,
+            io_method: &io_method,
+            io_input_file: &io_input_file,
+            io_output_file: &io_output_file,
+            checker: &checker,
+            checker_args: &checker_args,
+            custom_checker_file: &custom_checker_file,
+            output_limit_length,
+            short_circuit: prob.short_circuit,
+            partial_points: prob.partial_points,
+        },
         raw_tcs,
     ) {
         Ok(v) => v,
@@ -1148,6 +1154,6 @@ pub async fn save_problem_data(
 
     match load_problem_data_response(&pool, &prob).await {
         Ok(json) => Json(json).into_response(),
-        Err(resp) => resp,
+        Err(resp) => *resp,
     }
 }

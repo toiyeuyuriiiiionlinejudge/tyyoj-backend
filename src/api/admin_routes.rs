@@ -3,10 +3,10 @@ use super::problem_meta::{
 };
 use crate::permissions::{AuthUser, RequireStaff};
 use axum::{
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use sqlx::{PgPool, Row};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-// In-memory site config
+// In-memory site config (with media_base_url backed by PostgreSQL misc_config)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteConfig {
     pub site_name: String,
@@ -25,6 +25,8 @@ pub struct SiteConfig {
     pub submissions_open: bool,
     pub theme_default: String,
     pub max_submission_size_kb: i64,
+    #[serde(default)]
+    pub media_base_url: Option<String>,
 }
 
 static SITE_CONFIG: LazyLock<Mutex<SiteConfig>> = LazyLock::new(|| {
@@ -37,6 +39,7 @@ static SITE_CONFIG: LazyLock<Mutex<SiteConfig>> = LazyLock::new(|| {
         submissions_open: true,
         theme_default: "system".to_string(),
         max_submission_size_kb: 64,
+        media_base_url: Some(String::new()),
     })
 });
 
@@ -102,6 +105,14 @@ pub struct AdminTicketReplyPayload {
     pub message: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct UpdateAdminTierPayload {
+    pub admin_tier: String,
+    pub media_quota_bytes: Option<i64>,
+    #[serde(default)]
+    pub use_default_quota: bool,
+}
+
 pub fn router(pool: PgPool) -> Router {
     Router::new()
         // Stats & System
@@ -123,8 +134,23 @@ pub fn router(pool: PgPool) -> Router {
         .route("/user/{username}/ban", post(ban_user_by_param))
         .route("/user/{username}/mute", post(mute_user_by_param))
         .route("/user/{username}/permissions", post(update_user_permissions))
+        .route("/user/{username}/tier", put(update_user_tier).post(update_user_tier))
+        .route("/users/{username}/tier", put(update_user_tier).post(update_user_tier))
         .route("/ban", post(ban_user))
         .route("/mute", post(mute_user))
+        // Media Library & Base URL Config
+        .route("/media", get(super::media::list_media_files))
+        .route("/media/", get(super::media::list_media_files))
+        .route(
+            "/media/upload",
+            post(super::media::upload_media).layer(DefaultBodyLimit::max(260 * 1024 * 1024)),
+        )
+        .route(
+            "/media/base-url",
+            get(super::media::get_media_base_url_handler)
+                .put(super::media::update_media_base_url_handler),
+        )
+        .route("/media/{id}", delete(super::media::delete_media_file))
         // Problems CRUD
         .route("/problem-groups", get(list_problem_groups))
         .route("/problems", get(list_admin_problems).post(create_admin_problem).put(update_admin_problem_by_body))
@@ -591,10 +617,7 @@ async fn delete_admin_problem(
             Json(serde_json::json!({ "error": "Problem not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -639,10 +662,7 @@ async fn list_admin_contests(
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -684,10 +704,7 @@ async fn create_admin_contest(
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::BAD_REQUEST, e)
             .into_response(),
     }
 }
@@ -740,10 +757,7 @@ async fn update_admin_contest(
             Json(serde_json::json!({ "error": "Contest not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -772,10 +786,7 @@ async fn delete_admin_contest(
             Json(serde_json::json!({ "error": "Contest not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -821,10 +832,7 @@ async fn list_admin_blogs(
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -836,8 +844,8 @@ async fn create_admin_blog(
 ) -> impl IntoResponse {
     let res = sqlx::query(
         r#"
-        INSERT INTO blogs (user_id, title, content, slug, is_pinned)
-        VALUES ($1, $2, $3, $4, $5)
+        INSERT INTO blogs (user_id, title, content, slug, is_pinned, organization_id)
+        VALUES ($1, $2, $3, $4, $5, $6)
         RETURNING id
         "#,
     )
@@ -846,6 +854,7 @@ async fn create_admin_blog(
     .bind(&payload.content)
     .bind(&payload.slug)
     .bind(payload.is_pinned.unwrap_or(false))
+    .bind(payload.organization_id.map(|id| id as i32))
     .fetch_one(&pool)
     .await;
 
@@ -859,10 +868,7 @@ async fn create_admin_blog(
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::BAD_REQUEST, e)
             .into_response(),
     }
 }
@@ -879,7 +885,8 @@ async fn update_admin_blog(
         SET title = COALESCE(NULLIF($2, ''), title),
             content = COALESCE(NULLIF($3, ''), content),
             slug = COALESCE($4, slug),
-            is_pinned = COALESCE($5, is_pinned)
+            is_pinned = COALESCE($5, is_pinned),
+            organization_id = COALESCE($6, organization_id)
         WHERE id = $1
         RETURNING id
         "#,
@@ -889,6 +896,7 @@ async fn update_admin_blog(
     .bind(&payload.content)
     .bind(&payload.slug)
     .bind(payload.is_pinned)
+    .bind(payload.organization_id.map(|id| id as i32))
     .fetch_optional(&pool)
     .await;
 
@@ -903,10 +911,7 @@ async fn update_admin_blog(
             Json(serde_json::json!({ "error": "Blog post not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -932,10 +937,7 @@ async fn delete_admin_blog(
             Json(serde_json::json!({ "error": "Blog post not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -984,10 +986,7 @@ async fn list_admin_submissions(
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1003,6 +1002,9 @@ async fn list_admin_users(
         r#"
         SELECT u.id, u.username, u.email, u.is_active, u.is_staff, u.is_superuser,
                u.is_banned, u.is_muted, u.date_joined,
+               COALESCE(u.admin_tier, 'none') AS admin_tier,
+               u.media_quota_bytes,
+               COALESCE((SELECT SUM(m.file_size)::bigint FROM media_files m WHERE m.uploader_id = u.id), 0)::bigint AS media_used_bytes,
                COALESCE(array_agg(p.codename) FILTER (WHERE p.codename IS NOT NULL), '{}') as permissions
         FROM users u
         LEFT JOIN user_permissions up ON u.id = up.user_id
@@ -1020,15 +1022,28 @@ async fn list_admin_users(
             let data: Vec<_> = users
                 .into_iter()
                 .map(|u| {
+                    let admin_tier: String = u.get("admin_tier");
+                    let db_quota: Option<i64> = u.get("media_quota_bytes");
+                    let is_staff: bool = u.get("is_staff");
+                    let is_superuser: bool = u.get("is_superuser");
+                    let effective_quota = super::media::effective_quota_for_user(
+                        &admin_tier,
+                        db_quota,
+                        is_staff,
+                        is_superuser,
+                    );
                     serde_json::json!({
                         "id": u.get::<i32, _>("id"),
                         "username": u.get::<String, _>("username"),
                         "email": u.get::<String, _>("email"),
                         "is_active": u.get::<bool, _>("is_active"),
-                        "is_staff": u.get::<bool, _>("is_staff"),
-                        "is_superuser": u.get::<bool, _>("is_superuser"),
+                        "is_staff": is_staff,
+                        "is_superuser": is_superuser,
                         "is_banned": u.get::<bool, _>("is_banned"),
                         "is_muted": u.get::<bool, _>("is_muted"),
+                        "admin_tier": admin_tier,
+                        "media_quota_bytes": effective_quota,
+                        "media_used_bytes": u.get::<i64, _>("media_used_bytes"),
                         "date_joined": u.get::<chrono::DateTime<chrono::Utc>, _>("date_joined"),
                         "permissions": u.get::<Vec<String>, _>("permissions"),
                     })
@@ -1036,12 +1051,139 @@ async fn list_admin_users(
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
+}
+
+async fn update_user_tier(
+    RequireStaff(staff): RequireStaff,
+    State(pool): State<PgPool>,
+    Path(username): Path<String>,
+    crate::error::AppJson(payload): crate::error::AppJson<UpdateAdminTierPayload>,
+) -> impl IntoResponse {
+    if !staff.is_owner() {
+        return crate::error::sanitized_error(
+            StatusCode::FORBIDDEN,
+            "Non-owner denied admin tier assignment",
+        )
+        .into_response();
+    }
+
+    let tier = payload.admin_tier.trim().to_ascii_lowercase();
+    if !matches!(
+        tier.as_str(),
+        "owner" | "super_admin" | "content_admin" | "curator" | "none"
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid admin_tier. Allowed: owner, super_admin, content_admin, curator, none" })),
+        )
+            .into_response();
+    }
+
+    let target = sqlx::query("SELECT id, admin_tier FROM users WHERE username = $1")
+        .bind(&username)
+        .fetch_optional(&pool)
+        .await;
+
+    let (target_id, current_tier) = match target {
+        Ok(Some(r)) => (r.get::<i32, _>("id"), r.get::<String, _>("admin_tier")),
+        Ok(None) => {
+            return crate::error::sanitized_error(StatusCode::NOT_FOUND, "Target user not found")
+                .into_response();
+        }
+        Err(e) => {
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+                .into_response();
+        }
+    };
+
+    if current_tier == "owner" && tier != "owner" {
+        let owner_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM users WHERE admin_tier = 'owner'")
+                .fetch_one(&pool)
+                .await
+                .unwrap_or(1);
+        if owner_count <= 1 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Cannot demote the sole owner account." })),
+            )
+                .into_response();
+        }
+    }
+
+    let quota_bytes: Option<i64> = if tier == "owner" {
+        None
+    } else if payload.use_default_quota || payload.media_quota_bytes.is_none() {
+        super::media::default_quota_for_tier(&tier)
+    } else {
+        match payload.media_quota_bytes {
+            Some(q) if q < 0 => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "media_quota_bytes must be non-negative." })),
+                )
+                    .into_response();
+            }
+            Some(q) => Some(q),
+            None => super::media::default_quota_for_tier(&tier),
+        }
+    };
+
+    let (is_staff, is_superuser) = match tier.as_str() {
+        "owner" => (true, true),
+        "super_admin" | "content_admin" | "curator" => (true, false),
+        _ => (false, false),
+    };
+
+    if let Err(e) = sqlx::query(
+        r#"
+        UPDATE users
+        SET admin_tier = $2,
+            media_quota_bytes = $3,
+            is_staff = $4,
+            is_superuser = $5
+        WHERE id = $1
+        "#,
+    )
+    .bind(target_id)
+    .bind(&tier)
+    .bind(quota_bytes)
+    .bind(is_staff)
+    .bind(is_superuser)
+    .execute(&pool)
+    .await
+    {
+        return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+    }
+
+    let _ = sqlx::query(
+        "INSERT INTO audit_logs (actor_id, action, target_type, target_id, details) VALUES ($1, 'update_admin_tier', 'user', $2, $3)",
+    )
+    .bind(staff.id)
+    .bind(target_id)
+    .bind(serde_json::json!({
+        "username": username,
+        "admin_tier": tier,
+        "media_quota_bytes": quota_bytes,
+    }))
+    .execute(&pool)
+    .await;
+
+    Json(serde_json::json!({
+        "status": "success",
+        "message": format!("Updated admin tier for {} to {}", username, tier),
+        "data": {
+            "username": username,
+            "admin_tier": tier,
+            "media_quota_bytes": quota_bytes,
+            "is_staff": is_staff,
+            "is_superuser": is_superuser,
+        }
+    }))
+    .into_response()
 }
 
 async fn toggle_staff(
@@ -1049,7 +1191,7 @@ async fn toggle_staff(
     State(pool): State<PgPool>,
     Path(username): Path<String>,
 ) -> impl IntoResponse {
-    if !staff.is_superuser {
+    if !staff.is_superuser && !staff.is_owner() {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "Superuser permission required to toggle staff status" })),
@@ -1057,8 +1199,23 @@ async fn toggle_staff(
             .into_response();
     }
 
+    let target_tier: Option<String> =
+        sqlx::query_scalar("SELECT COALESCE(admin_tier, 'none') FROM users WHERE username = $1")
+            .bind(&username)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten();
+    if target_tier.as_deref() == Some("owner") {
+        return crate::error::sanitized_error(
+            StatusCode::FORBIDDEN,
+            "Cannot toggle staff status of owner account",
+        )
+        .into_response();
+    }
+
     let res = sqlx::query(
-        "UPDATE users SET is_staff = NOT is_staff WHERE username = $1 AND is_superuser = FALSE RETURNING is_staff",
+        "UPDATE users SET is_staff = NOT is_staff WHERE username = $1 AND is_superuser = FALSE AND COALESCE(admin_tier, 'none') <> 'owner' RETURNING is_staff",
     )
     .bind(&username)
     .fetch_optional(&pool)
@@ -1079,10 +1236,7 @@ async fn toggle_staff(
             Json(serde_json::json!({ "error": "User not found or is superuser" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1101,7 +1255,7 @@ async fn ban_user_by_param(
     }
 
     let res = sqlx::query(
-        "UPDATE users SET is_banned = NOT is_banned WHERE username = $1 AND is_staff = FALSE AND is_superuser = FALSE RETURNING id, is_banned",
+        "UPDATE users SET is_banned = NOT is_banned WHERE username = $1 AND is_staff = FALSE AND is_superuser = FALSE AND COALESCE(admin_tier, 'none') <> 'owner' RETURNING id, is_banned",
     )
     .bind(&username)
     .fetch_optional(&pool)
@@ -1133,10 +1287,7 @@ async fn ban_user_by_param(
             Json(serde_json::json!({ "error": "Cannot change ban status (user not found or is staff/admin)" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1154,8 +1305,23 @@ async fn mute_user_by_param(
             .into_response();
     }
 
+    let target_tier: Option<String> =
+        sqlx::query_scalar("SELECT COALESCE(admin_tier, 'none') FROM users WHERE username = $1")
+            .bind(&username)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten();
+    if target_tier.as_deref() == Some("owner") && !staff.is_owner() {
+        return crate::error::sanitized_error(
+            StatusCode::FORBIDDEN,
+            "Non-owner denied muting owner",
+        )
+        .into_response();
+    }
+
     let res = sqlx::query(
-        "UPDATE users SET is_muted = NOT is_muted WHERE username = $1 RETURNING id, is_muted",
+        "UPDATE users SET is_muted = NOT is_muted WHERE username = $1 AND COALESCE(admin_tier, 'none') <> 'owner' RETURNING id, is_muted",
     )
     .bind(&username)
     .fetch_optional(&pool)
@@ -1187,10 +1353,7 @@ async fn mute_user_by_param(
             Json(serde_json::json!({ "error": "User not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1201,7 +1364,7 @@ async fn update_user_permissions(
     Path(username): Path<String>,
     crate::error::AppJson(payload): crate::error::AppJson<AdminPermissionsPayload>,
 ) -> impl IntoResponse {
-    if !staff.is_superuser {
+    if !staff.is_superuser && !staff.is_owner() {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({ "error": "Superuser permission required to modify permissions" })),
@@ -1209,13 +1372,13 @@ async fn update_user_permissions(
             .into_response();
     }
 
-    let user_row = sqlx::query("SELECT id FROM users WHERE username = $1")
+    let user_row = sqlx::query("SELECT id, COALESCE(admin_tier, 'none') AS admin_tier FROM users WHERE username = $1")
         .bind(&username)
         .fetch_optional(&pool)
         .await;
 
-    let target_id = match user_row {
-        Ok(Some(r)) => r.get::<i32, _>("id"),
+    let (target_id, target_tier) = match user_row {
+        Ok(Some(r)) => (r.get::<i32, _>("id"), r.get::<String, _>("admin_tier")),
         Ok(None) => {
             return (
                 StatusCode::NOT_FOUND,
@@ -1224,13 +1387,18 @@ async fn update_user_permissions(
                 .into_response();
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                 .into_response();
         }
     };
+
+    if target_tier == "owner" && !staff.is_owner() {
+        return crate::error::sanitized_error(
+            StatusCode::FORBIDDEN,
+            "Lower admin cannot modify owner permissions",
+        )
+        .into_response();
+    }
 
     // Remove existing permissions
     let _ = sqlx::query("DELETE FROM user_permissions WHERE user_id = $1")
@@ -1298,10 +1466,7 @@ async fn list_judges(
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1335,10 +1500,7 @@ async fn create_admin_judge(
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::BAD_REQUEST, e)
             .into_response(),
     }
 }
@@ -1371,10 +1533,7 @@ async fn toggle_block_judge(
             Json(serde_json::json!({ "error": "Judge not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1404,10 +1563,7 @@ async fn list_admin_languages(
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1450,10 +1606,7 @@ async fn list_admin_tickets(
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1483,10 +1636,7 @@ async fn reply_admin_ticket(
             }))
             .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1512,16 +1662,17 @@ async fn close_admin_ticket(
             Json(serde_json::json!({ "error": "Ticket not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
 
-async fn get_admin_config(RequireStaff(_staff): RequireStaff) -> impl IntoResponse {
-    let cfg = SITE_CONFIG.lock().unwrap().clone();
+async fn get_admin_config(
+    RequireStaff(_staff): RequireStaff,
+    State(pool): State<PgPool>,
+) -> impl IntoResponse {
+    let mut cfg = SITE_CONFIG.lock().unwrap().clone();
+    cfg.media_base_url = Some(super::media::get_media_base_url(&pool).await);
     Json(serde_json::json!({
         "status": "success",
         "data": cfg
@@ -1530,9 +1681,51 @@ async fn get_admin_config(RequireStaff(_staff): RequireStaff) -> impl IntoRespon
 }
 
 async fn update_admin_config(
-    RequireStaff(_staff): RequireStaff,
-    crate::error::AppJson(payload): crate::error::AppJson<SiteConfig>,
+    RequireStaff(staff): RequireStaff,
+    State(pool): State<PgPool>,
+    crate::error::AppJson(mut payload): crate::error::AppJson<SiteConfig>,
 ) -> impl IntoResponse {
+    let current_db_url = super::media::get_media_base_url(&pool).await;
+    if let Some(ref requested_url) = payload.media_base_url {
+        let trimmed = requested_url.trim().trim_end_matches('/').to_string();
+        if trimmed != current_db_url {
+            if !staff.is_owner() {
+                return crate::error::sanitized_error(
+                    StatusCode::FORBIDDEN,
+                    "Non-owner denied media_base_url update in config",
+                )
+                .into_response();
+            }
+            let validated = match super::media::validate_media_base_url(&trimmed) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": msg })),
+                    )
+                        .into_response();
+                }
+            };
+            if let Err(e) = sqlx::query(
+                r#"
+                INSERT INTO misc_config (key, value, updated_at)
+                VALUES ('media_base_url', $1, NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                "#,
+            )
+            .bind(&validated)
+            .execute(&pool)
+            .await
+            {
+                return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+                    .into_response();
+            }
+            payload.media_base_url = Some(validated);
+        }
+    } else {
+        payload.media_base_url = Some(current_db_url);
+    }
+
     let mut cfg = SITE_CONFIG.lock().unwrap();
     *cfg = payload.clone();
     Json(serde_json::json!({
@@ -1549,18 +1742,19 @@ async fn update_admin_config(
 async fn impersonate(
     user: AuthUser,
     State(pool): State<PgPool>,
+    headers: axum::http::HeaderMap,
     crate::error::AppJson(payload): crate::error::AppJson<ImpersonatePayload>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     if !user.has_perm("impersonate_user") && !user.is_superuser {
-        return (
+        return crate::error::sanitized_error(
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Permission 'impersonate_user' required" })),
+            "Permission 'impersonate_user' required",
         )
-            .into_response();
+        .into_response();
     }
 
     let target = sqlx::query(
-        "SELECT id, username, email, is_staff, is_superuser, is_active FROM users WHERE username = $1",
+        "SELECT id, username, email, is_staff, is_superuser, is_active, COALESCE(admin_tier, 'none') AS admin_tier FROM users WHERE username = $1",
     )
     .bind(&payload.target_username)
     .fetch_optional(&pool)
@@ -1570,19 +1764,43 @@ async fn impersonate(
         Ok(Some(u)) => {
             let target_is_staff: bool = u.get("is_staff");
             let target_is_superuser: bool = u.get("is_superuser");
+            let target_tier: String = u.get("admin_tier");
+            let target_is_active: bool = u.get("is_active");
 
-            if target_is_staff || target_is_superuser {
-                return (
+            if target_is_staff || target_is_superuser || target_tier != "none" {
+                return crate::error::sanitized_error(
                     StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({
-                        "error": "Security violation: Impersonating staff or superusers is strictly prohibited"
-                    })),
+                    "Security violation: Impersonating staff or superusers is strictly prohibited",
                 )
-                    .into_response();
+                .into_response();
+            }
+            if !target_is_active {
+                return crate::error::sanitized_error(
+                    StatusCode::FORBIDDEN,
+                    "Cannot impersonate inactive user",
+                )
+                .into_response();
             }
 
             let target_id: i32 = u.get("id");
             let target_username: String = u.get("username");
+            let imp_token = crate::auth::generate_api_token();
+            if let Err(e) = sqlx::query(
+                "INSERT INTO user_tokens (user_id, token, name) VALUES ($1, $2, $3)",
+            )
+            .bind(target_id)
+            .bind(&imp_token)
+            .bind(format!("Impersonated by {}", user.username))
+            .execute(&pool)
+            .await
+            {
+                tracing::error!("Failed to create impersonation token: {}", e);
+                return crate::error::sanitized_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Impersonation session creation failed",
+                )
+                .into_response();
+            }
 
             let _ = sqlx::query(
                 "INSERT INTO audit_logs (actor_id, action, target_type, target_id, details) VALUES ($1, 'impersonate_start', 'user', $2, $3)",
@@ -1596,9 +1814,10 @@ async fn impersonate(
             .execute(&pool)
             .await;
 
-            Json(serde_json::json!({
+            let mut resp = Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Now impersonating user {}", target_username),
+                "token": imp_token,
                 "impersonated_user": {
                     "id": target_id,
                     "username": target_username,
@@ -1607,22 +1826,45 @@ async fn impersonate(
                     "is_superuser": false
                 }
             }))
-            .into_response()
+            .into_response();
+            let is_https = headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.eq_ignore_ascii_case("https"))
+                .unwrap_or(false);
+            let secure_attr = if is_https { "; Secure" } else { "" };
+            let cookie = format!(
+                "tyyoj_session={}; HttpOnly; SameSite=Lax; Path=/; Max-Age=3600{}",
+                imp_token, secure_attr
+            );
+            if let Ok(hv) = axum::http::HeaderValue::from_str(&cookie) {
+                resp.headers_mut().insert(axum::http::header::SET_COOKIE, hv);
+            }
+            resp
         }
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Target user not found" })),
-        )
+        Ok(None) => crate::error::sanitized_error(StatusCode::NOT_FOUND, "Target user not found")
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!("Impersonate lookup error: {}", e);
+            crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, "Impersonate failed")
+                .into_response()
+        }
     }
 }
 
-async fn stop_impersonate(user: AuthUser, State(pool): State<PgPool>) -> impl IntoResponse {
+async fn stop_impersonate(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    if let Some(tok) = crate::permissions::extract_token_from_headers(&headers) {
+        let _ = sqlx::query(
+            "DELETE FROM user_tokens WHERE token = $1 AND name LIKE 'Impersonated by %'",
+        )
+        .bind(&tok)
+        .execute(&pool)
+        .await;
+    }
     let _ = sqlx::query(
         "INSERT INTO audit_logs (actor_id, action, target_type, target_id, details) VALUES ($1, 'impersonate_stop', 'user', $1, $2)",
     )
@@ -1682,10 +1924,7 @@ async fn rejudge(
             Json(serde_json::json!({ "error": "Submission not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1732,10 +1971,7 @@ async fn abort(
             Json(serde_json::json!({ "error": "Submission not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1754,7 +1990,7 @@ async fn ban_user(
     }
 
     let result = sqlx::query(
-        "UPDATE users SET is_banned = TRUE WHERE username = $1 AND is_staff = FALSE AND is_superuser = FALSE RETURNING id",
+        "UPDATE users SET is_banned = TRUE WHERE username = $1 AND is_staff = FALSE AND is_superuser = FALSE AND COALESCE(admin_tier, 'none') <> 'owner' RETURNING id",
     )
     .bind(&payload.username)
     .fetch_optional(&pool)
@@ -1786,10 +2022,7 @@ async fn ban_user(
             Json(serde_json::json!({ "error": "Cannot ban user (user not found or is staff/admin)" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1808,7 +2041,7 @@ async fn mute_user(
     }
 
     let result = sqlx::query(
-        "UPDATE users SET is_muted = TRUE WHERE username = $1 RETURNING id",
+        "UPDATE users SET is_muted = TRUE WHERE username = $1 AND COALESCE(admin_tier, 'none') <> 'owner' RETURNING id",
     )
     .bind(&payload.username)
     .fetch_optional(&pool)
@@ -1840,10 +2073,7 @@ async fn mute_user(
             Json(serde_json::json!({ "error": "User not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }

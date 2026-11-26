@@ -1,6 +1,6 @@
 use crate::auth::{
     generate_api_token, generate_totp_secret, hash_password, validate_password, verify_password,
-    verify_totp_code,
+    verify_totp_code_with_step,
 };
 use crate::permissions::AuthUser;
 use axum::{
@@ -140,12 +140,12 @@ pub async fn apply_user_settings_update(
     pool: &PgPool,
     user_id: i32,
     payload: &UserSettingsPayload,
-) -> Result<(), Response> {
+) -> Result<(), Box<Response>> {
     let mut language: Option<String> = None;
     if let Some(ref lang) = payload.language {
         let l = lang.trim().to_lowercase();
         if l != "vi" && l != "en" {
-            return Err(bad_req("Invalid language. Allowed: vi, en."));
+            return Err(Box::new(bad_req("Invalid language. Allowed: vi, en.")));
         }
         language = Some(l);
     }
@@ -154,7 +154,7 @@ pub async fn apply_user_settings_update(
     if let Some(ref theme) = payload.site_theme {
         let t = theme.trim().to_lowercase();
         if t != "light" && t != "dark" && t != "system" {
-            return Err(bad_req("Invalid theme value. Allowed: light, dark, system."));
+            return Err(Box::new(bad_req("Invalid theme value. Allowed: light, dark, system.")));
         }
         site_theme = Some(t);
     }
@@ -163,7 +163,7 @@ pub async fn apply_user_settings_update(
     if let Some(ref editor_theme) = payload.ace_theme {
         let et = editor_theme.trim().to_lowercase();
         if !VALID_ACE_THEMES.contains(&et.as_str()) {
-            return Err(bad_req("Invalid editor theme selected."));
+            return Err(Box::new(bad_req("Invalid editor theme selected.")));
         }
         ace_theme = Some(et);
     }
@@ -172,7 +172,7 @@ pub async fn apply_user_settings_update(
     if let Some(ref engine) = payload.math_engine {
         let me = engine.trim().to_lowercase();
         if me != "katex" && me != "mathoid" {
-            return Err(bad_req("Invalid math engine. Allowed: katex, mathoid."));
+            return Err(Box::new(bad_req("Invalid math engine. Allowed: katex, mathoid.")));
         }
         math_engine = Some(me);
     }
@@ -184,7 +184,7 @@ pub async fn apply_user_settings_update(
             || clean.len() > 64
             || clean.chars().any(|c| c.is_control() || c.is_whitespace())
         {
-            return Err(bad_req("Invalid timezone identifier."));
+            return Err(Box::new(bad_req("Invalid timezone identifier.")));
         }
         timezone = Some(clean);
     }
@@ -193,23 +193,23 @@ pub async fn apply_user_settings_update(
     if let Some(ref def_lang) = payload.default_language {
         let dl = def_lang.trim().to_uppercase();
         if !VALID_DEFAULT_LANGS.contains(&dl.as_str()) {
-            return Err(bad_req(
+            return Err(Box::new(bad_req(
                 "Invalid default language. Allowed: CPP14, C11, PAS, PP, PY3, JAVA.",
-            ));
+            )));
         }
         default_language = Some(dl);
     }
 
-    if let Some(ref about) = payload.about {
-        if about.len() > MAX_ABOUT_BYTES {
-            return Err(bad_req("About bio cannot exceed 16,384 bytes."));
-        }
+    if let Some(ref about) = payload.about
+        && about.len() > MAX_ABOUT_BYTES
+    {
+        return Err(Box::new(bad_req("About bio cannot exceed 16,384 bytes.")));
     }
 
-    if let Some(ref script) = payload.custom_script {
-        if script.len() > MAX_CUSTOM_SCRIPT_BYTES {
-            return Err(bad_req("Custom script cannot exceed 32,768 bytes."));
-        }
+    if let Some(ref script) = payload.custom_script
+        && script.len() > MAX_CUSTOM_SCRIPT_BYTES
+    {
+        return Err(Box::new(bad_req("Custom script cannot exceed 32,768 bytes.")));
     }
 
     // Validate primary organization membership strictly before updating
@@ -230,10 +230,10 @@ pub async fn apply_user_settings_update(
             .await
             .unwrap_or(0);
             if is_mem == 0 {
-                return Err(err_resp(
+                return Err(Box::new(err_resp(
                     StatusCode::FORBIDDEN,
                     "User is not an active member of the selected organization",
-                ));
+                )));
             }
             Some(org_id)
         }
@@ -275,7 +275,7 @@ pub async fn apply_user_settings_update(
     .await;
 
     if let Err(e) = res {
-        return Err(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e));
+        return Err(Box::new(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)));
     }
 
     Ok(())
@@ -417,7 +417,7 @@ pub async fn update_user_settings(
     crate::error::AppJson(payload): crate::error::AppJson<UserSettingsPayload>,
 ) -> impl IntoResponse {
     if let Err(resp) = apply_user_settings_update(&pool, user.id, &payload).await {
-        return resp;
+        return *resp;
     }
     build_full_settings_response(&pool, &user).await
 }
@@ -447,7 +447,7 @@ pub async fn change_user_password(
     }
 
     if let Err(msg) = validate_password(&payload.new_password, &user.username, &user.email).await {
-        return bad_req(&msg);
+        return bad_req(msg);
     }
 
     let new_hash = match hash_password(&payload.new_password) {
@@ -611,20 +611,27 @@ pub async fn totp_enable(
         return bad_req("Verification code is required.");
     }
 
-    let secret: String = match sqlx::query_scalar(
-        "SELECT totp_secret FROM user_2fa WHERE user_id = $1",
+    let (secret, last_step): (String, i64) = match sqlx::query(
+        "SELECT totp_secret, COALESCE(last_totp_step, -1) AS last_totp_step FROM user_2fa WHERE user_id = $1",
     )
     .bind(user.id)
     .fetch_optional(&pool)
     .await
     {
-        Ok(Some(Some(s))) => s,
-        Ok(_) => return bad_req("Initialize TOTP setup before enabling."),
+        Ok(Some(row)) => match row.get::<Option<String>, _>("totp_secret") {
+            Some(s) => (s, row.get::<i64, _>("last_totp_step")),
+            None => return bad_req("Initialize TOTP setup before enabling."),
+        },
+        Ok(None) => return bad_req("Initialize TOTP setup before enabling."),
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
-    if !verify_totp_code(&secret, code) {
+    let Some(step) = verify_totp_code_with_step(&secret, code) else {
         return bad_req("Invalid 6-digit authentication code.");
+    };
+    let step_i64 = step as i64;
+    if step_i64 <= last_step {
+        return bad_req("This authentication code has already been used. Wait for the next 30-second window.");
     }
 
     let mut plain_codes = Vec::with_capacity(8);
@@ -636,15 +643,20 @@ pub async fn totp_enable(
     }
     let stored_codes = serde_json::to_string(&hashed_codes).unwrap_or_else(|_| "[]".into());
 
-    if let Err(e) = sqlx::query(
-        "UPDATE user_2fa SET enabled = TRUE, backup_codes = $2 WHERE user_id = $1",
+    match sqlx::query(
+        "UPDATE user_2fa SET enabled = TRUE, backup_codes = $2, last_totp_step = $3 WHERE user_id = $1 AND COALESCE(last_totp_step, -1) < $3",
     )
     .bind(user.id)
     .bind(&stored_codes)
+    .bind(step_i64)
     .execute(&pool)
     .await
     {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
+        Ok(r) if r.rows_affected() > 0 => {}
+        Ok(_) => {
+            return bad_req("This authentication code has already been used. Wait for the next 30-second window.");
+        }
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 
     Json(serde_json::json!({
@@ -663,32 +675,32 @@ pub async fn totp_disable(
     crate::error::AppJson(payload): crate::error::AppJson<TotpCodePayload>,
 ) -> impl IntoResponse {
     let mut verified = false;
-    if let Some(ref pwd) = payload.password {
-        if let Ok(hash) = sqlx::query_scalar::<_, String>("SELECT password_hash FROM users WHERE id = $1")
+    if let Some(ref pwd) = payload.password
+        && let Ok(hash) = sqlx::query_scalar::<_, String>("SELECT password_hash FROM users WHERE id = $1")
             .bind(user.id)
             .fetch_one(&pool)
             .await
-        {
-            if verify_password(pwd, &hash) {
+            && verify_password(pwd, &hash) {
                 verified = true;
             }
-        }
-    }
 
-    if !verified {
-        if let Some(ref code) = payload.code {
-            if let Ok(Some(Some(secret))) =
-                sqlx::query_scalar::<_, Option<String>>("SELECT totp_secret FROM user_2fa WHERE user_id = $1")
-                    .bind(user.id)
-                    .fetch_optional(&pool)
-                    .await
-            {
-                if verify_totp_code(&secret, code.trim()) {
-                    verified = true;
+    if !verified
+        && let Some(ref code) = payload.code
+            && let Ok(Some(row)) = sqlx::query(
+                "SELECT totp_secret, COALESCE(last_totp_step, -1) AS last_totp_step FROM user_2fa WHERE user_id = $1",
+            )
+            .bind(user.id)
+            .fetch_optional(&pool)
+            .await
+                && let Some(secret) = row.get::<Option<String>, _>("totp_secret") {
+                    let last_step: i64 = row.get("last_totp_step");
+                    if let Some(step) = verify_totp_code_with_step(&secret, code.trim()) {
+                        let step_i64 = step as i64;
+                        if step_i64 > last_step {
+                            verified = true;
+                        }
+                    }
                 }
-            }
-        }
-    }
 
     if !verified {
         return bad_req("Provide your current password or a valid 6-digit TOTP code to disable 2FA.");
@@ -751,6 +763,8 @@ pub struct RegisterWebAuthnPayload {
     pub label: String,
     pub credential_id: String,
     pub public_key: Option<String>,
+    #[serde(default)]
+    pub sign_count: Option<i64>,
 }
 
 pub async fn register_webauthn_key(
@@ -770,19 +784,37 @@ pub async fn register_webauthn_key(
     if pub_key.len() > 4096 {
         return bad_req("Public key payload is too large.");
     }
+    let incoming_sc = payload.sign_count.unwrap_or(0);
+    if incoming_sc < 0 {
+        return bad_req("Authenticator signature counter cannot be negative.");
+    }
+
+    if let Ok(Some(prev_sc)) = sqlx::query_scalar::<_, i64>(
+        "SELECT sign_count FROM user_webauthn_credentials WHERE user_id = $1 AND credential_id = $2",
+    )
+    .bind(user.id)
+    .bind(cred_id)
+    .fetch_optional(&pool)
+    .await
+        && (prev_sc > 0 || incoming_sc > 0) && incoming_sc <= prev_sc {
+            return bad_req("WebAuthn signature counter must increase monotonically (possible cloned authenticator).");
+        }
 
     let row = sqlx::query(
         r#"
-        INSERT INTO user_webauthn_credentials (user_id, credential_id, label, public_key)
-        VALUES ($1, $2, $3, $4)
-        ON CONFLICT (user_id, credential_id) DO UPDATE SET label = EXCLUDED.label
-        RETURNING id, credential_id, label, created_at
+        INSERT INTO user_webauthn_credentials (user_id, credential_id, label, public_key, sign_count)
+        VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (user_id, credential_id) DO UPDATE SET
+            label = EXCLUDED.label,
+            sign_count = EXCLUDED.sign_count
+        RETURNING id, credential_id, label, sign_count, created_at
         "#,
     )
     .bind(user.id)
     .bind(cred_id)
     .bind(label)
     .bind(pub_key)
+    .bind(incoming_sc)
     .fetch_one(&pool)
     .await;
 
@@ -795,6 +827,7 @@ pub async fn register_webauthn_key(
                     "id": r.get::<i64, _>("id"),
                     "credential_id": r.get::<String, _>("credential_id"),
                     "label": r.get::<String, _>("label"),
+                    "sign_count": r.get::<i64, _>("sign_count"),
                     "created_at": r.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
                 }
             })),

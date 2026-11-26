@@ -105,21 +105,9 @@ pub fn validate_memory_limit(ml: i32) -> Result<(), &'static str> {
 }
 
 pub fn validate_pdf_url(raw: &str) -> Result<String, &'static str> {
-    if raw.chars().any(|c| c.is_control()) {
-        return Err("Invalid PDF URL.");
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    if trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("/media/")
-    {
-        Ok(trimmed.to_string())
-    } else {
-        Err("Invalid PDF URL: must be empty or start with https://, http://, or /media/.")
-    }
+    crate::security::validate_safe_http_url_syntax(raw, Some("/media/"))
+        .map(|(u, _)| u)
+        .map_err(|_| "Invalid PDF URL: must be empty, a safe public http(s):// URL, or /media/.")
 }
 
 pub fn validate_submission_source_vis(val: &str) -> Result<String, &'static str> {
@@ -202,11 +190,10 @@ pub fn validate_payload_fields(payload: &FullProblemPayload) -> Result<(), &'sta
     if let Some(ref tcrv) = payload.testcase_result_visibility {
         validate_testcase_result_vis(tcrv)?;
     }
-    if let Some(ref pd) = payload.publish_date {
-        if !pd.trim().is_empty() {
+    if let Some(ref pd) = payload.publish_date
+        && !pd.trim().is_empty() {
             parse_publish_date(pd)?;
         }
-    }
     Ok(())
 }
 
@@ -238,8 +225,8 @@ pub async fn resolve_user_ids(pool: &PgPool, refs: &[UserRef]) -> Vec<i32> {
     let mut resolved = Vec::new();
     let mut seen = HashSet::new();
 
-    if !ids_input.is_empty() {
-        if let Ok(rows) = sqlx::query("SELECT id FROM users WHERE id = ANY($1::int[])")
+    if !ids_input.is_empty()
+        && let Ok(rows) = sqlx::query("SELECT id FROM users WHERE id = ANY($1::int[])")
             .bind(&ids_input)
             .fetch_all(pool)
             .await
@@ -251,10 +238,9 @@ pub async fn resolve_user_ids(pool: &PgPool, refs: &[UserRef]) -> Vec<i32> {
                 }
             }
         }
-    }
 
-    if !names_input.is_empty() {
-        if let Ok(rows) = sqlx::query("SELECT id FROM users WHERE username = ANY($1::text[])")
+    if !names_input.is_empty()
+        && let Ok(rows) = sqlx::query("SELECT id FROM users WHERE username = ANY($1::text[])")
             .bind(&names_input)
             .fetch_all(pool)
             .await
@@ -266,7 +252,6 @@ pub async fn resolve_user_ids(pool: &PgPool, refs: &[UserRef]) -> Vec<i32> {
                 }
             }
         }
-    }
 
     resolved
 }
@@ -552,8 +537,12 @@ pub async fn create_full_problem(
     let allow_view_feedback = payload.allow_view_feedback.unwrap_or(true);
     let allow_full_markdown = payload.allow_full_markdown.unwrap_or(false);
     let allow_source_access = submission_source_visibility != "hidden";
-    let pdf_url = validate_pdf_url(payload.pdf_url.as_deref().unwrap_or(""))
-        .map_err(|m| (StatusCode::BAD_REQUEST, m))?;
+    let pdf_url = match payload.pdf_url.as_deref() {
+        Some(raw) => crate::security::validate_safe_http_url(raw, Some("/media/"))
+            .await
+            .map_err(|m| (StatusCode::BAD_REQUEST, m))?,
+        None => String::new(),
+    };
     let source = payload.source.clone().unwrap_or_default().trim().to_string();
     let license = payload.license.clone().unwrap_or_default().trim().to_string();
     let partial_points = payload.partial_points.unwrap_or(true);
@@ -674,7 +663,11 @@ pub async fn update_full_problem(
         None => None,
     };
     let pdf_url = match payload.pdf_url.as_deref() {
-        Some(u) => Some(validate_pdf_url(u).map_err(|m| (StatusCode::BAD_REQUEST, m))?),
+        Some(u) => Some(
+            crate::security::validate_safe_http_url(u, Some("/media/"))
+                .await
+                .map_err(|m| (StatusCode::BAD_REQUEST, m))?,
+        ),
         None => None,
     };
     let allow_source_access = sub_vis.as_deref().map(|v| v != "hidden");

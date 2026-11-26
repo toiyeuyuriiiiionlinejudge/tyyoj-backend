@@ -59,10 +59,9 @@ async fn import_polygon(
             "package_bytes": zip_bytes.len()
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!("Polygon import DB error: {}", e);
+            crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response()
+        }
     }
 }

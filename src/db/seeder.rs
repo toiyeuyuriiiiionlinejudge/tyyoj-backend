@@ -5,14 +5,14 @@ use tracing::info;
 pub async fn seed_database(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     info!("Seeding TYYOJ database (demo.json, languages, navbar)...");
 
-    // 1. Admin user with known password 'admin' (Argon2 hashed)
+    // 1. Admin user with known password 'admin' (Argon2 hashed, bootstrap owner)
     let admin_hash = hash_password("admin").unwrap();
     let row = sqlx::query(
         r#"
-        INSERT INTO users (username, email, password_hash, is_active, is_staff, is_superuser)
-        VALUES ('admin', 'admin@tyyoj.local', $1, TRUE, TRUE, TRUE)
+        INSERT INTO users (username, email, password_hash, is_active, is_staff, is_superuser, admin_tier, media_quota_bytes)
+        VALUES ('admin', 'admin@tyyoj.local', $1, TRUE, TRUE, TRUE, 'owner', NULL)
         ON CONFLICT (username) DO UPDATE
-        SET is_staff = TRUE, is_superuser = TRUE
+        SET is_staff = TRUE, is_superuser = TRUE, admin_tier = 'owner', media_quota_bytes = NULL
         RETURNING id
         "#,
     )

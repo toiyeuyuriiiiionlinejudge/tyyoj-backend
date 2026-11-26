@@ -6,6 +6,5 @@ pub mod totp;
 
 pub use password::*;
 pub use password_policy::*;
-pub use rbac::*;
 pub use tokens::*;
 pub use totp::*;

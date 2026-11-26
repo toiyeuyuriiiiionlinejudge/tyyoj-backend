@@ -87,11 +87,10 @@ pub async fn validate_password(
     }
 
     // 5. HaveIBeenPwned k-anonymity check (with 1.0s timeout fallback)
-    if let Ok(is_pwned) = check_haveibeenpwned(password).await {
-        if is_pwned {
+    if let Ok(is_pwned) = check_haveibeenpwned(password).await
+        && is_pwned {
             return Err("Password has appeared in a known data breach and cannot be used.");
         }
-    }
 
     Ok(())
 }
@@ -123,8 +122,8 @@ async fn check_haveibeenpwned(password: &str) -> Result<bool, ()> {
         .await
     {
         Ok(resp) => {
-            if resp.status().is_success() {
-                if let Ok(text) = resp.text().await {
+            if resp.status().is_success()
+                && let Ok(text) = resp.text().await {
                     for line in text.lines() {
                         let hash_part = line.split(':').next().unwrap_or("").trim();
                         if hash_part.eq_ignore_ascii_case(suffix) {
@@ -132,7 +131,6 @@ async fn check_haveibeenpwned(password: &str) -> Result<bool, ()> {
                         }
                     }
                 }
-            }
             Ok(false)
         }
         Err(e) => {

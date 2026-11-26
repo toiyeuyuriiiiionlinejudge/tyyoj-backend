@@ -2,7 +2,6 @@ use axum::{
     extract::{FromRef, FromRequestParts},
     http::{request::Parts, StatusCode},
     response::{IntoResponse, Response},
-    Json,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
@@ -56,11 +55,25 @@ pub struct AuthUser {
     pub is_active: bool,
     pub is_banned: bool,
     pub is_muted: bool,
+    pub admin_tier: String,
+    pub media_quota_bytes: Option<i64>,
     pub permissions: HashSet<String>,
     pub token: String,
 }
 
 impl AuthUser {
+    pub fn is_owner(&self) -> bool {
+        self.admin_tier == "owner"
+    }
+
+    pub fn can_access_media(&self) -> bool {
+        matches!(
+            self.admin_tier.as_str(),
+            "owner" | "super_admin" | "content_admin" | "curator"
+        ) || self.is_staff
+            || self.is_superuser
+    }
+
     pub fn has_perm(&self, perm: &str) -> bool {
         if self.is_superuser {
             return true;
@@ -87,11 +100,10 @@ impl AuthUser {
         if self.is_superuser || self.has_perm("see_private_problem") || self.has_perm("edit_all_problem") {
             return true;
         }
-        if let Some(author_id) = problem_author_id {
-            if author_id == self.id {
+        if let Some(author_id) = problem_author_id
+            && author_id == self.id {
                 return true;
             }
-        }
         false
     }
 
@@ -136,7 +148,8 @@ async fn authenticate_parts(parts: &Parts, pool: &PgPool) -> Result<AuthUser, (S
 
     let row = sqlx::query(
         r#"
-        SELECT u.id, u.username, u.email, u.is_staff, u.is_superuser, u.is_active, u.is_banned, u.is_muted
+        SELECT u.id, u.username, u.email, u.is_staff, u.is_superuser, u.is_active, u.is_banned, u.is_muted,
+               COALESCE(u.admin_tier, 'none') AS admin_tier, u.media_quota_bytes
         FROM user_tokens ut
         JOIN users u ON ut.user_id = u.id
         WHERE ut.token = $1
@@ -189,44 +202,50 @@ async fn authenticate_parts(parts: &Parts, pool: &PgPool) -> Result<AuthUser, (S
         is_active,
         is_banned,
         is_muted: row.get("is_muted"),
+        admin_tier: row.get("admin_tier"),
+        media_quota_bytes: row.get("media_quota_bytes"),
         permissions,
         token,
     })
 }
 
-fn extract_token_from_parts(parts: &Parts) -> Option<String> {
-    // 1. Check Authorization: Bearer <token>
-    if let Some(auth_header) = parts.headers.get("authorization") {
-        if let Ok(auth_str) = auth_header.to_str() {
-            if auth_str.starts_with("Bearer ") {
-                let token = auth_str[7..].trim();
+pub fn extract_token_from_headers(headers: &axum::http::HeaderMap) -> Option<String> {
+    // 1. Check Authorization: Bearer <token> or Token <token>
+    if let Some(auth_header) = headers.get("authorization")
+        && let Ok(auth_str) = auth_header.to_str() {
+            if let Some(rest) = auth_str.strip_prefix("Bearer ") {
+                let token = rest.trim();
                 if !token.is_empty() {
                     return Some(token.to_string());
                 }
-            } else if auth_str.starts_with("Token ") {
-                let token = auth_str[6..].trim();
+            } else if let Some(rest) = auth_str.strip_prefix("Token ") {
+                let token = rest.trim();
                 if !token.is_empty() {
                     return Some(token.to_string());
                 }
             }
         }
-    }
 
     // 2. Check Cookie: tyyoj_session=... or tyyoj_token=...
-    if let Some(cookie_header) = parts.headers.get("cookie") {
-        if let Ok(cookie_str) = cookie_header.to_str() {
+    if let Some(cookie_header) = headers.get("cookie")
+        && let Ok(cookie_str) = cookie_header.to_str() {
             for cookie in cookie_str.split(';') {
                 let mut parts = cookie.trim().splitn(2, '=');
-                if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
-                    if k == "tyyoj_token" || k == "tyyoj_session" {
-                        return Some(v.to_string());
+                if let (Some(k), Some(v)) = (parts.next(), parts.next())
+                    && (k == "tyyoj_token" || k == "tyyoj_session") {
+                        let clean = v.trim();
+                        if !clean.is_empty() {
+                            return Some(clean.to_string());
+                        }
                     }
-                }
             }
         }
-    }
 
     None
+}
+
+fn extract_token_from_parts(parts: &Parts) -> Option<String> {
+    extract_token_from_headers(&parts.headers)
 }
 
 impl<S> FromRequestParts<S> for AuthUser
@@ -268,7 +287,7 @@ where
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
         let user = AuthUser::from_request_parts(parts, state).await?;
-        if user.is_staff || user.is_superuser {
+        if user.can_access_media() {
             Ok(RequireStaff(user))
         } else {
             Err(crate::error::sanitized_error(StatusCode::FORBIDDEN, "Non-staff user denied staff access").into_response())

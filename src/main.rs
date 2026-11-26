@@ -10,9 +10,11 @@ mod bridge;
 mod db;
 pub mod error;
 pub mod ide_runner;
+pub mod middleware;
 pub mod permissions;
 pub mod problems;
 pub mod realtime;
+pub mod security;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -52,6 +54,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sqlx::raw_sql(full_orgs_sql).execute(&pool).await?;
     let user_settings_sql = include_str!("../migrations/010_user_settings_and_custom_script.sql");
     sqlx::raw_sql(user_settings_sql).execute(&pool).await?;
+    let admin_media_sql = include_str!("../migrations/011_admin_tiers_and_media_library.sql");
+    sqlx::raw_sql(admin_media_sql).execute(&pool).await?;
+    let chunked_uploads_sql = include_str!("../migrations/012_chunked_uploads.sql");
+    sqlx::raw_sql(chunked_uploads_sql).execute(&pool).await?;
+
+    // Background expired chunk upload session cleanup every 5 minutes
+    let cleanup_pool = pool.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+        loop {
+            interval.tick().await;
+            api::uploads::purge_expired_upload_sessions(&cleanup_pool).await;
+        }
+    });
 
     // Seed fixtures (demo.json, languages, navbar, admin user)
     db::seed_database(&pool).await?;
@@ -103,8 +119,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Build Axum HTTP router with all endpoints mounted under /api
-    let app = api::create_api_router(pool)
+    // Build Axum HTTP router with all endpoints mounted under /api + global sliding-window rate limiter
+    let app = api::create_api_router(pool.clone())
+        .layer(axum::middleware::from_fn_with_state(
+            pool,
+            middleware::rate_limit::rate_limit_middleware,
+        ))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());
 

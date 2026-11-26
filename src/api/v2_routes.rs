@@ -33,7 +33,7 @@ pub struct PaginationQuery {
 
 pub fn resolve_lang(
     requested_lang: Option<&str>,
-    auth: &OptionalAuthUser,
+    _auth: &OptionalAuthUser,
     headers: &HeaderMap,
 ) -> String {
     if let Some(l) = requested_lang {
@@ -43,8 +43,8 @@ pub fn resolve_lang(
         }
     }
 
-    if let Some(accept) = headers.get(header::ACCEPT_LANGUAGE) {
-        if let Ok(accept_str) = accept.to_str() {
+    if let Some(accept) = headers.get(header::ACCEPT_LANGUAGE)
+        && let Ok(accept_str) = accept.to_str() {
             let lower = accept_str.to_lowercase();
             if lower.starts_with("en") {
                 return "en".to_string();
@@ -52,7 +52,6 @@ pub fn resolve_lang(
                 return "vi".to_string();
             }
         }
-    }
 
     "vi".to_string()
 }
@@ -178,16 +177,8 @@ pub struct CreateOrgPayload {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct JoinOrgPayload {
-    pub access_code: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
 pub struct CommentPayload {
     pub problem_code: Option<String>,
-    pub contest_key: Option<String>,
-    pub blog_id: Option<i32>,
-    pub parent_id: Option<i32>,
     pub body: String,
 }
 
@@ -325,6 +316,20 @@ pub fn router(pool: PgPool) -> Router {
         .route("/languages", get(list_languages))
         .route("/navbar", get(list_navbar))
         .route("/ide/run", post(crate::ide_runner::run_live_ide))
+        .route("/uploads/init", post(super::uploads::init_chunked_upload))
+        .route(
+            "/uploads/{upload_id}/chunk/{chunk_index}",
+            axum::routing::put(super::uploads::upload_chunk_part)
+                .layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)),
+        )
+        .route(
+            "/uploads/{upload_id}/complete",
+            post(super::uploads::complete_chunked_upload),
+        )
+        .route(
+            "/uploads/{upload_id}",
+            axum::routing::delete(super::uploads::cancel_chunked_upload),
+        )
         .with_state(pool)
 }
 
@@ -363,6 +368,19 @@ pub struct BlogPostTranslationPayload {
 // 1. Current user & permissions
 async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl IntoResponse {
     let settings = super::user_settings::fetch_owner_settings_data(&pool, user.id).await;
+    let media_used_bytes: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(file_size), 0)::bigint FROM media_files WHERE uploader_id = $1",
+    )
+    .bind(user.id as i64)
+    .fetch_one(&pool)
+    .await
+    .unwrap_or(0);
+    let effective_quota = super::media::effective_quota_for_user(
+        &user.admin_tier,
+        user.media_quota_bytes,
+        user.is_staff,
+        user.is_superuser,
+    );
     let perms: Vec<_> = user.permissions.into_iter().collect();
     Json(serde_json::json!({
         "status": "success",
@@ -375,6 +393,9 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
             "is_active": user.is_active,
             "is_banned": user.is_banned,
             "is_muted": user.is_muted,
+            "admin_tier": user.admin_tier,
+            "media_quota_bytes": effective_quota,
+            "media_used_bytes": media_used_bytes,
             "site_theme": settings.site_theme,
             "language": settings.language,
             "ace_theme": settings.ace_theme,
@@ -397,7 +418,7 @@ async fn update_current_user(
     crate::error::AppJson(payload): crate::error::AppJson<super::user_settings::UserSettingsPayload>,
 ) -> impl IntoResponse {
     if let Err(resp) = super::user_settings::apply_user_settings_update(&pool, user.id, &payload).await {
-        return resp;
+        return *resp;
     }
     get_current_user(user, State(pool)).await.into_response()
 }
@@ -522,10 +543,7 @@ async fn list_users(
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -558,16 +576,13 @@ async fn get_user(
                 .into_response()
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                 .into_response()
         }
     };
 
     let is_banned = u.get::<bool, _>("is_banned");
-    let caller_is_staff = auth.0.as_ref().map_or(false, |cu| cu.is_staff || cu.is_superuser);
+    let caller_is_staff = auth.0.as_ref().is_some_and(|cu| cu.is_staff || cu.is_superuser);
 
     if is_banned && !caller_is_staff {
         return (
@@ -600,8 +615,8 @@ async fn get_user(
     // Recent submissions (up to 10)
     let sub_rows = sqlx::query(
         r#"
-        SELECT s.id, p.code as problem_code, p.title as problem_title, s.verdict, s.points as score,
-               s.time_taken as time_ms, s.memory_taken as memory_kb, s.language, s.created_at
+        SELECT s.id, p.code as problem_code, p.name as problem_title, s.verdict, s.points as score,
+               s.time_taken as time_ms, s.memory_taken as memory_kb, s.language, s.submitted_at as created_at
         FROM submissions s
         JOIN problems p ON s.problem_id = p.id
         WHERE s.user_id = $1
@@ -687,7 +702,7 @@ async fn get_judge_status(
     auth: OptionalAuthUser,
     State(pool): State<PgPool>,
 ) -> impl IntoResponse {
-    let is_admin = auth.0.as_ref().map_or(false, |u| {
+    let is_admin = auth.0.as_ref().is_some_and(|u| {
         u.is_staff || u.is_superuser || u.permissions.contains("view_judge") || u.permissions.contains("manage_judges")
     });
 
@@ -733,10 +748,7 @@ async fn get_judge_status(
 
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1126,10 +1138,7 @@ async fn save_problem_translation(
                 .into_response();
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                 .into_response();
         }
     };
@@ -1184,10 +1193,7 @@ async fn save_problem_translation(
             "lang": lang_lower
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1221,10 +1227,7 @@ async fn delete_problem_translation(
                 .into_response();
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                 .into_response();
         }
     };
@@ -1257,13 +1260,11 @@ async fn create_problem(
 ) -> impl IntoResponse {
     let mut can_create =
         user.has_perm("edit_own_problem") || user.has_perm("edit_all_problem") || user.is_superuser;
-    if !can_create {
-        if let Some(Some(org_id)) = payload.organization_id {
-            if super::organizations::is_org_admin_user(&pool, org_id as i32, &user).await {
+    if !can_create
+        && let Some(Some(org_id)) = payload.organization_id
+            && super::organizations::is_org_admin_user(&pool, org_id as i32, &user).await {
                 can_create = true;
             }
-        }
-    }
     if !can_create {
         return crate::error::sanitized_error(
             StatusCode::FORBIDDEN,
@@ -1334,13 +1335,11 @@ async fn create_contest(
     }
     let mut allowed =
         user.is_superuser || user.has_perm("edit_all_contest") || user.has_perm("edit_own_contest");
-    if !allowed {
-        if let Some(org_id) = payload.organization_id {
-            if super::organizations::is_org_admin_user(&pool, org_id as i32, &user).await {
+    if !allowed
+        && let Some(org_id) = payload.organization_id
+            && super::organizations::is_org_admin_user(&pool, org_id as i32, &user).await {
                 allowed = true;
             }
-        }
-    }
     if !allowed {
         return crate::error::sanitized_error(StatusCode::FORBIDDEN, "Contest creation forbidden")
             .into_response();
@@ -1454,10 +1453,7 @@ async fn list_contests(
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1576,10 +1572,7 @@ async fn get_contest(
             Json(serde_json::json!({ "error": "Contest not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1614,10 +1607,7 @@ async fn save_contest_translation(
                 .into_response();
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                 .into_response();
         }
     };
@@ -1665,10 +1655,7 @@ async fn save_contest_translation(
             "lang": lang_lower
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -1702,10 +1689,7 @@ async fn delete_contest_translation(
                 .into_response();
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                 .into_response();
         }
     };
@@ -1762,10 +1746,7 @@ async fn get_contest_scoreboard(
                 .into_response();
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                 .into_response();
         }
     };
@@ -1829,14 +1810,12 @@ async fn get_contest_scoreboard(
         let mut points: f64 = row.get("points");
 
         // Apply freeze mask for regular users
-        if is_currently_frozen && !is_curator {
-            if let Some(ft) = freeze_time {
-                if submitted_at >= ft {
+        if is_currently_frozen && !is_curator
+            && let Some(ft) = freeze_time
+                && submitted_at >= ft {
                     verdict = "?".to_string();
                     points = 0.0;
                 }
-            }
-        }
 
         standings.push(serde_json::json!({
             "user": row.get::<String, _>("username"),
@@ -1877,15 +1856,14 @@ async fn register_contest(
             let contest_id: i32 = c.get("id");
             let req_code: Option<String> = c.get("access_code");
 
-            if let Some(expected_code) = req_code {
-                if payload.access_code.as_deref() != Some(&expected_code) && !user.is_superuser {
+            if let Some(expected_code) = req_code
+                && payload.access_code.as_deref() != Some(&expected_code) && !user.is_superuser {
                     return (
                         StatusCode::FORBIDDEN,
                         Json(serde_json::json!({ "error": "Invalid contest access code" })),
                     )
                         .into_response();
                 }
-            }
 
             let is_virtual = payload.is_virtual.unwrap_or(false);
             let virtual_start = if is_virtual { Some(chrono::Utc::now()) } else { None };
@@ -1912,10 +1890,7 @@ async fn register_contest(
                     "is_virtual": is_virtual
                 }))
                 .into_response(),
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
+                Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                     .into_response(),
             }
         }
@@ -1924,10 +1899,7 @@ async fn register_contest(
             Json(serde_json::json!({ "error": "Contest not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -2133,10 +2105,7 @@ async fn list_submissions(
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -2514,10 +2483,7 @@ async fn create_submission(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -2588,10 +2554,7 @@ async fn get_submission(State(pool): State<PgPool>, Path(id): Path<i32>) -> impl
             Json(serde_json::json!({ "error": "Submission not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -2672,10 +2635,7 @@ async fn get_submission_source(
             Json(serde_json::json!({ "error": "Submission not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -2767,10 +2727,7 @@ async fn save_organization_translation(
                 .into_response();
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                 .into_response();
         }
     };
@@ -2815,10 +2772,7 @@ async fn save_organization_translation(
             "lang": lang_lower
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -2852,10 +2806,7 @@ async fn delete_organization_translation(
                 .into_response();
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                 .into_response();
         }
     };
@@ -2925,10 +2876,7 @@ async fn list_comments(State(pool): State<PgPool>, Query(params): Query<Paginati
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -2982,10 +2930,7 @@ async fn create_comment(
             })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -3033,10 +2978,7 @@ async fn list_blogs(
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -3132,10 +3074,7 @@ async fn get_blog_by_slug(
             Json(serde_json::json!({ "error": "Blog post not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -3170,10 +3109,7 @@ async fn save_blog_translation(
                 .into_response();
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                 .into_response();
         }
     };
@@ -3222,10 +3158,7 @@ async fn save_blog_translation(
             "lang": lang_lower
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -3259,10 +3192,7 @@ async fn delete_blog_translation(
                 .into_response();
         }
         Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            )
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                 .into_response();
         }
     };
@@ -3299,15 +3229,14 @@ async fn create_blog(
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<BlogPayload>,
 ) -> impl IntoResponse {
-    if let Some(org_id) = payload.organization_id {
-        if !super::organizations::is_org_admin_user(&pool, org_id as i32, &user).await {
+    if let Some(org_id) = payload.organization_id
+        && !super::organizations::is_org_admin_user(&pool, org_id as i32, &user).await {
             return crate::error::sanitized_error(
                 StatusCode::FORBIDDEN,
                 "Organization admin required to post org blog",
             )
             .into_response();
         }
-    }
 
     let is_pinned = payload.is_pinned.unwrap_or(false) && (user.is_staff || user.is_superuser);
     let slug = payload.slug.unwrap_or_else(|| {
@@ -3369,10 +3298,7 @@ async fn create_blog(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -3421,10 +3347,7 @@ async fn list_tickets(user: AuthUser, State(pool): State<PgPool>) -> impl IntoRe
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -3464,10 +3387,7 @@ async fn create_ticket(
             )
                 .into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -3539,10 +3459,7 @@ async fn get_ticket(
             Json(serde_json::json!({ "error": "Ticket not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -3584,10 +3501,7 @@ async fn reply_ticket(
                     "message": "Reply posted"
                 }))
                 .into_response(),
-                Err(e) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({ "error": e.to_string() })),
-                )
+                Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
                     .into_response(),
             }
         }
@@ -3596,21 +3510,27 @@ async fn reply_ticket(
             Json(serde_json::json!({ "error": "Ticket not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
 
 // 10. URL Shortener
-async fn create_short_url(State(pool): State<PgPool>, crate::error::AppJson(payload): crate::error::AppJson<ShortenPayload>) -> impl IntoResponse {
-    let code = format!("{:x}", rand::random::<u32>());
+async fn create_short_url(
+    State(pool): State<PgPool>,
+    crate::error::AppJson(payload): crate::error::AppJson<ShortenPayload>,
+) -> axum::response::Response {
+    let target_url = match crate::security::validate_safe_http_url(&payload.target_url, Some("/")).await {
+        Ok(u) if !u.is_empty() => u,
+        Ok(_) => return crate::error::sanitized_error(StatusCode::BAD_REQUEST, "Target URL is required").into_response(),
+        Err(msg) => return crate::error::sanitized_error(StatusCode::BAD_REQUEST, msg).into_response(),
+    };
+
+    let code = format!("{:08x}", rand::random::<u32>());
 
     let res = sqlx::query("INSERT INTO short_urls (code, target_url) VALUES ($1, $2)")
         .bind(&code)
-        .bind(&payload.target_url)
+        .bind(&target_url)
         .execute(&pool)
         .await;
 
@@ -3619,14 +3539,14 @@ async fn create_short_url(State(pool): State<PgPool>, crate::error::AppJson(payl
             "status": "success",
             "code": code,
             "short_url": format!("/s/{}", code),
-            "target_url": payload.target_url
+            "target_url": target_url
         }))
         .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => {
+            tracing::error!("Failed to create short URL: {}", e);
+            crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to create short URL")
+                .into_response()
+        }
     }
 }
 
@@ -3653,10 +3573,7 @@ async fn resolve_short_url(State(pool): State<PgPool>, Path(code): Path<String>)
             Json(serde_json::json!({ "error": "Short URL not found" })),
         )
             .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -3686,10 +3603,7 @@ async fn list_languages(State(pool): State<PgPool>) -> impl IntoResponse {
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }
@@ -3714,10 +3628,7 @@ async fn list_navbar(State(pool): State<PgPool>) -> impl IntoResponse {
                 .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
 }

@@ -305,11 +305,10 @@ fn extract_into_staging(
         let entry = archive
             .by_index_raw(i)
             .map_err(|_| "Failed to read ZIP archive entry header.".to_string())?;
-        if let Some(mode) = entry.unix_mode() {
-            if (mode & 0o170000) == 0o120000 {
+        if let Some(mode) = entry.unix_mode()
+            && (mode & 0o170000) == 0o120000 {
                 return Err("Archive contains disallowed symbolic link entries.".into());
             }
-        }
         let clean = sanitize_zip_entry_path(entry.name()).map_err(|e| e.to_string())?;
         if clean.is_empty() {
             continue;
@@ -504,11 +503,10 @@ fn detect_archive_format(files: &[String], xml_rel: Option<&str>) -> String {
         }
         if file_set.contains(&format!("{}.a", lower)) {
             flat_pair_hits += 1;
-        } else if let Some(stem) = lower.strip_suffix(".in").or_else(|| lower.strip_suffix(".inp")) {
-            if file_set.contains(&format!("{}.ans", stem)) || file_set.contains(&format!("{}.out", stem)) {
+        } else if let Some(stem) = lower.strip_suffix(".in").or_else(|| lower.strip_suffix(".inp"))
+            && (file_set.contains(&format!("{}.ans", stem)) || file_set.contains(&format!("{}.out", stem))) {
                 flat_pair_hits += 1;
             }
-        }
     }
 
     if !test_dirs.is_empty() && test_dirs.len() >= flat_pair_hits {
@@ -677,8 +675,8 @@ fn parse_themis_archive(files: &[String]) -> ParsedArchiveResult {
 }
 
 fn format_polygon_pattern(pattern: &str, idx: usize) -> String {
-    if let Some(start) = pattern.find("%0") {
-        if let Some(d_pos) = pattern[start + 2..].find('d') {
+    if let Some(start) = pattern.find("%0")
+        && let Some(d_pos) = pattern[start + 2..].find('d') {
             let width_str = &pattern[start + 2..start + 2 + d_pos];
             if let Ok(width) = width_str.parse::<usize>() {
                 let formatted = format!("{:0width$}", idx, width = width);
@@ -690,7 +688,6 @@ fn format_polygon_pattern(pattern: &str, idx: usize) -> String {
                 );
             }
         }
-    }
     if pattern.contains("%d") {
         return pattern.replacen("%d", &idx.to_string(), 1);
     }
@@ -718,15 +715,12 @@ fn parse_codeforces_archive(
     files: &[String],
     xml_rel: Option<&str>,
 ) -> ParsedArchiveResult {
-    if let Some(xml_path) = xml_rel {
-        if let Ok(xml_str) = fs::read_to_string(dest_dir.join(xml_path)) {
-            if let Some(parsed) = parse_polygon_xml(&xml_str, xml_path, files) {
-                if !parsed.testcases.is_empty() {
+    if let Some(xml_path) = xml_rel
+        && let Ok(xml_str) = fs::read_to_string(dest_dir.join(xml_path))
+            && let Some(parsed) = parse_polygon_xml(&xml_str, xml_path, files)
+                && !parsed.testcases.is_empty() {
                     return parsed;
                 }
-            }
-        }
-    }
 
     // Fallback: flat pairing in `tests/` or archive root (`01` + `01.a`, `1.in` + `1.out`, etc.)
     let file_map: HashMap<String, String> = files
@@ -750,12 +744,11 @@ fn parse_codeforces_archive(
 
         // Pattern A: `<stem>` -> `<stem>.a`
         let a_cand = format!("{}.a", lower);
-        if let Some(out) = file_map.get(&a_cand) {
-            if seen_inputs.insert(f.clone()) {
+        if let Some(out) = file_map.get(&a_cand)
+            && seen_inputs.insert(f.clone()) {
                 pairs.push((f.clone(), out.clone()));
                 continue;
             }
-        }
 
         // Pattern B: `<stem>.in` / `<stem>.inp` -> `<stem>.ans` / `<stem>.out` / `<stem>.a`
         for in_ext in [".in", ".inp"] {
@@ -763,12 +756,11 @@ fn parse_codeforces_archive(
                 let matched_out = [".ans", ".out", ".a"]
                     .iter()
                     .find_map(|out_ext| file_map.get(&format!("{}{}", stem, out_ext)));
-                if let Some(out) = matched_out {
-                    if seen_inputs.insert(f.clone()) {
+                if let Some(out) = matched_out
+                    && seen_inputs.insert(f.clone()) {
                         pairs.push((f.clone(), out.clone()));
                         break;
                     }
-                }
             }
         }
 
@@ -776,15 +768,12 @@ fn parse_codeforces_archive(
         if let Some((dir, base)) = match lower.rfind('/') {
             Some(pos) => Some((&lower[..=pos], &lower[pos + 1..])),
             None => Some(("", lower.as_str())),
-        } {
-            if let Some(rest) = base.strip_prefix("input") {
-                if let Some(out) = file_map.get(&format!("{}output{}", dir, rest)) {
-                    if seen_inputs.insert(f.clone()) {
+        }
+            && let Some(rest) = base.strip_prefix("input")
+                && let Some(out) = file_map.get(&format!("{}output{}", dir, rest))
+                    && seen_inputs.insert(f.clone()) {
                         pairs.push((f.clone(), out.clone()));
                     }
-                }
-            }
-        }
     }
 
     let (suggested_custom_checker_file, suggested_checker) = match find_bundled_checker(files) {
@@ -844,16 +833,14 @@ fn parse_polygon_xml(
         } else if !cname.is_empty() && !cname.starts_with("std::") {
             suggested_checker = Some("bridged".to_string());
         }
-        if let Some(src_node) = checker_node.children().find(|n| n.has_tag_name("source")) {
-            if let Some(rel_src) = src_node.attribute("path") {
-                if let Some(resolved) = resolve_archive_path(files, prefix, rel_src) {
+        if let Some(src_node) = checker_node.children().find(|n| n.has_tag_name("source"))
+            && let Some(rel_src) = src_node.attribute("path")
+                && let Some(resolved) = resolve_archive_path(files, prefix, rel_src) {
                     suggested_custom_checker_file = Some(resolved);
                     if !cname.starts_with("std::") {
                         suggested_checker = Some("bridged".to_string());
                     }
                 }
-            }
-        }
     }
 
     let testset_node = doc
@@ -1033,19 +1020,24 @@ fn parse_polygon_xml(
     })
 }
 
+/// Configuration parameters for synthesizing normalized `init.yml` manifest data.
+pub struct SynthesizeManifestConfig<'a> {
+    pub zip_filename: &'a str,
+    pub grader: &'a str,
+    pub io_method: &'a str,
+    pub io_input_file: &'a str,
+    pub io_output_file: &'a str,
+    pub checker: &'a str,
+    pub checker_args: &'a str,
+    pub custom_checker_file: &'a str,
+    pub output_limit_length: Option<i64>,
+    pub short_circuit: bool,
+    pub partial_points: bool,
+}
+
 /// Validates batch structure & builds normalized testcase rows + init.yml YAML string.
 pub fn normalize_and_synthesize_yaml(
-    zip_filename: &str,
-    grader: &str,
-    io_method: &str,
-    io_input_file: &str,
-    io_output_file: &str,
-    checker: &str,
-    checker_args: &str,
-    custom_checker_file: &str,
-    output_limit_length: Option<i64>,
-    short_circuit: bool,
-    partial_points: bool,
+    cfg: SynthesizeManifestConfig<'_>,
     raw_rows: Vec<ProblemTestcaseRow>,
 ) -> Result<(Vec<ProblemTestcaseRow>, String), String> {
     let mut normalized = Vec::with_capacity(raw_rows.len());
@@ -1140,25 +1132,25 @@ pub fn normalize_and_synthesize_yaml(
     }
 
     let manifest = ProblemInitManifest {
-        archive: zip_filename.to_string(),
-        grader: grader.to_string(),
-        io_method: io_method.to_string(),
-        io_input_file: if io_method == "file" {
-            io_input_file.to_string()
+        archive: cfg.zip_filename.to_string(),
+        grader: cfg.grader.to_string(),
+        io_method: cfg.io_method.to_string(),
+        io_input_file: if cfg.io_method == "file" {
+            cfg.io_input_file.to_string()
         } else {
             String::new()
         },
-        io_output_file: if io_method == "file" {
-            io_output_file.to_string()
+        io_output_file: if cfg.io_method == "file" {
+            cfg.io_output_file.to_string()
         } else {
             String::new()
         },
-        checker: checker.to_string(),
-        checker_args: checker_args.to_string(),
-        custom_checker_file: custom_checker_file.to_string(),
-        output_limit_length,
-        short_circuit,
-        partial_points,
+        checker: cfg.checker.to_string(),
+        checker_args: cfg.checker_args.to_string(),
+        custom_checker_file: cfg.custom_checker_file.to_string(),
+        output_limit_length: cfg.output_limit_length,
+        short_circuit: cfg.short_circuit,
+        partial_points: cfg.partial_points,
         test_cases: entries,
     };
 

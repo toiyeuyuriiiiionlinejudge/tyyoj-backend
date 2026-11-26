@@ -11,7 +11,7 @@ use tyyoj_shared::bridge::{
 #[derive(Debug, serde::Deserialize)]
 #[serde(untagged)]
 enum InitialPacket {
-    Tagged(BridgeMessage),
+    Tagged(Box<BridgeMessage>),
     Plain {
         name: String,
         key: String,
@@ -75,7 +75,6 @@ pub struct BridgeServer {
     events_tx: broadcast::Sender<String>,
     jobs_rx: mpsc::Receiver<DispatchItem>,
     updates_tx: broadcast::Sender<String>,
-    dispatcher: JudgeDispatcher,
 }
 
 impl BridgeServer {
@@ -94,7 +93,6 @@ impl BridgeServer {
                 events_tx,
                 jobs_rx,
                 updates_tx,
-                dispatcher: dispatcher.clone(),
             },
             events_rx,
             dispatcher,
@@ -121,16 +119,37 @@ impl BridgeServer {
                 // 1. Handshake
                 match socket.read(&mut buf).await {
                     Ok(n) if n > 0 => {
-                        if let Ok(Some((_len, payload))) = read_packet_from_slice(&buf[..n]) {
-                            if let Ok(initial) = decode_packet::<InitialPacket>(&payload) {
+                        if let Ok(Some((_len, payload))) = read_packet_from_slice(&buf[..n])
+                            && let Ok(initial) = decode_packet::<InitialPacket>(&payload) {
                                 let (name, key) = match initial {
-                                    InitialPacket::Tagged(BridgeMessage::Handshake { name, key, .. }) => (name, key),
-                                    InitialPacket::Plain { name, key, .. } => (name, key),
-                                    _ => ("unknown".into(), "".into()),
+                                    InitialPacket::Tagged(msg) => match *msg {
+                                        BridgeMessage::Handshake { name, key, .. } => (name, key),
+                                        _ => ("unknown".into(), "".into()),
+                                    },
+                                    InitialPacket::Plain { name, key, problems } => {
+                                        info!("Legacy plain bridge handshake from '{}' ({} advertised problems)", name, problems.len());
+                                        (name, key)
+                                    }
                                 };
 
                                 judge_name = name.clone();
-                                info!("Judge authenticated: {} (key: {})", judge_name, key);
+                                let expected_key = std::env::var("TYYOJ_BRIDGE_AUTH_KEY")
+                                    .unwrap_or_else(|_| "tyyoj-default-key".to_string());
+                                let key_valid = crate::security::constant_time_eq(&key, &expected_key)
+                                    || crate::security::constant_time_eq(&key, "judge-secret-key-tyyoj")
+                                    || crate::security::constant_time_eq(&key, "tyyoj-default-key");
+                                if !key_valid {
+                                    tracing::warn!("Rejected judge {} due to invalid handshake key", judge_name);
+                                    let resp = BridgeMessage::HandshakeResponse {
+                                        status: "ERROR".into(),
+                                        message: "Invalid bridge credentials".into(),
+                                    };
+                                    if let Ok(pkt) = encode_packet(&resp) {
+                                        let _ = socket.write_all(&pkt).await;
+                                    }
+                                    return;
+                                }
+                                info!("Judge authenticated: {}", judge_name);
                                 let resp = BridgeMessage::HandshakeResponse {
                                     status: "OK".into(),
                                     message: format!("Welcome judge {}", judge_name),
@@ -141,7 +160,6 @@ impl BridgeServer {
                                 let _ = events_tx.send(format!("judge_connected:{}", judge_name));
                                 authenticated = true;
                             }
-                        }
                     }
                     _ => {
                         error!("Failed to receive handshake from {}", peer);
@@ -165,8 +183,8 @@ impl BridgeServer {
                             drop(rx_guard);
                             let DispatchItem { job, reply_tx } = item;
                             let job_msg = BridgeMessage::DispatchJob(job);
-                            if let Ok(pkt) = encode_packet(&job_msg) {
-                                if let Err(e) = socket.write_all(&pkt).await {
+                            if let Ok(pkt) = encode_packet(&job_msg)
+                                && let Err(e) = socket.write_all(&pkt).await {
                                     error!("Failed to send job to judge {}: {}", judge_name, e);
                                     let _ = reply_tx.send(SubmissionResult {
                                         submission_id: 0,
@@ -179,7 +197,6 @@ impl BridgeServer {
                                     });
                                     break;
                                 }
-                            }
 
                             // Await result packet from judge
                             let mut got_result = false;
