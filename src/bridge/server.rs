@@ -231,6 +231,9 @@ impl BridgeServer {
                 }
 
                 info!("Judge {} disconnected from {}", judge_name, peer);
+                if authenticated && !judge_name.is_empty() {
+                    let _ = events_tx.send(format!("judge_disconnected:{}", judge_name));
+                }
             });
         }
     }

@@ -12,6 +12,7 @@ pub mod error;
 pub mod ide_runner;
 pub mod permissions;
 pub mod problems;
+pub mod realtime;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -56,9 +57,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     db::seed_database(&pool).await?;
 
     // Start TCP Bridge listener for judges on port 9999
-    let (bridge_server, _events_rx, dispatcher) = bridge::BridgeServer::bind("0.0.0.0:9999").await?;
+    let (bridge_server, mut events_rx, dispatcher) = bridge::BridgeServer::bind("0.0.0.0:9999").await?;
     bridge::set_judge_dispatcher(dispatcher);
     tokio::spawn(bridge_server.run());
+
+    // Synchronize live judge connect/disconnect events with PostgreSQL & Socket.IO realtime rooms
+    let bridge_pool = pool.clone();
+    tokio::spawn(async move {
+        use std::collections::HashMap;
+        let mut active_counts: HashMap<String, usize> = HashMap::new();
+        loop {
+            match events_rx.recv().await {
+                Ok(ev) => {
+                    if let Some(jname) = ev.strip_prefix("judge_connected:") {
+                        let count = active_counts.entry(jname.to_string()).or_insert(0);
+                        *count += 1;
+                        let _ = sqlx::query(
+                            "UPDATE judge_judge SET online = TRUE, start_time = NOW(), load = 0.0 WHERE name = $1",
+                        )
+                        .bind(jname)
+                        .execute(&bridge_pool)
+                        .await;
+                        realtime::emit_judge_status_snapshot(&bridge_pool, Some(jname), Some(true)).await;
+                    } else if let Some(jname) = ev.strip_prefix("judge_disconnected:") {
+                        let remaining = if let Some(c) = active_counts.get_mut(jname) {
+                            *c = c.saturating_sub(1);
+                            *c
+                        } else {
+                            0
+                        };
+                        if remaining == 0 {
+                            let _ = sqlx::query(
+                                "UPDATE judge_judge SET online = FALSE, load = 0.0 WHERE name = $1",
+                            )
+                            .bind(jname)
+                            .execute(&bridge_pool)
+                            .await;
+                            realtime::emit_judge_status_snapshot(&bridge_pool, Some(jname), Some(false)).await;
+                        }
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
 
     // Build Axum HTTP router with all endpoints mounted under /api
     let app = api::create_api_router(pool)

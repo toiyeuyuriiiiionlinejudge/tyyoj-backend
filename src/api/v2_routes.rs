@@ -1377,16 +1377,19 @@ async fn create_contest(
     .await;
 
     match res {
-        Ok(r) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({
-                "status": "success",
-                "id": r.get::<i32, _>("id"),
-                "key": key,
-                "message": "Contest created successfully"
-            })),
-        )
-            .into_response(),
+        Ok(r) => {
+            crate::realtime::emit_contest_update(Some(&key), "created");
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "status": "success",
+                    "id": r.get::<i32, _>("id"),
+                    "key": key,
+                    "message": "Contest created successfully"
+                })),
+            )
+                .into_response()
+        }
         Err(_) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "Failed to create contest (key may already exist)." })),
@@ -2010,6 +2013,9 @@ async fn rate_contest(
     .execute(&pool)
     .await;
 
+    crate::realtime::emit_scoreboard_update(&key);
+    crate::realtime::emit_contest_update(Some(&key), "rated");
+
     Json(serde_json::json!({
         "status": "success",
         "message": format!("Successfully recalculated ratings for contest {}", key),
@@ -2239,6 +2245,11 @@ async fn create_submission(
         Ok(row) => {
             let sub_id: i32 = row.get("id");
 
+            let queued_pool = pool.clone();
+            tokio::spawn(async move {
+                crate::realtime::emit_submission_by_id(&queued_pool, sub_id).await;
+            });
+
             // Query problem limits & policy flags
             let prob_info = sqlx::query(
                 "SELECT time_limit, memory_limit, short_circuit, partial_points FROM problems WHERE id = $1",
@@ -2423,8 +2434,17 @@ async fn create_submission(
             let mut final_memory = 0;
 
             if let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
+                let _ = sqlx::query(
+                    "UPDATE judge_judge SET load = LEAST(grading_slots::float8, load + 1.0) WHERE online = TRUE",
+                )
+                .execute(&pool)
+                .await;
+                crate::realtime::emit_judge_status_snapshot(&pool, None, None).await;
+
+                let dispatch_start = std::time::Instant::now();
                 // Dispatch to connected judge daemon with a timeout
                 if let Ok(res) = dispatcher.dispatch(job, std::time::Duration::from_secs(30)).await {
+                    let ping_sample_ms = ((dispatch_start.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0).max(0.1);
                     final_verdict = res.verdict.clone();
                     final_time = res.time_taken_ms as f64 / 1000.0;
                     final_memory = res.memory_taken_kb as i32;
@@ -2464,7 +2484,20 @@ async fn create_submission(
                         .execute(&pool)
                         .await;
                     }
+
+                    let _ = sqlx::query(
+                        "UPDATE judge_judge SET load = 0.0, ping_ms = LEAST(ping_ms, $1) WHERE online = TRUE",
+                    )
+                    .bind(ping_sample_ms)
+                    .execute(&pool)
+                    .await;
+                    crate::realtime::emit_submission_by_id(&pool, sub_id).await;
+                } else {
+                    let _ = sqlx::query("UPDATE judge_judge SET load = 0.0 WHERE online = TRUE")
+                        .execute(&pool)
+                        .await;
                 }
+                crate::realtime::emit_judge_status_snapshot(&pool, None, None).await;
             }
 
             (

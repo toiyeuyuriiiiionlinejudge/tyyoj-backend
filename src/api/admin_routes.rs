@@ -675,6 +675,7 @@ async fn create_admin_contest(
     match res {
         Ok(r) => {
             let id: i32 = r.get("id");
+            crate::realtime::emit_contest_update(Some(&payload.key), "created");
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Contest {} created successfully", payload.key),
@@ -725,11 +726,15 @@ async fn update_admin_contest(
     .await;
 
     match res {
-        Ok(Some(_)) => Json(serde_json::json!({
-            "status": "success",
-            "message": format!("Contest {} updated successfully", key)
-        }))
-        .into_response(),
+        Ok(Some(_)) => {
+            crate::realtime::emit_contest_update(Some(&key), "updated");
+            crate::realtime::emit_scoreboard_update(&key);
+            Json(serde_json::json!({
+                "status": "success",
+                "message": format!("Contest {} updated successfully", key)
+            }))
+            .into_response()
+        }
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Contest not found" })),
@@ -754,11 +759,14 @@ async fn delete_admin_contest(
         .await;
 
     match res {
-        Ok(r) if r.rows_affected() > 0 => Json(serde_json::json!({
-            "status": "success",
-            "message": format!("Contest {} deleted successfully", key)
-        }))
-        .into_response(),
+        Ok(r) if r.rows_affected() > 0 => {
+            crate::realtime::emit_contest_update(Some(&key), "deleted");
+            Json(serde_json::json!({
+                "status": "success",
+                "message": format!("Contest {} deleted successfully", key)
+            }))
+            .into_response()
+        }
         Ok(_) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Contest not found" })),
@@ -1319,6 +1327,7 @@ async fn create_admin_judge(
     match res {
         Ok(r) => {
             let id: i32 = r.get("id");
+            crate::realtime::emit_judge_status_snapshot(&pool, Some(&payload.name), None).await;
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Judge {} registered successfully", payload.name),
@@ -1349,6 +1358,7 @@ async fn toggle_block_judge(
     match res {
         Ok(Some(r)) => {
             let is_blocked: bool = r.get("is_blocked");
+            crate::realtime::emit_judge_status_snapshot(&pool, Some(&name), None).await;
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Judge {} block status updated to {}", name, is_blocked),
@@ -1659,6 +1669,8 @@ async fn rejudge(
             .execute(&pool)
             .await;
 
+            crate::realtime::emit_submission_by_id(&pool, id).await;
+
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Submission {} queued for rejudging", id)
@@ -1706,6 +1718,8 @@ async fn abort(
             .bind(serde_json::json!({ "aborted_by": user.username }))
             .execute(&pool)
             .await;
+
+            crate::realtime::emit_submission_by_id(&pool, id).await;
 
             Json(serde_json::json!({
                 "status": "success",
