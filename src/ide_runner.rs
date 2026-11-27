@@ -1,3 +1,6 @@
+//! Live IDE code runner endpoint (`/api/v2/ide/run`) executing short user
+//! snippets in Podman containers or direct fallback sandboxes with resource caps.
+
 use axum::{
     extract::State,
     http::StatusCode,

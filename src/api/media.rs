@@ -1,3 +1,6 @@
+//! Universal Media Library handlers supporting 64-char hex file IDs,
+//! admin-tier storage quota accounting, customizable base URLs, and safe serving.
+
 use crate::permissions::AuthUser;
 use axum::{
     body::Body,
@@ -92,40 +95,16 @@ pub fn resolve_effective_base_url(configured: &str, headers: &HeaderMap) -> Stri
     format!("{}://{}", proto, host)
 }
 
+/// Validates the admin-configurable `Media Base URL` via [`tyyoj_shared::safety::validate_http_base_url`].
 pub fn validate_media_base_url(raw: &str) -> Result<String, &'static str> {
-    let trimmed = raw.trim().trim_end_matches('/').to_string();
-    if trimmed.is_empty() {
-        return Ok(trimmed);
-    }
-    if trimmed.len() > 512 {
-        return Err("Media Base URL must not exceed 512 characters.");
-    }
-    if trimmed
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '"' | '\'' | '<' | '>'))
-    {
-        return Err("Media Base URL contains invalid characters or query strings.");
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("https://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("http://") {
-        r
-    } else {
-        return Err("Media Base URL must be empty or begin with http:// or https://.");
-    };
-    let host_part = rest.split('/').next().unwrap_or("");
-    if host_part.is_empty() || host_part.contains('@') {
-        return Err("Media Base URL must specify a valid HTTP(S) host.");
-    }
-    Ok(trimmed)
+    tyyoj_shared::safety::validate_http_base_url(raw)
 }
 
 pub fn is_valid_hex64(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn generate_hex64_id() -> String {
+pub fn generate_hex64_id() -> String {
     let mut bytes = [0u8; 32];
     OsRng.fill_bytes(&mut bytes);
     hex::encode(bytes)

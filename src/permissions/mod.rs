@@ -1,3 +1,6 @@
+//! Role-based and object-level authentication/authorization extractors for
+//! Axum handlers (`AuthUser`, `OptionalAuthUser`, `RequireStaff`, permissions).
+
 use axum::{
     extract::{FromRef, FromRequestParts},
     http::{request::Parts, StatusCode},
@@ -33,7 +36,9 @@ pub const CANONICAL_PERMISSIONS: &[&str] = &[
     "change_user_notes",
     "impersonate_user",
     "view_judge",
+    "add_judge",
     "change_judge",
+    "delete_judge",
     "can_upload_image",
     "view_signals",
     "test_problem",

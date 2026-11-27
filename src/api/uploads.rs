@@ -1,6 +1,10 @@
+//! Chunked resumable upload endpoints (`/api/v2/uploads/chunked/*`) for large
+//! media assets and problem test-data ZIP archives with SHA-256 verification.
+
 use crate::permissions::AuthUser;
 use crate::problems::archive_parser::{sanitize_problem_code, validate_archive_format};
 use crate::security::constant_time_eq;
+use tyyoj_shared::safety::sha256_hex;
 use axum::{
     body::Bytes,
     extract::{Path, State},
@@ -301,7 +305,7 @@ pub async fn upload_chunk_part(
 
     if let Some(expected_hdr) = headers.get("x-chunk-sha256").and_then(|v| v.to_str().ok()) {
         let expected_clean = expected_hdr.trim().to_ascii_lowercase();
-        let actual_hex = hex::encode(Sha256::digest(&body));
+        let actual_hex = sha256_hex(&body);
         if !constant_time_eq(&expected_clean, &actual_hex) {
             return (
                 StatusCode::BAD_REQUEST,

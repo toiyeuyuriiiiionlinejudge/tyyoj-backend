@@ -1,3 +1,6 @@
+//! Synchronized password strength enforcement (complexity rules, context
+//! exclusion, weak-password blocklist, and HIBP k-anonymity range check).
+
 use sha1::{Digest, Sha1};
 
 const SPECIAL_CHARS: &str = "!@#$%^&*()_+-=[]{}|;':\",./<>?~`";

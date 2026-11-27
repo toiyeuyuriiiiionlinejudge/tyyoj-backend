@@ -1,4 +1,5 @@
--- Migration 009: Full Organization Subsystem (Admins, Members, Join Requests, Quota Grants, Tags)
+-- Migration: 009_full_organizations.sql
+-- Description: Complete organization subsystem (admins, members, join requests, quota grants, and tags)
 
 -- 1. Extend organizations table
 ALTER TABLE organizations ADD COLUMN IF NOT EXISTS short_name VARCHAR(32) NOT NULL DEFAULT '';

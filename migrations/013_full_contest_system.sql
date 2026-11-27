@@ -1,4 +1,5 @@
--- Migration 013: Complete Contest System (Extended Metadata, Problems, Participations, Roles, Bans, Announcements, Clarifications)
+-- Migration: 013_full_contest_system.sql
+-- Description: Full contest subsystem tables and columns (rules, participations, roles, bans, announcements, clarifications)
 
 -- 1. Extend contests table safely & idempotently
 DO $$

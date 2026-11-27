@@ -1,3 +1,6 @@
+//! Internal HTTP publisher forwarding real-time domain events and judge
+//! telemetry snapshots from the Rust backend to the Socket.IO broadcast server.
+
 use sqlx::{PgPool, Row};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -128,12 +131,13 @@ pub async fn emit_judge_status_snapshot(
 pub async fn emit_submission_by_id(pool: &PgPool, submission_id: i32) {
     let row = sqlx::query(
         r#"
-        SELECT s.id, s.user_id, u.username, p.code AS problem_code, s.language,
+        SELECT s.id, s.user_id, u.username, COALESCE(p.avatar_url, '') AS avatar_url, pr.code AS problem_code, s.language,
                s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at,
                s.contest_id, c.key AS contest_key
         FROM submissions s
         JOIN users u ON s.user_id = u.id
-        JOIN problems p ON s.problem_id = p.id
+        LEFT JOIN profiles p ON u.id = p.user_id
+        JOIN problems pr ON s.problem_id = pr.id
         LEFT JOIN contests c ON s.contest_id = c.id
         WHERE s.id = $1
         "#,
@@ -147,6 +151,7 @@ pub async fn emit_submission_by_id(pool: &PgPool, submission_id: i32) {
     if let Some(r) = row {
         let user_id: i32 = r.get("user_id");
         let username: String = r.get("username");
+        let avatar_url: String = r.get("avatar_url");
         let problem_code: String = r.get("problem_code");
         let language: String = r.get("language");
         let verdict: String = r.get("verdict");
@@ -175,6 +180,7 @@ pub async fn emit_submission_by_id(pool: &PgPool, submission_id: i32) {
                 "problem_code": problem_code,
                 "user": username,
                 "username": username,
+                "avatar_url": avatar_url,
                 "language": language,
                 "verdict": verdict,
                 "points": points,

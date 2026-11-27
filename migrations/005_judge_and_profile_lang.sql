@@ -1,4 +1,5 @@
--- Migration 005: Add judge_judge table and language/performance fields to profiles
+-- Migration: 005_judge_and_profile_lang.sql
+-- Description: Judge node registry table (judge_judge) and profile language/performance fields
 CREATE TABLE IF NOT EXISTS judge_judge (
     id SERIAL PRIMARY KEY,
     name VARCHAR(100) UNIQUE NOT NULL,

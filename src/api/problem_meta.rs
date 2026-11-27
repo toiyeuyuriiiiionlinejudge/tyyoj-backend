@@ -1,3 +1,7 @@
+//! Problem metadata persistence, access control, ban policies, allowed
+//! compilers, star ratings, PDF validation, and translator/author role sync.
+
+use crate::error::deserialize_double_option;
 use crate::permissions::AuthUser;
 use axum::http::StatusCode;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
@@ -16,14 +20,6 @@ pub enum UserRef {
         id: Option<i32>,
         username: Option<String>,
     },
-}
-
-fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Deserialize::deserialize(de).map(Some)
 }
 
 #[derive(Debug, Deserialize)]
@@ -506,7 +502,16 @@ pub async fn create_full_problem(
 
     validate_payload_fields(&payload).map_err(|m| (StatusCode::BAD_REQUEST, m))?;
 
-    let description = payload.description.clone().unwrap_or_default();
+    let raw_desc = payload.description.as_deref().unwrap_or("");
+    if crate::utils::sanitize::reject_script_injection(&name).is_err()
+        || crate::utils::sanitize::reject_script_injection(raw_desc).is_err()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            crate::utils::sanitize::SCRIPT_INJECTION_ERROR_MSG,
+        ));
+    }
+    let description = crate::utils::sanitize::sanitize_rich_text(raw_desc);
     let time_limit = payload.time_limit.unwrap_or(1.0);
     let memory_limit = payload.memory_limit.unwrap_or(65536);
     let points = payload.points.unwrap_or(100);
@@ -676,6 +681,26 @@ pub async fn update_full_problem(
         ensure_problem_group(pool, g).await;
     }
 
+    if let Some(ref nm) = payload.name
+        && crate::utils::sanitize::reject_script_injection(nm).is_err()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            crate::utils::sanitize::SCRIPT_INJECTION_ERROR_MSG,
+        ));
+    }
+    if let Some(ref desc) = payload.description
+        && crate::utils::sanitize::reject_script_injection(desc).is_err()
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            crate::utils::sanitize::SCRIPT_INJECTION_ERROR_MSG,
+        ));
+    }
+    let description_opt = payload
+        .description
+        .as_deref()
+        .map(crate::utils::sanitize::sanitize_rich_text);
     let types_opt = payload.problem_types.clone().map(clean_string_list);
     let tags_opt = payload.problem_tags.clone().map(clean_string_list);
     let langs_opt = payload.allowed_languages.clone().map(clean_string_list);
@@ -715,7 +740,7 @@ pub async fn update_full_problem(
     )
     .bind(code)
     .bind(payload.name.as_deref())
-    .bind(payload.description.as_deref())
+    .bind(description_opt.as_deref())
     .bind(payload.time_limit)
     .bind(payload.memory_limit)
     .bind(payload.points)

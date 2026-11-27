@@ -1,4 +1,5 @@
--- Migration 012: Chunked Upload Sessions & Security Hardening Columns
+-- Migration: 012_chunked_uploads.sql
+-- Description: Resumable chunked upload session state and security hardening columns
 
 CREATE TABLE IF NOT EXISTS upload_sessions (
     id UUID PRIMARY KEY,

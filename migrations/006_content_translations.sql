@@ -1,4 +1,5 @@
--- Migration 006: Normalized Content Translations for Problems, Contests, Organizations, and Blogs
+-- Migration: 006_content_translations.sql
+-- Description: Normalized bilingual VI/EN translation tables for problems, contests, organizations, and blogs
 ALTER TABLE blogs ADD COLUMN IF NOT EXISTS slug VARCHAR(100) UNIQUE;
 
 -- 1. Problem Translations

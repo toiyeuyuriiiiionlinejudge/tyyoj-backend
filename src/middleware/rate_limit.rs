@@ -1,3 +1,6 @@
+//! Redis-backed sliding-window rate limiting middleware and account login
+//! lockout tracker with automatic in-memory fallback when Redis is unavailable.
+
 use axum::{
     extract::{Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode},
@@ -55,6 +58,7 @@ enum PolicyKind {
     Auth,
     Register,
     AuthSettings,
+    AvatarUpload,
     Submit,
     Ide,
     Upload,
@@ -302,6 +306,9 @@ fn classify_policy(method: &Method, path: &str) -> PolicyKind {
         {
             return PolicyKind::Auth;
         }
+        if path == "/api/v2/user/settings/avatar" || path == "/api/user/settings/avatar" {
+            return PolicyKind::AvatarUpload;
+        }
         if path.starts_with("/api/v2/user/settings/password")
             || path.starts_with("/api/v2/user/settings/2fa")
         {
@@ -372,6 +379,13 @@ pub async fn rate_limit_middleware(
                 (format!("tyyoj:rl:authset:ip:{}", ip), 15u64, 60u64)
             }
         }
+        PolicyKind::AvatarUpload => {
+            if let Some(uid) = resolve_user_id(&pool, req.headers()).await {
+                (format!("tyyoj:rl:avatar:u:{}", uid), 10u64, 60u64)
+            } else {
+                (format!("tyyoj:rl:avatar:ip:{}", ip), 10u64, 60u64)
+            }
+        }
         PolicyKind::Submit => {
             if let Some(uid) = resolve_user_id(&pool, req.headers()).await {
                 (format!("tyyoj:rl:submit:u:{}", uid), 12u64, 60u64)
@@ -422,5 +436,8 @@ pub async fn rate_limit_middleware(
 
     let mut resp = next.run(req).await;
     apply_rate_headers(resp.headers_mut(), &decision, false);
+    resp.headers_mut()
+        .entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
     resp
 }

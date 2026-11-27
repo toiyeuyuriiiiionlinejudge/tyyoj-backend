@@ -1,7 +1,11 @@
+//! Core public and authenticated REST v2 API routes (`/api/v2/*`): problems,
+//! submissions, judge status, blogs, comments, tickets, users, and redirects.
+
 use super::problem_meta::{
     can_user_edit_problem, can_user_view_problem, create_full_problem, fetch_problem_roles,
     is_user_banned_from_problem, update_full_problem, FullProblemPayload,
 };
+use crate::error::pagination_bounds;
 use crate::permissions::{AuthUser, OptionalAuthUser};
 use axum::{
     extract::{Path, Query, State},
@@ -248,6 +252,7 @@ pub fn router(pool: PgPool) -> Router {
             delete(super::user_settings::delete_webauthn_key),
         )
         .route("/users", get(list_users))
+        .route("/rankings", get(list_users))
         .route("/user/{username}", get(get_user))
         .route("/status", get(get_judge_status))
         .route("/problems", get(list_problems).post(create_problem))
@@ -330,11 +335,16 @@ pub fn router(pool: PgPool) -> Router {
         )
         .route("/organization/{slug}/tags/{tag_id}", delete(super::organizations::delete_org_tag_by_id))
         .route("/comments", get(list_comments).post(create_comment))
+        .route("/comments/{id}", put(update_comment))
+        .route("/comment/{id}", put(update_comment))
         .route("/blogs", get(list_blogs).post(create_blog))
-        .route("/blog", get(list_blogs))
-        .route("/blog/{id}", get(get_blog_by_slug))
+        .route("/blog", get(list_blogs).post(create_blog))
+        .route("/blog/{id}", get(get_blog_by_slug).put(update_blog))
+        .route("/blogs/{id}", put(update_blog))
         .route("/blog/{slug}/translations/{lang}", put(save_blog_translation).delete(delete_blog_translation))
         .route("/tickets", get(list_tickets).post(create_ticket))
+        .route("/tickets/{id}", get(get_ticket))
+        .route("/tickets/{id}/reply", post(reply_ticket))
         .route("/ticket/{id}", get(get_ticket))
         .route("/ticket/{id}/reply", post(reply_ticket))
         .route("/shorten", post(create_short_url))
@@ -429,6 +439,7 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
             "timezone": settings.timezone,
             "default_language": settings.default_language,
             "about": settings.about,
+            "avatar_url": settings.avatar_url,
             "custom_script": settings.custom_script,
             "custom_script_enabled": settings.custom_script_enabled,
             "current_organization_id": settings.current_organization_id,
@@ -459,9 +470,7 @@ async fn list_users(
         Err(err) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
     };
 
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(50).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (_page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
 
     let search_pattern = params.search.map(|s| format!("%{}%", escape_like_pattern(s.trim())));
 
@@ -469,7 +478,8 @@ async fn list_users(
         UserSortOrder::PointsDesc => {
             sqlx::query(
                 r#"
-                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating
+                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                       COALESCE(p.avatar_url, '') AS avatar_url
                 FROM users u
                 LEFT JOIN profiles p ON u.id = p.user_id
                 WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
@@ -483,7 +493,8 @@ async fn list_users(
         UserSortOrder::PointsAsc => {
             sqlx::query(
                 r#"
-                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating
+                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                       COALESCE(p.avatar_url, '') AS avatar_url
                 FROM users u
                 LEFT JOIN profiles p ON u.id = p.user_id
                 WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
@@ -497,7 +508,8 @@ async fn list_users(
         UserSortOrder::RatingDesc => {
             sqlx::query(
                 r#"
-                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating
+                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                       COALESCE(p.avatar_url, '') AS avatar_url
                 FROM users u
                 LEFT JOIN profiles p ON u.id = p.user_id
                 WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
@@ -511,7 +523,8 @@ async fn list_users(
         UserSortOrder::RatingAsc => {
             sqlx::query(
                 r#"
-                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating
+                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                       COALESCE(p.avatar_url, '') AS avatar_url
                 FROM users u
                 LEFT JOIN profiles p ON u.id = p.user_id
                 WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
@@ -525,7 +538,8 @@ async fn list_users(
         UserSortOrder::UsernameAsc => {
             sqlx::query(
                 r#"
-                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating
+                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                       COALESCE(p.avatar_url, '') AS avatar_url
                 FROM users u
                 LEFT JOIN profiles p ON u.id = p.user_id
                 WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
@@ -539,7 +553,8 @@ async fn list_users(
         UserSortOrder::UsernameDesc => {
             sqlx::query(
                 r#"
-                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating
+                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                       COALESCE(p.avatar_url, '') AS avatar_url
                 FROM users u
                 LEFT JOIN profiles p ON u.id = p.user_id
                 WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
@@ -563,6 +578,7 @@ async fn list_users(
                         "display_rank": u.get::<Option<String>, _>("display_rank").unwrap_or_else(|| "user".into()),
                         "points": u.get::<Option<f64>, _>("points").unwrap_or(0.0),
                         "rating": u.get::<Option<i32>, _>("rating").unwrap_or(1500),
+                        "avatar_url": u.get::<Option<String>, _>("avatar_url").unwrap_or_default(),
                         "is_staff": u.get::<bool, _>("is_staff"),
                     })
                 })
@@ -582,7 +598,8 @@ async fn get_user(
     let user_row = sqlx::query(
         r#"
         SELECT u.id, u.username, u.is_staff, u.is_superuser, u.is_banned, u.date_joined,
-               p.display_rank, p.points, p.performance_points, p.rating, p.about, p.site_theme, p.language
+               p.display_rank, p.points, p.performance_points, p.rating, p.about, p.site_theme, p.language,
+               COALESCE(p.avatar_url, '') AS avatar_url
         FROM users u
         LEFT JOIN profiles p ON u.id = p.user_id
         WHERE u.username = $1
@@ -711,6 +728,7 @@ async fn get_user(
             "rating": u.get::<Option<i32>, _>("rating").unwrap_or(1500),
             "problem_count": problem_count,
             "about": u.get::<Option<String>, _>("about").unwrap_or_default(),
+            "avatar_url": u.get::<Option<String>, _>("avatar_url").unwrap_or_default(),
             "site_theme": u.get::<Option<String>, _>("site_theme").unwrap_or_else(|| "system".into()),
             "language": u.get::<Option<String>, _>("language").unwrap_or_else(|| "vi".into()),
             "date_joined": u.get::<chrono::DateTime<chrono::Utc>, _>("date_joined"),
@@ -734,7 +752,7 @@ async fn get_judge_status(
 
     let rows = sqlx::query(
         r#"
-        SELECT name, auth_key, is_blocked, online, start_time, ping_ms, load, description, storage_roots, grading_slots, languages
+        SELECT name, is_blocked, online, start_time, ping_ms, load, description, storage_roots, grading_slots, languages
         FROM judge_judge
         ORDER BY id ASC
         "#,
@@ -793,9 +811,7 @@ async fn list_problems(
     };
     let sort_key = sort.as_key();
 
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(50).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (_page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
 
     let search_pattern = params.search.map(|s| format!("%{}%", escape_like_pattern(s.trim())));
     let filter_diff = params.difficulty.filter(|&d| (1..=5).contains(&d));
@@ -1190,13 +1206,48 @@ async fn save_problem_translation(
         .into_response();
     }
 
-    let name = payload.name.unwrap_or_default();
-    let desc = payload.description.unwrap_or_default();
-    let input_fmt = payload.input_format.unwrap_or_default();
-    let output_fmt = payload.output_format.unwrap_or_default();
-    let constraints = payload.constraints.unwrap_or_default();
-    let notes = payload.notes.unwrap_or_default();
-    let editorial = payload.editorial.unwrap_or_default();
+    let name = match crate::utils::sanitize::reject_and_sanitize_title(
+        payload.name.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let desc = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.description.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let input_fmt = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.input_format.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let output_fmt = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.output_format.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let constraints = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.constraints.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let notes = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.notes.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let editorial = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.editorial.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
 
     let res = sqlx::query(
         r#"
@@ -1413,9 +1464,24 @@ async fn save_contest_translation(
             .into_response();
     }
 
-    let name = payload.name.unwrap_or_default();
-    let desc = payload.description.unwrap_or_default();
-    let rules = payload.rules.unwrap_or_default();
+    let name = match crate::utils::sanitize::reject_and_sanitize_title(
+        payload.name.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let desc = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.description.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let rules = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.rules.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
 
     let res = sqlx::query(
         r#"
@@ -1518,17 +1584,16 @@ async fn list_submissions(
         Err(err) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
     };
 
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(50).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (_page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
 
     let rows = match sort {
         SubmissionSortOrder::IdDesc => {
             sqlx::query(
                 r#"
-                SELECT s.id, u.username, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
+                SELECT s.id, u.username, COALESCE(pr.avatar_url, '') AS avatar_url, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
                 FROM submissions s
                 JOIN users u ON s.user_id = u.id
+                LEFT JOIN profiles pr ON u.id = pr.user_id
                 JOIN problems p ON s.problem_id = p.id
                 WHERE ($1::text IS NULL OR p.code = $1)
                   AND ($2::text IS NULL OR u.username = $2)
@@ -1544,9 +1609,10 @@ async fn list_submissions(
         SubmissionSortOrder::IdAsc => {
             sqlx::query(
                 r#"
-                SELECT s.id, u.username, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
+                SELECT s.id, u.username, COALESCE(pr.avatar_url, '') AS avatar_url, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
                 FROM submissions s
                 JOIN users u ON s.user_id = u.id
+                LEFT JOIN profiles pr ON u.id = pr.user_id
                 JOIN problems p ON s.problem_id = p.id
                 WHERE ($1::text IS NULL OR p.code = $1)
                   AND ($2::text IS NULL OR u.username = $2)
@@ -1562,9 +1628,10 @@ async fn list_submissions(
         SubmissionSortOrder::TimeDesc => {
             sqlx::query(
                 r#"
-                SELECT s.id, u.username, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
+                SELECT s.id, u.username, COALESCE(pr.avatar_url, '') AS avatar_url, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
                 FROM submissions s
                 JOIN users u ON s.user_id = u.id
+                LEFT JOIN profiles pr ON u.id = pr.user_id
                 JOIN problems p ON s.problem_id = p.id
                 WHERE ($1::text IS NULL OR p.code = $1)
                   AND ($2::text IS NULL OR u.username = $2)
@@ -1580,9 +1647,10 @@ async fn list_submissions(
         SubmissionSortOrder::MemoryDesc => {
             sqlx::query(
                 r#"
-                SELECT s.id, u.username, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
+                SELECT s.id, u.username, COALESCE(pr.avatar_url, '') AS avatar_url, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
                 FROM submissions s
                 JOIN users u ON s.user_id = u.id
+                LEFT JOIN profiles pr ON u.id = pr.user_id
                 JOIN problems p ON s.problem_id = p.id
                 WHERE ($1::text IS NULL OR p.code = $1)
                   AND ($2::text IS NULL OR u.username = $2)
@@ -1605,6 +1673,7 @@ async fn list_submissions(
                     serde_json::json!({
                         "id": s.get::<i32, _>("id"),
                         "username": s.get::<String, _>("username"),
+                        "avatar_url": s.get::<String, _>("avatar_url"),
                         "problem": s.get::<String, _>("problem_code"),
                         "language": s.get::<String, _>("language"),
                         "verdict": s.get::<String, _>("verdict"),
@@ -2417,6 +2486,14 @@ async fn create_organization(
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<CreateOrgPayload>,
 ) -> impl IntoResponse {
+    let raw_about = payload.about.unwrap_or_default();
+    if let Err(err) = crate::utils::sanitize::reject_script_injection(&payload.name)
+        .and_then(|_| crate::utils::sanitize::reject_script_injection(&raw_about))
+    {
+        return err.into_response();
+    }
+    let clean_about = crate::utils::sanitize::sanitize_rich_text(&raw_about);
+
     let res = sqlx::query(
         r#"
         INSERT INTO organizations (slug, name, about, access_code)
@@ -2426,7 +2503,7 @@ async fn create_organization(
     )
     .bind(&payload.slug)
     .bind(&payload.name)
-    .bind(payload.about.unwrap_or_default())
+    .bind(&clean_about)
     .bind(payload.access_code)
     .fetch_one(&pool)
     .await;
@@ -2513,9 +2590,24 @@ async fn save_organization_translation(
             .into_response();
     }
 
-    let name = payload.name.unwrap_or_default();
-    let about = payload.about.unwrap_or_default();
-    let notice = payload.notice.unwrap_or_default();
+    let name = match crate::utils::sanitize::reject_and_sanitize_title(
+        payload.name.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let about = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.about.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let notice = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.notice.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
 
     let res = sqlx::query(
         r#"
@@ -2609,9 +2701,7 @@ async fn delete_organization_translation(
 
 // 7. Comments
 async fn list_comments(State(pool): State<PgPool>, Query(params): Query<PaginationQuery>) -> impl IntoResponse {
-    let page = params.page.unwrap_or(1).max(1);
-    let limit = params.limit.unwrap_or(50).clamp(1, 100);
-    let offset = (page - 1) * limit;
+    let (_page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
 
     let rows = sqlx::query(
         r#"
@@ -2676,6 +2766,10 @@ async fn create_comment(
         }
     }
 
+    let clean_body = match crate::utils::sanitize::reject_and_sanitize_rich(&payload.body) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
     let res = sqlx::query(
         r#"
         INSERT INTO comments (user_id, problem_id, body)
@@ -2685,7 +2779,7 @@ async fn create_comment(
     )
     .bind(user.id)
     .bind(problem_id)
-    .bind(&payload.body)
+    .bind(&clean_body)
     .fetch_one(&pool)
     .await;
 
@@ -2696,13 +2790,62 @@ async fn create_comment(
                 "status": "success",
                 "id": row.get::<i32, _>("id"),
                 "username": user.username,
-                "body": payload.body,
+                "body": clean_body,
                 "created_at": row.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
             })),
         )
             .into_response(),
         Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
+    }
+}
+
+async fn update_comment(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i32>,
+    crate::error::AppJson(payload): crate::error::AppJson<CommentPayload>,
+) -> impl IntoResponse {
+    if user.is_muted || user.is_banned {
+        return crate::error::forbidden("Muted or banned users cannot edit comments");
+    }
+    let clean_body = match crate::utils::sanitize::reject_and_sanitize_rich(&payload.body) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+
+    let existing = sqlx::query("SELECT user_id FROM comments WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&pool)
+        .await;
+    match existing {
+        Ok(Some(row)) => {
+            let author_id: i32 = row.get("user_id");
+            if author_id != user.id
+                && !user.is_staff
+                && !user.is_superuser
+                && !user.has_perm("override_comment_lock")
+            {
+                return crate::error::forbidden("Permission denied to edit this comment");
+            }
+            let upd = sqlx::query("UPDATE comments SET body = $2 WHERE id = $1")
+                .bind(id)
+                .bind(&clean_body)
+                .execute(&pool)
+                .await;
+            match upd {
+                Ok(_) => Json(serde_json::json!({
+                    "status": "success",
+                    "id": id,
+                    "body": clean_body,
+                }))
+                .into_response(),
+                Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+                    .into_response(),
+            }
+        }
+        Ok(None) => crate::error::not_found("Comment not found"),
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -2717,9 +2860,11 @@ async fn list_blogs(
     let rows = sqlx::query(
         r#"
         SELECT b.id, b.slug, COALESCE(bt.title, b.title) as title, COALESCE(bt.content, b.content) as content,
-               b.is_pinned, b.created_at, u.username, b.organization_id::bigint AS organization_id
+               b.is_pinned, b.created_at, u.username, b.organization_id::bigint AS organization_id,
+               COALESCE(p.avatar_url, '') AS avatar_url
         FROM blogs b
         JOIN users u ON b.user_id = u.id
+        LEFT JOIN profiles p ON b.user_id = p.user_id
         LEFT JOIN judge_blogposttranslation bt ON b.id = bt.blogpost_id AND bt.lang = $1
         ORDER BY b.is_pinned DESC, b.created_at DESC
         LIMIT 50
@@ -2744,6 +2889,7 @@ async fn list_blogs(
                         "organization_id": b.get::<Option<i64>, _>("organization_id"),
                         "created_at": b.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
                         "author": b.get::<String, _>("username"),
+                        "author_avatar_url": b.get::<String, _>("avatar_url"),
                     })
                 })
                 .collect();
@@ -2899,9 +3045,24 @@ async fn save_blog_translation(
             .into_response();
     }
 
-    let title = payload.title.unwrap_or_default();
-    let content = payload.content.unwrap_or_default();
-    let summary = payload.summary.unwrap_or_default();
+    let title = match crate::utils::sanitize::reject_and_sanitize_title(
+        payload.title.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let content = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.content.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let summary = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.summary.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
 
     let res = sqlx::query(
         r#"
@@ -3009,9 +3170,17 @@ async fn create_blog(
             .into_response();
         }
 
+    let clean_title = match crate::utils::sanitize::reject_and_sanitize_title(&payload.title) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let clean_content = match crate::utils::sanitize::reject_and_sanitize_rich(&payload.content) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
     let is_pinned = payload.is_pinned.unwrap_or(false) && (user.is_staff || user.is_superuser);
     let slug = payload.slug.unwrap_or_else(|| {
-        let clean: String = payload.title.to_lowercase()
+        let clean: String = clean_title.to_lowercase()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
@@ -3032,8 +3201,8 @@ async fn create_blog(
     )
     .bind(user.id)
     .bind(&slug)
-    .bind(&payload.title)
-    .bind(&payload.content)
+    .bind(&clean_title)
+    .bind(&clean_content)
     .bind(is_pinned)
     .bind(payload.organization_id)
     .fetch_one(&pool)
@@ -3051,9 +3220,9 @@ async fn create_blog(
                 "#,
             )
             .bind(blog_id)
-            .bind(&payload.title)
-            .bind(&payload.content)
-            .bind(&payload.title)
+            .bind(&clean_title)
+            .bind(&clean_content)
+            .bind(&clean_title)
             .execute(&pool)
             .await;
 
@@ -3063,12 +3232,71 @@ async fn create_blog(
                     "status": "success",
                     "id": blog_id,
                     "slug": blog_slug,
-                    "title": payload.title,
+                    "title": clean_title,
                     "author": user.username,
                 })),
             )
                 .into_response()
         }
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+            .into_response(),
+    }
+}
+
+async fn update_blog(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<String>,
+    crate::error::AppJson(payload): crate::error::AppJson<BlogPayload>,
+) -> impl IntoResponse {
+    let clean_title = match crate::utils::sanitize::reject_and_sanitize_title(&payload.title) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let clean_content = match crate::utils::sanitize::reject_and_sanitize_rich(&payload.content) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+
+    let row = match sqlx::query("SELECT id, user_id FROM blogs WHERE slug = $1 OR id::text = $1")
+        .bind(&id)
+        .fetch_optional(&pool)
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return crate::error::not_found("Blog post not found"),
+        Err(e) => {
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+                .into_response();
+        }
+    };
+    let blog_id: i32 = row.get("id");
+    let author_id: i32 = row.get("user_id");
+    let can_edit = user.is_superuser
+        || user.is_staff
+        || user.has_perm("edit_all_post")
+        || user.has_perm("change_blogpost")
+        || user.id == author_id;
+    if !can_edit {
+        return crate::error::forbidden("Permission denied to edit this blog post");
+    }
+
+    match sqlx::query(
+        "UPDATE blogs SET title = COALESCE(NULLIF($2, ''), title), content = $3 WHERE id = $1",
+    )
+    .bind(blog_id)
+    .bind(&clean_title)
+    .bind(&clean_content)
+    .execute(&pool)
+    .await
+    {
+        Ok(_) => Json(serde_json::json!({
+            "status": "success",
+            "id": blog_id,
+            "title": clean_title,
+            "content": clean_content,
+        }))
+        .into_response(),
         Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
@@ -3128,11 +3356,19 @@ async fn create_ticket(
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<TicketPayload>,
 ) -> impl IntoResponse {
+    let clean_title = match crate::utils::sanitize::reject_and_sanitize_title(&payload.title) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let clean_message = match crate::utils::sanitize::reject_and_sanitize_rich(&payload.message) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
     let ticket_res = sqlx::query(
         "INSERT INTO tickets (user_id, title, status) VALUES ($1, $2, 'open') RETURNING id"
     )
     .bind(user.id)
-    .bind(&payload.title)
+    .bind(&clean_title)
     .fetch_one(&pool)
     .await;
 
@@ -3144,7 +3380,7 @@ async fn create_ticket(
             )
             .bind(ticket_id)
             .bind(user.id)
-            .bind(&payload.message)
+            .bind(&clean_message)
             .execute(&pool)
             .await;
 
@@ -3153,7 +3389,7 @@ async fn create_ticket(
                 Json(serde_json::json!({
                     "status": "success",
                     "ticket_id": ticket_id,
-                    "title": payload.title,
+                    "title": clean_title,
                 })),
             )
                 .into_response()
@@ -3257,12 +3493,16 @@ async fn reply_ticket(
                     .into_response();
             }
 
+            let clean_msg = match crate::utils::sanitize::reject_and_sanitize_rich(&payload.message) {
+                Ok(v) => v,
+                Err(err) => return err.into_response(),
+            };
             let res = sqlx::query(
                 "INSERT INTO ticket_messages (ticket_id, user_id, message) VALUES ($1, $2, $3)"
             )
             .bind(id)
             .bind(user.id)
-            .bind(&payload.message)
+            .bind(&clean_msg)
             .execute(&pool)
             .await;
 

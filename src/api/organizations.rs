@@ -1,5 +1,9 @@
+//! Organization directory, workspace membership, join request workflows,
+//! monthly submission/member quotas, tags, and admin management endpoints.
+
 use super::problem_meta::{resolve_user_ids, validate_pdf_url, UserRef};
 use super::v2_routes::{escape_like_pattern, resolve_lang, PaginationQuery};
+use crate::error::{bad_req, deserialize_double_option, err_resp};
 use crate::permissions::{AuthUser, OptionalAuthUser, RequireStaff};
 use axum::{
     body::Bytes,
@@ -12,26 +16,15 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 
-fn err_resp(status: StatusCode, err: impl std::fmt::Display) -> Response {
-    crate::error::sanitized_error(status, err).into_response()
-}
-
-fn bad_req(msg: &str) -> Response {
-    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response()
-}
-
+/// Validates an ASCII organization slug (`1..=100` alphanumeric, `_`, `-`).
 pub fn validate_org_slug(slug: &str) -> Result<String, &'static str> {
-    let s = slug.trim();
-    if s.is_empty() || s.len() > 100 {
-        return Err("Organization slug must be between 1 and 100 characters.");
-    }
-    if !s
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return Err("Organization slug may only contain ASCII letters, digits, underscores, and hyphens.");
-    }
-    Ok(s.to_string())
+    tyyoj_shared::safety::sanitize_identifier_slug(slug, 100).map_err(|err| {
+        if err.contains("characters") {
+            "Organization slug may only contain ASCII letters, digits, underscores, and hyphens."
+        } else {
+            "Organization slug must be between 1 and 100 characters."
+        }
+    })
 }
 
 pub fn validate_logo_url(url: &str) -> Result<String, &'static str> {
@@ -170,7 +163,7 @@ pub struct AdminFullOrgPayload {
     pub about: Option<String>,
     pub notice: Option<String>,
     pub logo_override_image: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_opt_opt_i32")]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub max_size: Option<Option<i32>>,
     pub access_code: Option<String>,
     pub max_members: Option<i32>,
@@ -178,13 +171,6 @@ pub struct AdminFullOrgPayload {
     pub max_monthly_submissions: Option<i32>,
     pub administrators: Option<Vec<UserRef>>,
     pub quota_grants: Option<Vec<QuotaGrantInput>>,
-}
-
-fn deserialize_opt_opt_i32<'de, D>(de: D) -> Result<Option<Option<i32>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Deserialize::deserialize(de).map(Some)
 }
 
 async fn sync_org_admins_and_members(
@@ -260,7 +246,8 @@ async fn sync_org_quota_grants(
 async fn fetch_org_admins(pool: &PgPool, org_id: i32) -> Vec<serde_json::Value> {
     let rows = sqlx::query(
         r#"
-        SELECT DISTINCT u.id, u.username, COALESCE(p.display_rank, 'user') AS display_rank
+        SELECT DISTINCT u.id, u.username, COALESCE(p.display_rank, 'user') AS display_rank,
+               COALESCE(p.avatar_url, '') AS avatar_url
         FROM users u
         LEFT JOIN profiles p ON p.user_id = u.id
         WHERE EXISTS (
@@ -283,6 +270,7 @@ async fn fetch_org_admins(pool: &PgPool, org_id: i32) -> Vec<serde_json::Value> 
                 "id": r.get::<i32, _>("id"),
                 "username": r.get::<String, _>("username"),
                 "display_rank": r.get::<String, _>("display_rank"),
+                "avatar_url": r.get::<String, _>("avatar_url"),
             })
         })
         .collect()
@@ -570,9 +558,10 @@ pub async fn get_organization(
     let members: Vec<serde_json::Value> = if can_see_private {
         let member_rows = sqlx::query(
             r#"
-            SELECT u.username, om.is_admin, om.joined_at
+            SELECT u.username, om.is_admin, om.joined_at, COALESCE(p.avatar_url, '') AS avatar_url
             FROM organization_members om
             JOIN users u ON om.user_id = u.id
+            LEFT JOIN profiles p ON p.user_id = u.id
             WHERE om.organization_id = $1
             ORDER BY om.joined_at ASC
             LIMIT 200
@@ -589,6 +578,7 @@ pub async fn get_organization(
                 serde_json::json!({
                     "username": m.get::<String, _>("username"),
                     "is_admin": m.get::<bool, _>("is_admin"),
+                    "avatar_url": m.get::<String, _>("avatar_url"),
                     "joined_at": m.get::<chrono::DateTime<chrono::Utc>, _>("joined_at"),
                 })
             })
@@ -915,6 +905,7 @@ pub async fn list_org_members(
                COALESCE(p.rating, 1500) AS rating,
                COALESCE(p.points, 0.0) AS points,
                COALESCE(p.display_rank, 'user') AS display_rank,
+               COALESCE(p.avatar_url, '') AS avatar_url,
                (om.is_admin OR EXISTS(SELECT 1 FROM organization_admins oa WHERE oa.organization_id = $2 AND oa.user_id = u.id)) AS is_admin,
                om.joined_at
         FROM organization_members om
@@ -942,6 +933,7 @@ pub async fn list_org_members(
                         "rating": r.get::<i32, _>("rating"),
                         "points": r.get::<f64, _>("points"),
                         "display_rank": r.get::<String, _>("display_rank"),
+                        "avatar_url": r.get::<String, _>("avatar_url"),
                         "is_admin": r.get::<bool, _>("is_admin"),
                         "joined_at": r.get::<chrono::DateTime<chrono::Utc>, _>("joined_at"),
                     })
@@ -1208,9 +1200,11 @@ pub async fn list_org_blogs(
         SELECT b.id, b.slug,
                COALESCE(NULLIF(bt.title, ''), b.title) AS title,
                COALESCE(NULLIF(bt.content, ''), b.content) AS content,
-               b.is_pinned, b.created_at, u.username AS author
+               b.is_pinned, b.created_at, u.username AS author,
+               COALESCE(p.avatar_url, '') AS avatar_url
         FROM blogs b
         JOIN users u ON b.user_id = u.id
+        LEFT JOIN profiles p ON b.user_id = p.user_id
         LEFT JOIN judge_blogposttranslation bt ON b.id = bt.blogpost_id AND bt.lang = $2
         WHERE b.organization_id = $1::bigint
         ORDER BY b.is_pinned DESC, b.created_at DESC
@@ -1235,6 +1229,7 @@ pub async fn list_org_blogs(
                         "is_pinned": b.get::<bool, _>("is_pinned"),
                         "created_at": b.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
                         "author": b.get::<String, _>("author"),
+                        "author_avatar_url": b.get::<String, _>("avatar_url"),
                     })
                 })
                 .collect();
@@ -1434,6 +1429,36 @@ pub async fn reject_org_request(
     }
 }
 
+async fn validate_and_sanitize_org_inputs(
+    name: Option<&str>,
+    about: Option<&str>,
+    notice: Option<&str>,
+    translations: Option<&serde_json::Value>,
+) -> Result<(Option<String>, Option<String>), crate::utils::sanitize::ApiError> {
+    if let Some(nm) = name {
+        crate::utils::sanitize::reject_script_injection(nm)?;
+    }
+    if let Some(ab) = about {
+        crate::utils::sanitize::reject_script_injection(ab)?;
+    }
+    if let Some(nt) = notice {
+        crate::utils::sanitize::reject_script_injection(nt)?;
+    }
+    if let Some(serde_json::Value::Object(map)) = translations {
+        for v in map.values() {
+            for field_key in ["name", "about", "notice"] {
+                if let Some(val) = v.get(field_key).and_then(|x| x.as_str()) {
+                    crate::utils::sanitize::reject_script_injection(val)?;
+                }
+            }
+        }
+    }
+    Ok((
+        about.map(crate::utils::sanitize::sanitize_rich_text),
+        notice.map(crate::utils::sanitize::sanitize_rich_text),
+    ))
+}
+
 pub async fn update_org_settings(
     user: AuthUser,
     State(pool): State<PgPool>,
@@ -1475,6 +1500,18 @@ pub async fn update_org_settings(
             return bad_req(msg);
         }
 
+    let (clean_about, clean_notice) = match validate_and_sanitize_org_inputs(
+        payload.name.as_deref(),
+        payload.about.as_deref(),
+        payload.notice.as_deref(),
+        payload.translations.as_ref(),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+
     if let Err(e) = sqlx::query(
         r#"
         UPDATE organizations
@@ -1493,8 +1530,8 @@ pub async fn update_org_settings(
     .bind(org_id)
     .bind(payload.name.as_deref().map(str::trim))
     .bind(clean_short)
-    .bind(&payload.about)
-    .bind(&payload.notice)
+    .bind(&clean_about)
+    .bind(&clean_notice)
     .bind(payload.logo_override_image.as_deref().map(str::trim))
     .bind(payload.is_open)
     .bind(payload.is_unlisted)
@@ -1525,8 +1562,8 @@ pub async fn update_org_settings(
             .bind(org_id)
             .bind(&l)
             .bind(&payload.name)
-            .bind(&payload.about)
-            .bind(&payload.notice)
+            .bind(&clean_about)
+            .bind(&clean_notice)
             .execute(&pool)
             .await;
         }
@@ -1540,8 +1577,12 @@ pub async fn update_org_settings(
                 continue;
             }
             let t_name = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
-            let t_about = v.get("about").and_then(|x| x.as_str()).unwrap_or("");
-            let t_notice = v.get("notice").and_then(|x| x.as_str()).unwrap_or("");
+            let t_about = crate::utils::sanitize::sanitize_rich_text(
+                v.get("about").and_then(|x| x.as_str()).unwrap_or(""),
+            );
+            let t_notice = crate::utils::sanitize::sanitize_rich_text(
+                v.get("notice").and_then(|x| x.as_str()).unwrap_or(""),
+            );
             let _ = sqlx::query(
                 r#"
                 INSERT INTO judge_organizationtranslation (organization_id, lang, name, about, notice, updated_at)
@@ -1556,8 +1597,8 @@ pub async fn update_org_settings(
             .bind(org_id)
             .bind(&l)
             .bind(t_name)
-            .bind(t_about)
-            .bind(t_notice)
+            .bind(&t_about)
+            .bind(&t_notice)
             .execute(&pool)
             .await;
         }
@@ -1853,6 +1894,16 @@ pub async fn create_admin_organization(
     if name.is_empty() {
         return bad_req("Organization name is required.");
     }
+    let raw_about = payload.about.unwrap_or_default();
+    let raw_notice = payload.notice.unwrap_or_default();
+    if let Err(err) = crate::utils::sanitize::reject_script_injection(&name)
+        .and_then(|_| crate::utils::sanitize::reject_script_injection(&raw_about))
+        .and_then(|_| crate::utils::sanitize::reject_script_injection(&raw_notice))
+    {
+        return err.into_response();
+    }
+    let clean_about = crate::utils::sanitize::sanitize_rich_text(&raw_about);
+    let clean_notice = crate::utils::sanitize::sanitize_rich_text(&raw_notice);
     let short_name = match validate_short_name(payload.short_name.as_deref().unwrap_or("")) {
         Ok(s) => s,
         Err(msg) => return bad_req(msg),
@@ -1909,8 +1960,8 @@ pub async fn create_admin_organization(
     .bind(payload.is_unlisted.unwrap_or(false))
     .bind(payload.paid_credit.unwrap_or(0.0))
     .bind(payload.current_consumed_credit.unwrap_or(0.0))
-    .bind(payload.about.unwrap_or_default())
-    .bind(payload.notice.unwrap_or_default())
+    .bind(&clean_about)
+    .bind(&clean_notice)
     .bind(&logo_override_image)
     .bind(max_size)
     .bind(payload.access_code.unwrap_or_default().trim())
@@ -1993,6 +2044,18 @@ pub async fn update_admin_organization(
         Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
 
+    let (clean_about, clean_notice) = match validate_and_sanitize_org_inputs(
+        payload.name.as_deref(),
+        payload.about.as_deref(),
+        payload.notice.as_deref(),
+        None,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+
     let row = match sqlx::query(
         r#"
         UPDATE organizations
@@ -2021,8 +2084,8 @@ pub async fn update_admin_organization(
     .bind(payload.is_unlisted)
     .bind(payload.paid_credit)
     .bind(payload.current_consumed_credit)
-    .bind(&payload.about)
-    .bind(&payload.notice)
+    .bind(&clean_about)
+    .bind(&clean_notice)
     .bind(payload.logo_override_image.as_deref().map(str::trim))
     .bind(payload.max_size.is_some())
     .bind(payload.max_size.flatten())

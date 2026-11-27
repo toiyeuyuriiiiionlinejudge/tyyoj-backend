@@ -1,3 +1,6 @@
+//! Authentication, registration, activation, API token minting, and session
+//! cookie routes (`/api/auth/*`, `/api/v2/auth/*`).
+
 use crate::auth::{generate_api_token, hash_password, validate_password, verify_password};
 use crate::error::sanitized_error;
 use crate::middleware::rate_limit::{check_account_lockout, clear_failed_login, record_failed_login};

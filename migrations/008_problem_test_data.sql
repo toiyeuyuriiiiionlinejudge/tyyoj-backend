@@ -1,4 +1,5 @@
--- Migration 008: Problem Data, Archive Metadata, YAML Config & Ordered Testcases
+-- Migration: 008_problem_test_data.sql
+-- Description: Problem test-data archive metadata, YAML configuration, and ordered test case records
 CREATE TABLE IF NOT EXISTS problem_data (
     problem_id BIGINT PRIMARY KEY REFERENCES problems(id) ON DELETE CASCADE,
     zip_filename TEXT NOT NULL DEFAULT '',

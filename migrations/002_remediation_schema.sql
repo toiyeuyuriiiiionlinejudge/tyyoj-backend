@@ -1,5 +1,5 @@
--- TYYOJ Remediation & Parity Schema Migration
--- Adds full RBAC, object-level columns, organizations, community, tickets, and audit tables
+-- Migration: 002_remediation_schema.sql
+-- Description: Adds full RBAC, object-level columns, organizations, community, tickets, and audit tables
 
 -- 1. User flags
 ALTER TABLE users ADD COLUMN IF NOT EXISTS is_banned BOOLEAN DEFAULT FALSE NOT NULL;

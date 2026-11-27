@@ -1,5 +1,5 @@
--- Migration 010: User Settings, Editor Preferences, Math Engine, Custom Script, and WebAuthn Keys
--- Idempotent migration extending profiles and adding WebAuthn key storage
+-- Migration: 010_user_settings_and_custom_script.sql
+-- Description: User settings columns (language, themes, math engine, timezone, custom script) and WebAuthn keys
 
 ALTER TABLE profiles ADD COLUMN IF NOT EXISTS language VARCHAR(10) NOT NULL DEFAULT 'vi';
 ALTER TABLE profiles ADD COLUMN IF NOT EXISTS site_theme VARCHAR(16) NOT NULL DEFAULT 'system';

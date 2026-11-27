@@ -1,11 +1,20 @@
+//! ZIP/Themis/Codeforces problem test-data parser, safe archive extractor
+//! (`Zip Slip` / resource-bomb guarded), and `init.yml` manifest generator.
+
 use roxmltree::Document;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{Cursor, Read, Write};
-use std::path::{Component, Path, PathBuf};
-use tyyoj_shared::{InitBatchSubcase, InitTestCaseEntry, ProblemInitManifest};
+use std::path::{Path, PathBuf};
+use tyyoj_shared::{
+    safety::{
+        natural_cmp as shared_natural_cmp, sanitize_identifier_slug, sanitize_relative_path,
+        sanitize_single_filename,
+    },
+    InitBatchSubcase, InitTestCaseEntry, ProblemInitManifest,
+};
 use uuid::Uuid;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -56,18 +65,9 @@ pub fn problems_data_root() -> PathBuf {
     PathBuf::from(raw)
 }
 
+/// Validates a problem identifier slug via [`tyyoj_shared::safety::sanitize_identifier_slug`].
 pub fn sanitize_problem_code(code: &str) -> Result<String, &'static str> {
-    let trimmed = code.trim();
-    if trimmed.is_empty() || trimmed.len() > 50 {
-        return Err("Invalid problem code.");
-    }
-    if !trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    {
-        return Err("Invalid problem code characters.");
-    }
-    Ok(trimmed.to_string())
+    sanitize_identifier_slug(code, 50)
 }
 
 pub fn problem_dir_for(code: &str) -> Result<PathBuf, &'static str> {
@@ -93,20 +93,9 @@ pub fn validate_io_method(val: &str) -> Result<String, &'static str> {
     }
 }
 
+/// Validates a single local I/O filename via [`tyyoj_shared::safety::sanitize_single_filename`].
 pub fn validate_io_filename(val: &str) -> Result<String, &'static str> {
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
-        return Ok(String::new());
-    }
-    if trimmed.len() > 128
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || trimmed.chars().any(|c| c.is_control())
-    {
-        return Err("Invalid I/O filename.");
-    }
-    Ok(trimmed.to_string())
+    sanitize_single_filename(val, 128, true)
 }
 
 pub fn validate_checker(val: &str) -> Result<String, &'static str> {
@@ -128,83 +117,12 @@ pub fn validate_archive_format(val: &str) -> Result<String, &'static str> {
 
 /// Validates and normalizes an archive entry path, blocking Zip Slip (`..`, leading slashes, Windows drives).
 pub fn sanitize_zip_entry_path(raw: &str) -> Result<String, &'static str> {
-    if raw.is_empty() || raw.contains('\0') {
-        return Err("Unsafe or malformed archive entry path.");
-    }
-    if raw.starts_with('/') || raw.starts_with('\\') {
-        return Err("Archive contains unsafe absolute entry path.");
-    }
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err("Archive contains unsafe Windows drive prefix.");
-    }
-
-    let normalized = raw.replace('\\', "/");
-    let mut parts = Vec::new();
-    for seg in normalized.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." || seg.contains(':') || seg.starts_with(".archive") || seg.starts_with(".staging") {
-            return Err("Archive contains directory traversal or reserved entry path.");
-        }
-        parts.push(seg);
-    }
-    if parts.is_empty() {
-        return Ok(String::new());
-    }
-    let rel = PathBuf::from(parts.join("/"));
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(_) => {}
-            _ => return Err("Archive contains unsafe path component."),
-        }
-    }
-    Ok(parts.join("/"))
+    sanitize_relative_path(raw)
 }
 
 /// Natural numeric sorting (`TEST2` < `TEST10`, `01` < `02` < `10`).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let (mut i, mut j) = (0usize, 0usize);
-
-    while i < ab.len() && j < bb.len() {
-        let ad = ab[i].is_ascii_digit();
-        let bd = bb[j].is_ascii_digit();
-
-        if ad && bd {
-            let i_start = i;
-            let j_start = j;
-            while i < ab.len() && ab[i].is_ascii_digit() {
-                i += 1;
-            }
-            while j < bb.len() && bb[j].is_ascii_digit() {
-                j += 1;
-            }
-            let a_digits = &a[i_start..i];
-            let b_digits = &b[j_start..j];
-            let a_trim = a_digits.trim_start_matches('0');
-            let b_trim = b_digits.trim_start_matches('0');
-            let ord = a_trim.len().cmp(&b_trim.len()).then_with(|| a_trim.cmp(b_trim));
-            if ord != Ordering::Equal {
-                return ord;
-            }
-            let len_ord = a_digits.len().cmp(&b_digits.len());
-            if len_ord != Ordering::Equal {
-                return len_ord;
-            }
-        } else {
-            let ca = ab[i].to_ascii_lowercase();
-            let cb = bb[j].to_ascii_lowercase();
-            if ca != cb {
-                return ca.cmp(&cb);
-            }
-            i += 1;
-            j += 1;
-        }
-    }
-    ab.len().cmp(&bb.len()).then_with(|| a.cmp(b))
+    shared_natural_cmp(a, b)
 }
 
 pub fn safe_extract_zip(

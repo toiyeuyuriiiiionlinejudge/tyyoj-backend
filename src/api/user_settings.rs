@@ -1,7 +1,11 @@
+//! User profile preferences, editor/math/script customization, password change,
+//! API bearer token management, and TOTP 2FA enrollment (`/api/v2/settings/*`).
+
 use crate::auth::{
     generate_api_token, generate_totp_secret, hash_password, validate_password, verify_password,
     verify_totp_code_with_step,
 };
+use crate::error::{bad_req, deserialize_double_option, err_resp};
 use crate::permissions::AuthUser;
 use axum::{
     extract::{Path, State},
@@ -11,12 +15,13 @@ use axum::{
 };
 use rand::RngCore;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
+use tyyoj_shared::safety::sha256_hex;
 
 const MAX_CUSTOM_SCRIPT_BYTES: usize = 32_768;
 const MAX_ABOUT_BYTES: usize = 16_384;
 
+/// Allowed code-editor color themes exposed on `/settings`.
 pub const VALID_ACE_THEMES: &[&str] = &[
     "github-light",
     "one-dark",
@@ -26,22 +31,8 @@ pub const VALID_ACE_THEMES: &[&str] = &[
     "solarized-dark",
 ];
 
+/// Default compiler/runtime language options assignable per user profile.
 pub const VALID_DEFAULT_LANGS: &[&str] = &["CPP14", "C11", "PAS", "PP", "PY3", "JAVA"];
-
-fn err_resp(status: StatusCode, err: impl std::fmt::Display) -> Response {
-    crate::error::sanitized_error(status, err).into_response()
-}
-
-fn bad_req(msg: &str) -> Response {
-    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response()
-}
-
-fn deserialize_opt_opt_i64<'de, D>(de: D) -> Result<Option<Option<i64>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Deserialize::deserialize(de).map(Some)
-}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct UserSettingsPayload {
@@ -52,7 +43,7 @@ pub struct UserSettingsPayload {
     pub math_engine: Option<String>,
     pub timezone: Option<String>,
     pub default_language: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_opt_opt_i64")]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub current_organization_id: Option<Option<i64>>,
     pub custom_script: Option<String>,
     pub custom_script_enabled: Option<bool>,
@@ -69,6 +60,7 @@ pub struct OwnerSettingsData {
     pub about: String,
     pub custom_script: String,
     pub custom_script_enabled: bool,
+    pub avatar_url: String,
     pub current_organization_id: Option<i64>,
 }
 
@@ -84,6 +76,7 @@ impl Default for OwnerSettingsData {
             about: String::new(),
             custom_script: String::new(),
             custom_script_enabled: false,
+            avatar_url: String::new(),
             current_organization_id: None,
         }
     }
@@ -108,7 +101,7 @@ pub async fn fetch_owner_settings_data(pool: &PgPool, user_id: i32) -> OwnerSett
         r#"
         SELECT language, site_theme, ace_theme, math_engine, timezone,
                default_language, about, custom_script, custom_script_enabled,
-               current_organization_id
+               COALESCE(avatar_url, '') AS avatar_url, current_organization_id
         FROM profiles
         WHERE user_id = $1
         "#,
@@ -130,6 +123,7 @@ pub async fn fetch_owner_settings_data(pool: &PgPool, user_id: i32) -> OwnerSett
             about: r.get::<String, _>("about"),
             custom_script: r.get::<String, _>("custom_script"),
             custom_script_enabled: r.get::<bool, _>("custom_script_enabled"),
+            avatar_url: r.get::<String, _>("avatar_url"),
             current_organization_id: r.get::<Option<i64>, _>("current_organization_id"),
         },
         None => OwnerSettingsData::default(),
@@ -200,16 +194,27 @@ pub async fn apply_user_settings_update(
         default_language = Some(dl);
     }
 
-    if let Some(ref about) = payload.about
-        && about.len() > MAX_ABOUT_BYTES
-    {
-        return Err(Box::new(bad_req("About bio cannot exceed 16,384 bytes.")));
+    if let Some(ref about) = payload.about {
+        if about.len() > MAX_ABOUT_BYTES {
+            return Err(Box::new(bad_req("About bio cannot exceed 16,384 bytes.")));
+        }
+        crate::utils::sanitize::reject_script_injection(about)
+            .map_err(|e| Box::new(axum::response::IntoResponse::into_response(e)))?;
     }
+    let clean_about = payload
+        .about
+        .as_deref()
+        .map(crate::utils::sanitize::sanitize_rich_text);
 
-    if let Some(ref script) = payload.custom_script
-        && script.len() > MAX_CUSTOM_SCRIPT_BYTES
-    {
-        return Err(Box::new(bad_req("Custom script cannot exceed 32,768 bytes.")));
+    if let Some(ref script) = payload.custom_script {
+        if script.len() > MAX_CUSTOM_SCRIPT_BYTES {
+            return Err(Box::new(bad_req("Custom script cannot exceed 32,768 bytes.")));
+        }
+        if script.to_ascii_lowercase().contains("</script") {
+            return Err(Box::new(bad_req(
+                "Custom script cannot contain closing </script tags.",
+            )));
+        }
     }
 
     // Validate primary organization membership strictly before updating
@@ -266,7 +271,7 @@ pub async fn apply_user_settings_update(
     .bind(math_engine)
     .bind(timezone)
     .bind(default_language)
-    .bind(payload.about.as_deref())
+    .bind(clean_about.as_deref())
     .bind(payload.custom_script.as_deref())
     .bind(payload.custom_script_enabled)
     .bind(update_org)
@@ -388,6 +393,7 @@ async fn build_full_settings_response(pool: &PgPool, user: &AuthUser) -> Respons
             "timezone": settings.timezone,
             "default_language": settings.default_language,
             "about": settings.about,
+            "avatar_url": settings.avatar_url,
             "custom_script": settings.custom_script,
             "custom_script_enabled": settings.custom_script_enabled,
             "current_organization_id": settings.current_organization_id,
@@ -549,9 +555,7 @@ fn generate_scratch_code_pair() -> (String, String) {
     rand::thread_rng().fill_bytes(&mut raw);
     let h = hex::encode(raw).to_uppercase();
     let code = format!("{}-{}", &h[..4], &h[4..8]);
-    let mut hasher = Sha256::new();
-    hasher.update(code.as_bytes());
-    let digest = hex::encode(hasher.finalize());
+    let digest = sha256_hex(code.as_bytes());
     (code, digest)
 }
 

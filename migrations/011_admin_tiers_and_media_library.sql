@@ -1,4 +1,5 @@
--- Migration 011: Multi-Tier Admin Hierarchy, Storage Quotas & Media Library
+-- Migration: 011_admin_tiers_and_media_library.sql
+-- Description: Multi-tier admin hierarchy, storage quotas on users, and universal Media Library schema
 
 -- 1. Admin tier and per-user storage quota on users table
 ALTER TABLE users ADD COLUMN IF NOT EXISTS admin_tier VARCHAR(32) NOT NULL DEFAULT 'none';

@@ -1,3 +1,7 @@
+//! Primary entrypoint for the TYYOJ backend API server: applies PostgreSQL
+//! migrations, runs fixture seeding, spawns the TCP judge bridge and chunk
+//! cleanup worker, and exposes Axum REST + rate-limited HTTP routes.
+
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 use tower_http::cors::CorsLayer;
@@ -15,6 +19,7 @@ pub mod permissions;
 pub mod problems;
 pub mod realtime;
 pub mod security;
+pub mod utils;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -60,6 +65,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sqlx::raw_sql(chunked_uploads_sql).execute(&pool).await?;
     let full_contests_sql = include_str!("../migrations/013_full_contest_system.sql");
     sqlx::raw_sql(full_contests_sql).execute(&pool).await?;
+    let user_avatars_sql = include_str!("../migrations/014_user_avatars.sql");
+    sqlx::raw_sql(user_avatars_sql).execute(&pool).await?;
+    let judge_prov_sql = include_str!("../migrations/015_judge_gui_provisioning.sql");
+    sqlx::raw_sql(judge_prov_sql).execute(&pool).await?;
+
+    if let Err(e) = tokio::fs::create_dir_all(api::avatars::avatar_storage_dir()).await {
+        tracing::warn!(error = %e, "Failed to pre-create avatar storage directory");
+    }
 
     // Background expired chunk upload session cleanup every 5 minutes
     let cleanup_pool = pool.clone();
@@ -75,7 +88,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     db::seed_database(&pool).await?;
 
     // Start TCP Bridge listener for judges on port 9999
-    let (bridge_server, mut events_rx, dispatcher) = bridge::BridgeServer::bind("0.0.0.0:9999").await?;
+    let (bridge_server, mut events_rx, dispatcher) =
+        bridge::BridgeServer::bind("0.0.0.0:9999", pool.clone()).await?;
     bridge::set_judge_dispatcher(dispatcher);
     tokio::spawn(bridge_server.run());
 

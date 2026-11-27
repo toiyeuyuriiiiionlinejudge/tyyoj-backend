@@ -1,7 +1,11 @@
+//! Idempotent database seeder bootstrapping initial accounts (`admin`,
+//! `contestant`), compilers/languages, navigation items, blog posts, and starter problems.
+
 use crate::auth::hash_password;
 use sqlx::{PgPool, Row};
 use tracing::info;
 
+/// Seeds baseline development/production rows if not already present.
 pub async fn seed_database(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     info!("Seeding TYYOJ database (demo.json, languages, navbar)...");
 

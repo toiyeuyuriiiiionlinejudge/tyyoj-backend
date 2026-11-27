@@ -4,6 +4,9 @@
 use super::organizations::{is_org_admin_user, is_org_member_user};
 use super::problem_meta::{clean_string_list, parse_publish_date, resolve_user_ids, UserRef};
 use super::v2_routes::{escape_like_pattern, resolve_lang};
+use crate::error::{
+    bad_req, deserialize_double_option, err_resp, forbidden, not_found, pagination_bounds,
+};
 use crate::permissions::{AuthUser, OptionalAuthUser};
 use crate::problems::archive_parser::{problem_dir_for, sanitize_problem_code};
 use axum::{
@@ -22,30 +25,6 @@ use std::io::{Cursor, Write};
 use tyyoj_shared::rating::{calculate_ratings, ParticipantRating};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
-
-fn deserialize_double_option<'de, T, D>(de: D) -> Result<Option<Option<T>>, D::Error>
-where
-    T: Deserialize<'de>,
-    D: serde::Deserializer<'de>,
-{
-    Deserialize::deserialize(de).map(Some)
-}
-
-fn err_resp(status: StatusCode, err: impl std::fmt::Display) -> Response {
-    crate::error::sanitized_error(status, err).into_response()
-}
-
-fn bad_req(msg: &str) -> Response {
-    (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response()
-}
-
-fn forbidden(msg: &str) -> Response {
-    (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": msg }))).into_response()
-}
-
-fn not_found(msg: &str) -> Response {
-    (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": msg }))).into_response()
-}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -778,6 +757,15 @@ async fn sync_contest_announcements(
             .and_then(|s| parse_publish_date(s).ok())
             .unwrap_or_else(Utc::now);
 
+        let raw_content = item.content.as_deref().unwrap_or("");
+        if let Err(err) = crate::utils::sanitize::reject_script_injection(&item.title)
+            .and_then(|_| crate::utils::sanitize::reject_script_injection(raw_content))
+        {
+            return Err(err.message.to_string());
+        }
+        let clean_title = crate::utils::sanitize::sanitize_plain_title(&item.title);
+        let clean_content = crate::utils::sanitize::sanitize_rich_text(raw_content);
+
         sqlx::query(
             r#"
             INSERT INTO contest_announcements (contest_id, title, content, date, author_id)
@@ -785,8 +773,8 @@ async fn sync_contest_announcements(
             "#,
         )
         .bind(contest_id)
-        .bind(truncate_str(item.title.trim(), 255))
-        .bind(item.content.as_deref().unwrap_or(""))
+        .bind(truncate_str(&clean_title, 255))
+        .bind(&clean_content)
         .bind(dt)
         .bind(author_id)
         .execute(&mut **tx)
@@ -846,6 +834,7 @@ pub struct ScoreboardCell {
 struct ComputedStanding {
     user_id: Option<i32>,
     username: String,
+    avatar_url: String,
     org_short_name: Option<String>,
     total_points: f64,
     solved_count: i32,
@@ -972,6 +961,7 @@ async fn compute_contest_scoreboard(
     let reg_rows = sqlx::query(
         r#"
         SELECT cr.user_id, u.username, COALESCE(pr.rating, 1500) AS rating,
+               COALESCE(pr.avatar_url, '') AS avatar_url,
                COALESCE(org_part.short_name, org_prof.short_name) AS org_short_name,
                cr.is_virtual, cr.is_disqualified, cr.rating_delta,
                COALESCE(cr.participation_start_time, cr.virtual_start_time, $2) AS eff_start
@@ -992,6 +982,7 @@ async fn compute_contest_scoreboard(
     struct PartInfo {
         user_id: i32,
         username: String,
+        avatar_url: String,
         rating: i32,
         org_short_name: Option<String>,
         is_virtual: bool,
@@ -1008,6 +999,7 @@ async fn compute_contest_scoreboard(
             PartInfo {
                 user_id: uid,
                 username: r.get("username"),
+                avatar_url: r.get("avatar_url"),
                 rating: r.get("rating"),
                 org_short_name: r.get("org_short_name"),
                 is_virtual: r.get("is_virtual"),
@@ -1022,6 +1014,7 @@ async fn compute_contest_scoreboard(
     let sub_rows = sqlx::query(
         r#"
         SELECT s.user_id, u.username, COALESCE(pr.rating, 1500) AS rating,
+               COALESCE(pr.avatar_url, '') AS avatar_url,
                org.short_name AS org_short_name,
                s.problem_id, p.code AS problem_code, s.verdict, s.points, s.submitted_at
         FROM submissions s
@@ -1051,6 +1044,7 @@ async fn compute_contest_scoreboard(
         parts_by_id.entry(uid).or_insert_with(|| PartInfo {
             user_id: uid,
             username: r.get("username"),
+            avatar_url: r.get("avatar_url"),
             rating: r.get("rating"),
             org_short_name: r.get("org_short_name"),
             is_virtual: false,
@@ -1219,6 +1213,7 @@ async fn compute_contest_scoreboard(
         standings.push(ComputedStanding {
             user_id: Some(part.user_id),
             username: part.username.clone(),
+            avatar_url: part.avatar_url.clone(),
             org_short_name: part.org_short_name.clone(),
             total_points: round_with_precision(total_points, points_precision),
             solved_count,
@@ -1261,6 +1256,7 @@ async fn compute_contest_scoreboard(
                 standings.push(ComputedStanding {
                     user_id: None,
                     username: uname.to_string(),
+                    avatar_url: String::new(),
                     org_short_name: None,
                     total_points: round_with_precision(pts, points_precision),
                     solved_count: 0,
@@ -1442,8 +1438,7 @@ pub async fn list_contests(
         .map(|u| u.is_superuser || u.is_staff || u.has_perm("see_private_contest") || u.has_perm("edit_all_contest"))
         .unwrap_or(false);
 
-    let limit = params.limit.unwrap_or(50).clamp(1, 200);
-    let offset = (params.page.unwrap_or(1).max(1) - 1) * limit;
+    let (_page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 200);
     let search_pattern = params
         .search
         .as_deref()
@@ -2131,8 +2126,17 @@ pub async fn create_contest_inner(
     let org_id = payload.organization_id.flatten();
     let is_private = payload.is_private.unwrap_or(false);
     let is_public = payload.is_public.unwrap_or(if is_private { false } else { default_public });
+    let raw_summary = payload.summary.as_deref().unwrap_or("").trim();
+    let raw_desc = payload.description.as_deref().unwrap_or("");
+    if let Err(err) = crate::utils::sanitize::reject_script_injection(name)
+        .and_then(|_| crate::utils::sanitize::reject_script_injection(raw_summary))
+        .and_then(|_| crate::utils::sanitize::reject_script_injection(raw_desc))
+    {
+        return err.into_response();
+    }
     let tags = clean_string_list(payload.tags.unwrap_or_default());
-    let summary = truncate_str(payload.summary.as_deref().unwrap_or("").trim(), 2000);
+    let summary = crate::utils::sanitize::sanitize_rich_text(&truncate_str(raw_summary, 2000));
+    let clean_description = crate::utils::sanitize::sanitize_rich_text(raw_desc);
     let time_limit_seconds = payload.time_limit_seconds.flatten().filter(|v| *v > 0.0);
     let rating_floor = payload.rating_floor.flatten();
     let max_team_size = payload.max_team_size.flatten().filter(|v| *v >= 1);
@@ -2173,7 +2177,7 @@ pub async fn create_contest_inner(
     )
     .bind(&key)
     .bind(name)
-    .bind(payload.description.as_deref().unwrap_or(""))
+    .bind(&clean_description)
     .bind(&summary)
     .bind(&tags)
     .bind(start_dt)
@@ -2296,7 +2300,7 @@ pub async fn create_contest_inner(
     )
     .bind(cid)
     .bind(name)
-    .bind(payload.description.as_deref().unwrap_or(""))
+    .bind(&clean_description)
     .execute(&mut *tx)
     .await;
 
@@ -2688,6 +2692,7 @@ pub async fn get_contest_scoreboard(
                 "rank": idx + 1,
                 "user": s.username,
                 "username": s.username,
+                "avatar_url": s.avatar_url,
                 "org_short_name": s.org_short_name,
                 "total_points": s.total_points,
                 "total_score": s.total_points,
@@ -2902,8 +2907,7 @@ pub async fn list_contest_submissions(
     };
     let now = Utc::now();
     let show_res: bool = c.get("show_resource_usage");
-    let limit = params.limit.unwrap_or(50).clamp(1, 200);
-    let offset = (params.page.unwrap_or(1).max(1) - 1) * limit;
+    let (_page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 200);
 
     let rows = sqlx::query(
         r#"
@@ -3129,6 +3133,10 @@ pub async fn create_clarification(
         None
     };
 
+    let clean_question = match crate::utils::sanitize::reject_and_sanitize_rich(question) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
     let res = sqlx::query(
         r#"
         INSERT INTO contest_clarifications (contest_id, problem_id, author_id, question, is_public)
@@ -3139,7 +3147,7 @@ pub async fn create_clarification(
     .bind(cid as i64)
     .bind(problem_id)
     .bind(user.id as i64)
-    .bind(question)
+    .bind(&clean_question)
     .fetch_one(&pool)
     .await;
 
@@ -3186,6 +3194,10 @@ pub async fn answer_clarification(
         return forbidden("Only contest authors, curators, or staff may answer clarifications.");
     }
 
+    let clean_answer = match crate::utils::sanitize::reject_and_sanitize_rich(answer) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
     let res = sqlx::query(
         r#"
         UPDATE contest_clarifications
@@ -3196,7 +3208,7 @@ pub async fn answer_clarification(
         WHERE id = $4 AND contest_id = $5
         "#,
     )
-    .bind(answer)
+    .bind(&clean_answer)
     .bind(payload.is_public)
     .bind(user.id as i64)
     .bind(clar_id)
@@ -3687,6 +3699,32 @@ pub async fn update_admin_contest(
 
     let tags_cleaned = payload.tags.map(clean_string_list);
 
+    if let Some(ref nm) = payload.name
+        && let Err(err) = crate::utils::sanitize::reject_script_injection(nm)
+    {
+        let _ = tx.rollback().await;
+        return err.into_response();
+    }
+    if let Some(ref d) = payload.description
+        && let Err(err) = crate::utils::sanitize::reject_script_injection(d)
+    {
+        let _ = tx.rollback().await;
+        return err.into_response();
+    }
+    if let Some(ref s) = payload.summary
+        && let Err(err) = crate::utils::sanitize::reject_script_injection(s)
+    {
+        let _ = tx.rollback().await;
+        return err.into_response();
+    }
+    let clean_description = payload
+        .description
+        .as_deref()
+        .map(crate::utils::sanitize::sanitize_rich_text);
+    let clean_summary = payload
+        .summary
+        .as_deref()
+        .map(|s| crate::utils::sanitize::sanitize_rich_text(&truncate_str(s.trim(), 2000)));
     let upd = sqlx::query(
         r#"
         UPDATE contests
@@ -3738,8 +3776,8 @@ pub async fn update_admin_contest(
     .bind(cid)
     .bind(&new_key)
     .bind(payload.name.as_deref())
-    .bind(payload.description.as_deref())
-    .bind(payload.summary.as_deref().map(|s| truncate_str(s.trim(), 2000)))
+    .bind(clean_description.as_deref())
+    .bind(clean_summary.as_deref())
     .bind(tags_cleaned.as_deref())
     .bind(new_start)
     .bind(new_end)
@@ -4367,6 +4405,16 @@ pub async fn create_contest_announcement(
         return forbidden("Curator or administrator permission required.");
     }
 
+    let clean_title = match crate::utils::sanitize::reject_and_sanitize_title(title) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
+    let clean_content = match crate::utils::sanitize::reject_and_sanitize_rich(
+        payload.content.as_deref().unwrap_or(""),
+    ) {
+        Ok(v) => v,
+        Err(err) => return err.into_response(),
+    };
     let res = sqlx::query(
         r#"
         INSERT INTO contest_announcements (contest_id, title, content, date, author_id)
@@ -4375,8 +4423,8 @@ pub async fn create_contest_announcement(
         "#,
     )
     .bind(cid as i64)
-    .bind(title)
-    .bind(payload.content.as_deref().unwrap_or(""))
+    .bind(&clean_title)
+    .bind(&clean_content)
     .bind(user.id as i64)
     .fetch_one(&pool)
     .await;

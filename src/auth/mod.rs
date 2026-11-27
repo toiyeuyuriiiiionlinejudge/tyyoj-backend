@@ -1,6 +1,8 @@
+//! Authentication primitives: Argon2/PBKDF2 password hashing, HIBP password
+//! policy enforcement, API bearer token minting, and TOTP verification.
+
 pub mod password;
 pub mod password_policy;
-pub mod rbac;
 pub mod tokens;
 pub mod totp;
 

@@ -1,4 +1,5 @@
--- Migration 007: Full wpadmin-level Problem Metadata, Relations, Visibility Policies & Taxonomy
+-- Migration: 007_full_problem_metadata.sql
+-- Description: Full admin problem metadata, difficulty stars, visibility policies, roles, bans, and taxonomy
 
 ALTER TABLE problems ADD COLUMN IF NOT EXISTS difficulty SMALLINT NOT NULL DEFAULT 1;
 ALTER TABLE problems ADD COLUMN IF NOT EXISTS is_manually_managed BOOLEAN NOT NULL DEFAULT FALSE;

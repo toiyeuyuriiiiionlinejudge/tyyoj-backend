@@ -1,5 +1,5 @@
--- TYYOJ Initial PostgreSQL Schema Migration
--- Matches VNOJ / DMOJ models with clean Rust/SQLx structure
+-- Migration: 001_initial_schema.sql
+-- Description: Initial TYYOJ PostgreSQL schema (derived from VNOI Online Judge and DMOJ Contributors)
 
 CREATE TABLE IF NOT EXISTS users (
     id SERIAL PRIMARY KEY,

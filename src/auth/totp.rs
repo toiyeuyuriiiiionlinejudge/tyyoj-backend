@@ -1,6 +1,15 @@
-#![allow(dead_code)]
+//! RFC 6238 SHA-1 TOTP secret provisioning and constant-time step verification
+//! supporting +/-1 step clock skew and single-use replay protection.
+
 use totp_rs::{Algorithm, Secret, TOTP};
 
+/// Provisions a new Base32 TOTP secret and `otpauth://` provisioning URI for `username`.
+///
+/// # Arguments
+/// * `username` - Account handle displayed in authenticator apps under issuer `TYYOJ`.
+///
+/// # Returns
+/// Tuple `(secret_base32, otpauth_url)`.
 pub fn generate_totp_secret(username: &str) -> (String, String) {
     let secret = Secret::generate_secret();
     let secret_bytes = secret.to_bytes().unwrap_or_default();
@@ -18,15 +27,23 @@ pub fn generate_totp_secret(username: &str) -> (String, String) {
     (secret_base32, qr_url)
 }
 
+/// Verifies a 6-digit TOTP code against `secret_base32` across `-1..=+1` 30-second steps.
+///
+/// Uses constant-time string equality and returns the matching Unix time-step
+/// index so callers can enforce anti-replay step persistence in `user_2fa`.
+///
+/// # Arguments
+/// * `secret_base32` - Stored Base32 TOTP shared secret.
+/// * `code` - 6-digit OTP input supplied by the user.
+///
+/// # Returns
+/// `Some(step_index)` when valid within tolerance, or `None` otherwise.
 pub fn verify_totp_code_with_step(secret_base32: &str, code: &str) -> Option<u64> {
     let trimmed = code.trim();
     if trimmed.len() != 6 || !trimmed.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
-    let secret = match Secret::Encoded(secret_base32.to_string()).to_bytes() {
-        Ok(s) => s,
-        Err(_) => return None,
-    };
+    let secret = Secret::Encoded(secret_base32.to_string()).to_bytes().ok()?;
 
     let totp = TOTP::new_unchecked(
         Algorithm::SHA1,
@@ -57,6 +74,20 @@ pub fn verify_totp_code_with_step(secret_base32: &str, code: &str) -> Option<u64
     None
 }
 
-pub fn verify_totp_code(secret_base32: &str, code: &str) -> bool {
-    verify_totp_code_with_step(secret_base32, code).is_some()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_totp_provision_and_verify() {
+        let (secret, url) = generate_totp_secret("alice");
+        assert!(!secret.is_empty());
+        assert!(url.starts_with("otpauth://totp/"));
+
+        let decoded = Secret::Encoded(secret.clone()).to_bytes().unwrap();
+        let totp = TOTP::new_unchecked(Algorithm::SHA1, 6, 1, 30, decoded, None, "alice".into());
+        let code = totp.generate_current().unwrap();
+        assert!(verify_totp_code_with_step(&secret, &code).is_some());
+        assert!(verify_totp_code_with_step(&secret, "000000").is_none() || code == "000000");
+    }
 }

@@ -1,8 +1,8 @@
-use crate::permissions::AuthUser;
+//! Problem test-data administration handlers (ZIP inspection/extraction,
+//! `init.yml` synthesis, ordered testcases, custom checkers, and ZIP download).
 
-fn sanitized_error(status: StatusCode, err: impl std::fmt::Display) -> Response {
-    crate::error::sanitized_error(status, err).into_response()
-}
+use crate::error::{deserialize_double_option, err_resp as sanitized_error};
+use crate::permissions::AuthUser;
 use crate::problems::archive_parser::{
     build_zip_from_files, normalize_and_synthesize_yaml, parse_archive_structure, problem_dir_for,
     safe_extract_zip, sanitize_problem_code, sanitize_zip_entry_path, validate_archive_format,
@@ -40,17 +40,10 @@ pub struct SaveProblemDataPayload {
     pub checker: Option<String>,
     pub checker_args: Option<String>,
     pub custom_checker_file: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_opt_opt_i64")]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub output_limit_length: Option<Option<i64>>,
     pub clear_zip: Option<bool>,
     pub testcases: Option<Vec<ProblemTestcaseRow>>,
-}
-
-fn deserialize_opt_opt_i64<'de, D>(de: D) -> Result<Option<Option<i64>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Deserialize::deserialize(de).map(Some)
 }
 
 pub async fn require_data_editor(

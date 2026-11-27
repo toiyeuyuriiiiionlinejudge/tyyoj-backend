@@ -1,5 +1,9 @@
+//! Top-level Axum router assembly composing authentication, public v2 API,
+//! admin hierarchy, media library, chunked uploads, and fallback handlers.
+
 pub mod admin_routes;
 pub mod auth_routes;
+pub mod avatars;
 pub mod contests;
 pub mod media;
 pub mod organizations;
@@ -34,6 +38,24 @@ pub fn create_api_router(pool: PgPool) -> Router {
         .route(
             "/media/{id}",
             get(media::serve_media_file).with_state(pool.clone()),
+        )
+        .route(
+            "/avatars/{file}",
+            get(avatars::serve_avatar_file),
+        )
+        .route(
+            "/api/v2/user/settings/avatar",
+            post(avatars::upload_avatar)
+                .delete(avatars::delete_avatar)
+                .layer(DefaultBodyLimit::max(9 * 1024 * 1024))
+                .with_state(pool.clone()),
+        )
+        .route(
+            "/api/user/settings/avatar",
+            post(avatars::upload_avatar)
+                .delete(avatars::delete_avatar)
+                .layer(DefaultBodyLimit::max(9 * 1024 * 1024))
+                .with_state(pool.clone()),
         )
         .nest("/api/v2/admin", admin_routes::router(pool.clone()))
         .nest("/api/admin", admin_routes::router(pool.clone()))

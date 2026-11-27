@@ -1,3 +1,5 @@
+//! Legacy Codeforces/Polygon multipart package import endpoint (`/api/import/polygon`).
+
 use axum::{
     extract::{Multipart, State},
     http::StatusCode,

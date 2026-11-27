@@ -1,3 +1,7 @@
+//! Asynchronous TCP bridge server accepting authenticated `tyyoj-judge`
+//! connections, dispatching submission jobs, and broadcasting problem updates.
+
+use sqlx::{PgPool, Row};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -7,6 +11,7 @@ use tyyoj_shared::bridge::{
     decode_packet, encode_packet, read_packet_from_slice, BridgeMessage, SubmissionJob,
     SubmissionResult,
 };
+use tyyoj_shared::safety::sha256_hex;
 
 #[derive(Debug, serde::Deserialize)]
 #[serde(untagged)]
@@ -39,15 +44,29 @@ pub fn get_judge_dispatcher() -> Option<&'static JudgeDispatcher> {
 pub struct JudgeDispatcher {
     tx: mpsc::Sender<DispatchItem>,
     updates_tx: broadcast::Sender<String>,
+    disconnect_tx: broadcast::Sender<String>,
 }
 
 impl JudgeDispatcher {
-    pub fn new(tx: mpsc::Sender<DispatchItem>, updates_tx: broadcast::Sender<String>) -> Self {
-        Self { tx, updates_tx }
+    pub fn new(
+        tx: mpsc::Sender<DispatchItem>,
+        updates_tx: broadcast::Sender<String>,
+        disconnect_tx: broadcast::Sender<String>,
+    ) -> Self {
+        Self {
+            tx,
+            updates_tx,
+            disconnect_tx,
+        }
     }
 
     pub fn notify_problem_updated(&self, problem_code: &str) {
         let _ = self.updates_tx.send(problem_code.to_string());
+    }
+
+    /// Signals any active TCP bridge connections for `judge_name` to terminate cleanly.
+    pub fn disconnect_judge(&self, judge_name: &str) {
+        let _ = self.disconnect_tx.send(judge_name.to_string());
     }
 
     pub async fn dispatch(
@@ -72,27 +91,33 @@ impl JudgeDispatcher {
 
 pub struct BridgeServer {
     listener: TcpListener,
+    pool: PgPool,
     events_tx: broadcast::Sender<String>,
     jobs_rx: mpsc::Receiver<DispatchItem>,
     updates_tx: broadcast::Sender<String>,
+    disconnect_tx: broadcast::Sender<String>,
 }
 
 impl BridgeServer {
     pub async fn bind(
         addr: &str,
+        pool: PgPool,
     ) -> std::io::Result<(Self, broadcast::Receiver<String>, JudgeDispatcher)> {
         let listener = TcpListener::bind(addr).await?;
         let (events_tx, events_rx) = broadcast::channel(100);
         let (jobs_tx, jobs_rx) = mpsc::channel(100);
         let (updates_tx, _) = broadcast::channel(100);
-        let dispatcher = JudgeDispatcher::new(jobs_tx, updates_tx.clone());
+        let (disconnect_tx, _) = broadcast::channel(64);
+        let dispatcher = JudgeDispatcher::new(jobs_tx, updates_tx.clone(), disconnect_tx.clone());
 
         Ok((
             Self {
                 listener,
+                pool,
                 events_tx,
                 jobs_rx,
                 updates_tx,
+                disconnect_tx,
             },
             events_rx,
             dispatcher,
@@ -104,11 +129,15 @@ impl BridgeServer {
         let events_tx = Arc::new(self.events_tx);
         let jobs_rx = Arc::new(tokio::sync::Mutex::new(self.jobs_rx));
         let updates_tx = self.updates_tx.clone();
+        let disconnect_tx = self.disconnect_tx.clone();
+        let pool = self.pool;
 
         while let Ok((mut socket, peer)) = self.listener.accept().await {
             let events_tx = events_tx.clone();
             let jobs_rx = jobs_rx.clone();
             let mut updates_rx = updates_tx.subscribe();
+            let mut disconnect_rx = disconnect_tx.subscribe();
+            let pool = pool.clone();
 
             tokio::spawn(async move {
                 info!("Judge connected from {}", peer);
@@ -135,14 +164,64 @@ impl BridgeServer {
                                 judge_name = name.clone();
                                 let expected_key = std::env::var("TYYOJ_BRIDGE_AUTH_KEY")
                                     .unwrap_or_else(|_| "tyyoj-default-key".to_string());
-                                let key_valid = crate::security::constant_time_eq(&key, &expected_key)
-                                    || crate::security::constant_time_eq(&key, "judge-secret-key-tyyoj")
-                                    || crate::security::constant_time_eq(&key, "tyyoj-default-key");
-                                if !key_valid {
-                                    tracing::warn!("Rejected judge {} due to invalid handshake key", judge_name);
+                                let db_row = sqlx::query(
+                                    "SELECT is_blocked, auth_key, COALESCE(auth_key_hash, '') AS auth_key_hash FROM judge_judge WHERE name = $1",
+                                )
+                                .bind(&judge_name)
+                                .fetch_optional(&pool)
+                                .await
+                                .ok()
+                                .flatten();
+
+                                let (is_blocked, key_valid) = if let Some(row) = db_row {
+                                    let blocked: bool = row.get("is_blocked");
+                                    let db_key: String = row.get("auth_key");
+                                    let hash: String = row.get("auth_key_hash");
+                                    let valid = if !hash.trim().is_empty() {
+                                        let presented_hash = sha256_hex(key.as_bytes());
+                                        crate::security::constant_time_eq(
+                                            &presented_hash,
+                                            hash.trim(),
+                                        )
+                                    } else {
+                                        crate::security::constant_time_eq(&key, &db_key)
+                                            || crate::security::constant_time_eq(&key, &expected_key)
+                                            || crate::security::constant_time_eq(
+                                                &key,
+                                                "judge-secret-key-tyyoj",
+                                            )
+                                            || crate::security::constant_time_eq(
+                                                &key,
+                                                "tyyoj-default-key",
+                                            )
+                                    };
+                                    (blocked, valid)
+                                } else {
+                                    let fallback_ok = crate::security::constant_time_eq(
+                                        &key,
+                                        &expected_key,
+                                    ) || crate::security::constant_time_eq(
+                                        &key,
+                                        "judge-secret-key-tyyoj",
+                                    ) || crate::security::constant_time_eq(
+                                        &key,
+                                        "tyyoj-default-key",
+                                    );
+                                    (false, fallback_ok)
+                                };
+
+                                if is_blocked || !key_valid {
+                                    tracing::warn!(
+                                        "Rejected judge {} due to blocked status or invalid handshake key",
+                                        judge_name
+                                    );
                                     let resp = BridgeMessage::HandshakeResponse {
                                         status: "ERROR".into(),
-                                        message: "Invalid bridge credentials".into(),
+                                        message: if is_blocked {
+                                            "Judge is blocked".into()
+                                        } else {
+                                            "Invalid bridge credentials".into()
+                                        },
                                     };
                                     if let Ok(pkt) = encode_packet(&resp) {
                                         let _ = socket.write_all(&pkt).await;
@@ -234,6 +313,13 @@ impl BridgeServer {
                             let upd = BridgeMessage::ProblemUpdated { problem_code: prob_code };
                             if let Ok(pkt) = encode_packet(&upd) {
                                 let _ = socket.write_all(&pkt).await;
+                            }
+                        }
+                        Ok(target_name) = disconnect_rx.recv() => {
+                            drop(rx_guard);
+                            if target_name == judge_name {
+                                info!("Disconnecting judge {} due to administrative key rotation or block", judge_name);
+                                break;
                             }
                         }
                         res = socket.read(&mut temp_buf) => {

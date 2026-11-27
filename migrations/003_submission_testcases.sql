@@ -1,4 +1,5 @@
--- Migration 003: Submission Testcases and Detailed Execution Telemetry
+-- Migration: 003_submission_testcases.sql
+-- Description: Per-testcase verdicts, points, runtime, memory, and feedback telemetry table
 CREATE TABLE IF NOT EXISTS submission_testcases (
     id SERIAL PRIMARY KEY,
     submission_id INT REFERENCES submissions(id) ON DELETE CASCADE NOT NULL,
