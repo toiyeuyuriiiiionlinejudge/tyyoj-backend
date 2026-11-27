@@ -58,6 +58,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     sqlx::raw_sql(admin_media_sql).execute(&pool).await?;
     let chunked_uploads_sql = include_str!("../migrations/012_chunked_uploads.sql");
     sqlx::raw_sql(chunked_uploads_sql).execute(&pool).await?;
+    let full_contests_sql = include_str!("../migrations/013_full_contest_system.sql");
+    sqlx::raw_sql(full_contests_sql).execute(&pool).await?;
 
     // Background expired chunk upload session cleanup every 5 minutes
     let cleanup_pool = pool.clone();

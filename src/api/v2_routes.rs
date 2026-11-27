@@ -12,7 +12,6 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
-use tyyoj_shared::rating::{calculate_ratings, ParticipantRating};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct PaginationQuery {
@@ -29,6 +28,7 @@ pub struct PaginationQuery {
     pub problem_type: Option<String>,
     pub problem_group: Option<String>,
     pub tag: Option<String>,
+    pub contest: Option<String>,
 }
 
 pub fn resolve_lang(
@@ -160,12 +160,7 @@ pub struct SubmitPayload {
     pub language: String,
     pub source_code: String,
     pub contest_id: Option<i32>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct ContestRegisterPayload {
-    pub access_code: Option<String>,
-    pub is_virtual: Option<bool>,
+    pub contest_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -191,19 +186,6 @@ pub struct BlogPayload {
     pub organization_id: Option<i64>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct CreateContestPayload {
-    pub key: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub start_time: chrono::DateTime<chrono::Utc>,
-    pub end_time: chrono::DateTime<chrono::Utc>,
-    pub format: Option<String>,
-    pub is_frozen: Option<bool>,
-    pub is_rated: Option<bool>,
-    pub is_private: Option<bool>,
-    pub organization_id: Option<i64>,
-}
 
 #[derive(Debug, Deserialize)]
 pub struct TicketPayload {
@@ -271,12 +253,56 @@ pub fn router(pool: PgPool) -> Router {
         .route("/problems", get(list_problems).post(create_problem))
         .route("/problem/{code}", get(get_problem).put(update_problem))
         .route("/problem/{code}/translations/{lang}", put(save_problem_translation).delete(delete_problem_translation))
-        .route("/contests", get(list_contests).post(create_contest))
-        .route("/contest/{key}", get(get_contest))
-        .route("/contest/{key}/translations/{lang}", put(save_contest_translation).delete(delete_contest_translation))
-        .route("/contest/{key}/scoreboard", get(get_contest_scoreboard))
-        .route("/contest/{key}/register", post(register_contest))
-        .route("/contest/{key}/rate", post(rate_contest))
+        .route(
+            "/contests",
+            get(super::contests::list_contests).post(super::contests::create_user_contest),
+        )
+        .route(
+            "/contests/create",
+            post(super::contests::create_user_contest),
+        )
+        .route("/contest/{key}", get(super::contests::get_contest))
+        .route(
+            "/contest/{key}/translations/{lang}",
+            put(save_contest_translation).delete(delete_contest_translation),
+        )
+        .route(
+            "/contest/{key}/scoreboard",
+            get(super::contests::get_contest_scoreboard),
+        )
+        .route(
+            "/contest/{key}/statistics",
+            get(super::contests::get_contest_statistics),
+        )
+        .route(
+            "/contest/{key}/submissions",
+            get(super::contests::list_contest_submissions),
+        )
+        .route(
+            "/contest/{key}/clarifications",
+            get(super::contests::list_clarifications)
+                .post(super::contests::create_clarification),
+        )
+        .route(
+            "/contest/{key}/clarifications/{id}/answer",
+            post(super::contests::answer_clarification),
+        )
+        .route(
+            "/contest/{key}/register",
+            post(super::contests::register_contest),
+        )
+        .route(
+            "/contest/{key}/virtual",
+            post(super::contests::virtual_contest),
+        )
+        .route(
+            "/contest/{key}/spectate",
+            post(super::contests::spectate_contest),
+        )
+        .route(
+            "/contest/{key}/rate",
+            post(super::contests::rate_contest_public),
+        )
         .route("/submissions", get(list_submissions).post(create_submission))
         .route("/submission/submit", post(create_submission))
         .route("/submission/{id}", get(get_submission))
@@ -919,7 +945,7 @@ async fn get_problem(
                     .into_response();
                 }
 
-                if !can_user_view_problem(
+                let can_view_standalone = can_user_view_problem(
                     &pool,
                     prob_id,
                     is_public,
@@ -928,8 +954,21 @@ async fn get_problem(
                     organization_id,
                     auth.0.as_ref(),
                 )
-                .await
+                .await;
+                let can_view_contest_prob = if !can_view_standalone
+                    && let Some(ref ckey) = params.contest
                 {
+                    super::contests::can_user_view_problem_in_contest(
+                        &pool,
+                        ckey,
+                        prob_id,
+                        auth.0.as_ref(),
+                    )
+                    .await
+                } else {
+                    false
+                };
+                if !can_view_standalone && !can_view_contest_prob {
                     return crate::error::sanitized_error(
                         StatusCode::FORBIDDEN,
                         "Unauthorized access to restricted problem",
@@ -1325,258 +1364,7 @@ async fn update_problem(
     }
 }
 
-async fn create_contest(
-    user: AuthUser,
-    State(pool): State<PgPool>,
-    crate::error::AppJson(payload): crate::error::AppJson<CreateContestPayload>,
-) -> impl IntoResponse {
-    if user.is_banned {
-        return crate::error::sanitized_error(StatusCode::FORBIDDEN, "Banned user").into_response();
-    }
-    let mut allowed =
-        user.is_superuser || user.has_perm("edit_all_contest") || user.has_perm("edit_own_contest");
-    if !allowed
-        && let Some(org_id) = payload.organization_id
-            && super::organizations::is_org_admin_user(&pool, org_id as i32, &user).await {
-                allowed = true;
-            }
-    if !allowed {
-        return crate::error::sanitized_error(StatusCode::FORBIDDEN, "Contest creation forbidden")
-            .into_response();
-    }
-
-    let key = payload.key.trim().to_string();
-    let name = payload.name.trim().to_string();
-    if key.is_empty() || name.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Contest key and name are required." })),
-        )
-            .into_response();
-    }
-
-    let res = sqlx::query(
-        r#"
-        INSERT INTO contests (key, name, description, start_time, end_time, format, is_frozen, is_rated, is_private, organization_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        RETURNING id
-        "#,
-    )
-    .bind(&key)
-    .bind(&name)
-    .bind(payload.description.unwrap_or_default())
-    .bind(payload.start_time)
-    .bind(payload.end_time)
-    .bind(payload.format.unwrap_or_else(|| "tyyoj".into()))
-    .bind(payload.is_frozen.unwrap_or(false))
-    .bind(payload.is_rated.unwrap_or(true))
-    .bind(payload.is_private.unwrap_or(false))
-    .bind(payload.organization_id)
-    .fetch_one(&pool)
-    .await;
-
-    match res {
-        Ok(r) => {
-            crate::realtime::emit_contest_update(Some(&key), "created");
-            (
-                StatusCode::CREATED,
-                Json(serde_json::json!({
-                    "status": "success",
-                    "id": r.get::<i32, _>("id"),
-                    "key": key,
-                    "message": "Contest created successfully"
-                })),
-            )
-                .into_response()
-        }
-        Err(_) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "Failed to create contest (key may already exist)." })),
-        )
-            .into_response(),
-    }
-}
-
 // 4. Contests with Object-Level Authorization
-async fn list_contests(
-    auth: OptionalAuthUser,
-    headers: HeaderMap,
-    State(pool): State<PgPool>,
-    Query(params): Query<PaginationQuery>,
-) -> impl IntoResponse {
-    let resolved_lang = resolve_lang(params.lang.as_deref(), &auth, &headers);
-    let can_see_private = auth.0.as_ref().map(|u| {
-        u.is_superuser || u.is_staff || u.has_perm("see_private_contest") || u.has_perm("edit_all_contest")
-    }).unwrap_or(false);
-    let viewer_id = auth.0.as_ref().map(|u| u.id).unwrap_or(-1);
-
-    let rows = sqlx::query(
-        r#"
-        SELECT c.key, COALESCE(ct.name, c.name) as name, COALESCE(ct.description, c.description) as description,
-               c.start_time, c.end_time, c.format, c.is_frozen, c.is_rated, c.is_private,
-               c.organization_id::bigint AS organization_id
-        FROM contests c
-        LEFT JOIN judge_contesttranslation ct ON c.id = ct.contest_id AND ct.lang = $1
-        WHERE ($2 = TRUE OR c.is_private = FALSE OR (
-            c.organization_id IS NOT NULL AND EXISTS (
-                SELECT 1 FROM organization_members om WHERE om.organization_id = c.organization_id::int AND om.user_id = $3
-            )
-        ))
-        ORDER BY c.start_time DESC
-        LIMIT 50
-        "#,
-    )
-    .bind(&resolved_lang)
-    .bind(can_see_private)
-    .bind(viewer_id)
-    .fetch_all(&pool)
-    .await;
-
-    match rows {
-        Ok(contests) => {
-            let data: Vec<_> = contests
-                .into_iter()
-                .map(|c| {
-                    serde_json::json!({
-                        "key": c.get::<String, _>("key"),
-                        "name": c.get::<String, _>("name"),
-                        "description": c.get::<String, _>("description"),
-                        "start_time": c.get::<chrono::DateTime<chrono::Utc>, _>("start_time"),
-                        "end_time": c.get::<chrono::DateTime<chrono::Utc>, _>("end_time"),
-                        "format": c.get::<String, _>("format"),
-                        "is_frozen": c.get::<bool, _>("is_frozen"),
-                        "is_rated": c.get::<bool, _>("is_rated"),
-                        "is_private": c.get::<bool, _>("is_private"),
-                        "organization_id": c.get::<Option<i64>, _>("organization_id"),
-                    })
-                })
-                .collect();
-            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
-        }
-        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
-            .into_response(),
-    }
-}
-
-async fn get_contest(
-    auth: OptionalAuthUser,
-    headers: HeaderMap,
-    State(pool): State<PgPool>,
-    Path(key): Path<String>,
-    Query(params): Query<PaginationQuery>,
-) -> impl IntoResponse {
-    let resolved_lang = resolve_lang(params.lang.as_deref(), &auth, &headers);
-
-    let row = sqlx::query(
-        r#"
-        SELECT id, key, name, description, start_time, end_time, format, is_frozen, is_rated, is_private
-        FROM contests
-        WHERE key = $1
-        "#,
-    )
-    .bind(&key)
-    .fetch_optional(&pool)
-    .await;
-
-    match row {
-        Ok(Some(c)) => {
-            let contest_id: i32 = c.get("id");
-            let is_private: bool = c.get("is_private");
-            if is_private {
-                let user = match auth.0 {
-                    Some(ref u) => u,
-                    None => {
-                        return (
-                            StatusCode::UNAUTHORIZED,
-                            Json(serde_json::json!({ "error": "Authentication required for private contests" })),
-                        )
-                            .into_response();
-                    }
-                };
-
-                if !user.can_access_contest(is_private) {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(serde_json::json!({ "error": "Access denied: Private contest requires 'see_private_contest'" })),
-                    )
-                        .into_response();
-                }
-            }
-
-            // Fetch translations from judge_contesttranslation
-            let trans_rows = sqlx::query(
-                r#"
-                SELECT lang, name, description, rules
-                FROM judge_contesttranslation
-                WHERE contest_id = $1
-                "#,
-            )
-            .bind(contest_id)
-            .fetch_all(&pool)
-            .await
-            .unwrap_or_default();
-
-            let mut available_languages = Vec::new();
-            let mut translations_map = serde_json::Map::new();
-            let mut cur_trans: Option<serde_json::Value> = None;
-            let mut fallback_trans: Option<serde_json::Value> = None;
-
-            for tr in trans_rows {
-                let l: String = tr.get("lang");
-                available_languages.push(l.clone());
-                let t_val = serde_json::json!({
-                    "name": tr.get::<String, _>("name"),
-                    "description": tr.get::<String, _>("description"),
-                    "rules": tr.get::<String, _>("rules"),
-                });
-                if l == resolved_lang {
-                    cur_trans = Some(t_val.clone());
-                } else if fallback_trans.is_none() {
-                    fallback_trans = Some(t_val.clone());
-                }
-                translations_map.insert(l, t_val);
-            }
-
-            if available_languages.is_empty() {
-                available_languages = vec!["vi".into(), "en".into()];
-            }
-
-            let active = cur_trans.or(fallback_trans);
-            let name = active.as_ref().and_then(|t| t.get("name")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| c.get::<String, _>("name"));
-            let description = active.as_ref().and_then(|t| t.get("description")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| c.get::<String, _>("description"));
-            let rules = active.as_ref().and_then(|t| t.get("rules")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-
-            Json(serde_json::json!({
-                "status": "success",
-                "data": {
-                    "id": contest_id,
-                    "key": c.get::<String, _>("key"),
-                    "name": name,
-                    "description": description,
-                    "rules": rules,
-                    "start_time": c.get::<chrono::DateTime<chrono::Utc>, _>("start_time"),
-                    "end_time": c.get::<chrono::DateTime<chrono::Utc>, _>("end_time"),
-                    "format": c.get::<String, _>("format"),
-                    "is_frozen": c.get::<bool, _>("is_frozen"),
-                    "is_rated": c.get::<bool, _>("is_rated"),
-                    "is_private": is_private,
-                    "lang": resolved_lang,
-                    "available_languages": available_languages,
-                    "translations": translations_map,
-                }
-            }))
-            .into_response()
-        }
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Contest not found" })),
-        )
-            .into_response(),
-        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
-            .into_response(),
-    }
-}
-
 async fn save_contest_translation(
     user: AuthUser,
     State(pool): State<PgPool>,
@@ -1716,282 +1504,6 @@ async fn delete_contest_translation(
     Json(serde_json::json!({
         "status": "success",
         "message": "Contest translation deleted successfully"
-    }))
-    .into_response()
-}
-
-async fn get_contest_scoreboard(
-    auth: OptionalAuthUser,
-    State(pool): State<PgPool>,
-    Path(key): Path<String>,
-) -> impl IntoResponse {
-    let contest_row = sqlx::query(
-        r#"
-        SELECT id, key, format, is_frozen, freeze_time, is_private, organization_id::bigint AS organization_id
-        FROM contests
-        WHERE key = $1
-        "#,
-    )
-    .bind(&key)
-    .fetch_optional(&pool)
-    .await;
-
-    let contest = match contest_row {
-        Ok(Some(c)) => c,
-        Ok(None) => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "Contest not found" })),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
-                .into_response();
-        }
-    };
-
-    let is_private: bool = contest.get("is_private");
-    let is_frozen: bool = contest.get("is_frozen");
-    let freeze_time: Option<chrono::DateTime<chrono::Utc>> = contest.get("freeze_time");
-    let contest_id: i32 = contest.get("id");
-    let contest_org_id: Option<i64> = contest.get("organization_id");
-    let format: String = contest.get("format");
-
-    let is_curator = auth.0.as_ref().map(|u| {
-        u.is_superuser || u.is_staff || u.has_perm("see_private_contest") || u.has_perm("edit_all_contest")
-    }).unwrap_or(false);
-
-    let is_org_member_viewer = if let (Some(u), Some(oid)) = (auth.0.as_ref(), contest_org_id) {
-        super::organizations::is_org_member_user(&pool, oid as i32, u.id).await
-    } else {
-        false
-    };
-
-    if is_private && !is_curator && !is_org_member_viewer {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Private contest scoreboard access restricted" })),
-        )
-            .into_response();
-    }
-
-    let sub_rows = sqlx::query(
-        r#"
-        SELECT s.id, u.username, s.points, s.verdict, s.submitted_at, p.code as problem_code,
-               COALESCE((
-                   SELECT o.short_name
-                   FROM organization_members om
-                   JOIN organizations o ON om.organization_id = o.id
-                   WHERE om.user_id = u.id AND o.short_name <> ''
-                   ORDER BY (o.id::bigint = $2) DESC, om.joined_at ASC
-                   LIMIT 1
-               ), '') AS org_short_name
-        FROM submissions s
-        JOIN users u ON s.user_id = u.id
-        JOIN problems p ON s.problem_id = p.id
-        WHERE s.contest_id = $1
-        ORDER BY s.submitted_at ASC
-        "#,
-    )
-    .bind(contest_id)
-    .bind(contest_org_id)
-    .fetch_all(&pool)
-    .await
-    .unwrap_or_default();
-
-    let now = chrono::Utc::now();
-    let is_currently_frozen = is_frozen && freeze_time.map(|ft| now >= ft).unwrap_or(false);
-
-    let mut standings = Vec::new();
-    for row in sub_rows {
-        let submitted_at: chrono::DateTime<chrono::Utc> = row.get("submitted_at");
-        let mut verdict: String = row.get("verdict");
-        let mut points: f64 = row.get("points");
-
-        // Apply freeze mask for regular users
-        if is_currently_frozen && !is_curator
-            && let Some(ft) = freeze_time
-                && submitted_at >= ft {
-                    verdict = "?".to_string();
-                    points = 0.0;
-                }
-
-        standings.push(serde_json::json!({
-            "user": row.get::<String, _>("username"),
-            "org_short_name": row.get::<String, _>("org_short_name"),
-            "problem": row.get::<String, _>("problem_code"),
-            "points": points,
-            "verdict": verdict,
-            "submitted_at": submitted_at
-        }));
-    }
-
-    Json(serde_json::json!({
-        "status": "success",
-        "data": {
-            "contest_key": key,
-            "format": format,
-            "is_frozen": is_frozen,
-            "is_currently_frozen": is_currently_frozen,
-            "standings": standings
-        }
-    }))
-    .into_response()
-}
-
-async fn register_contest(
-    user: AuthUser,
-    State(pool): State<PgPool>,
-    Path(key): Path<String>,
-    crate::error::AppJson(payload): crate::error::AppJson<ContestRegisterPayload>,
-) -> impl IntoResponse {
-    let contest = sqlx::query("SELECT id, access_code FROM contests WHERE key = $1")
-        .bind(&key)
-        .fetch_optional(&pool)
-        .await;
-
-    match contest {
-        Ok(Some(c)) => {
-            let contest_id: i32 = c.get("id");
-            let req_code: Option<String> = c.get("access_code");
-
-            if let Some(expected_code) = req_code
-                && payload.access_code.as_deref() != Some(&expected_code) && !user.is_superuser {
-                    return (
-                        StatusCode::FORBIDDEN,
-                        Json(serde_json::json!({ "error": "Invalid contest access code" })),
-                    )
-                        .into_response();
-                }
-
-            let is_virtual = payload.is_virtual.unwrap_or(false);
-            let virtual_start = if is_virtual { Some(chrono::Utc::now()) } else { None };
-
-            let res = sqlx::query(
-                r#"
-                INSERT INTO contest_registrations (contest_id, user_id, is_virtual, virtual_start_time)
-                VALUES ($1, $2, $3, $4)
-                ON CONFLICT (contest_id, user_id) DO UPDATE
-                SET is_virtual = EXCLUDED.is_virtual, virtual_start_time = EXCLUDED.virtual_start_time
-                "#,
-            )
-            .bind(contest_id)
-            .bind(user.id)
-            .bind(is_virtual)
-            .bind(virtual_start)
-            .execute(&pool)
-            .await;
-
-            match res {
-                Ok(_) => Json(serde_json::json!({
-                    "status": "success",
-                    "message": format!("Registered user {} for contest {}", user.username, key),
-                    "is_virtual": is_virtual
-                }))
-                .into_response(),
-                Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
-                    .into_response(),
-            }
-        }
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Contest not found" })),
-        )
-            .into_response(),
-        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
-            .into_response(),
-    }
-}
-
-async fn rate_contest(
-    user: AuthUser,
-    State(pool): State<PgPool>,
-    Path(key): Path<String>,
-) -> impl IntoResponse {
-    if !user.has_perm("contest_rating") && !user.is_superuser {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "Permission 'contest_rating' required" })),
-        )
-            .into_response();
-    }
-
-    let contest_row = sqlx::query("SELECT id FROM contests WHERE key = $1")
-        .bind(&key)
-        .fetch_optional(&pool)
-        .await;
-
-    let contest_id: i32 = match contest_row {
-        Ok(Some(c)) => c.get("id"),
-        _ => {
-            return (
-                StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": "Contest not found" })),
-            )
-                .into_response();
-        }
-    };
-
-    let sub_rows = sqlx::query(
-        r#"
-        SELECT u.id as user_id, u.username, COALESCE(p.rating, 1500) as rating, COALESCE(SUM(s.points), 0.0) as total_score
-        FROM contest_registrations cr
-        JOIN users u ON cr.user_id = u.id
-        LEFT JOIN profiles p ON u.id = p.user_id
-        LEFT JOIN submissions s ON s.contest_id = cr.contest_id AND s.user_id = u.id
-        WHERE cr.contest_id = $1
-        GROUP BY u.id, u.username, p.rating
-        ORDER BY total_score DESC
-        "#,
-    )
-    .bind(contest_id)
-    .fetch_all(&pool)
-    .await
-    .unwrap_or_default();
-
-    let mut participants = Vec::new();
-    for (rank, row) in sub_rows.iter().enumerate() {
-        let uid: i32 = row.get("user_id");
-        let r: i32 = row.get("rating");
-        participants.push(ParticipantRating {
-            user_id: uid as i64,
-            current_rating: r as f64,
-            current_volatility: 400.0,
-            rank: rank + 1,
-        });
-    }
-
-    let changes = calculate_ratings(&participants);
-
-    for change in &changes {
-        let new_r = change.new_rating.round() as i32;
-        let _ = sqlx::query("UPDATE profiles SET rating = $1 WHERE user_id = $2")
-            .bind(new_r)
-            .bind(change.user_id as i32)
-            .execute(&pool)
-            .await;
-    }
-
-    let _ = sqlx::query(
-        r#"
-        INSERT INTO audit_logs (actor_id, action, target_type, target_id, details)
-        VALUES ($1, 'rate_contest', 'contest', $2, $3)
-        "#,
-    )
-    .bind(user.id)
-    .bind(contest_id)
-    .bind(serde_json::json!({ "participants_rated": participants.len() }))
-    .execute(&pool)
-    .await;
-
-    crate::realtime::emit_scoreboard_update(&key);
-    crate::realtime::emit_contest_update(Some(&key), "rated");
-
-    Json(serde_json::json!({
-        "status": "success",
-        "message": format!("Successfully recalculated ratings for contest {}", key),
-        "participants_rated": participants.len()
     }))
     .into_response()
 }
@@ -2147,16 +1659,24 @@ async fn create_submission(
                 .into_response();
             }
 
-            if !can_user_view_problem(
-                &pool,
-                pid,
-                is_public,
-                author_id,
-                is_org_private,
-                organization_id,
-                Some(&user),
-            )
-            .await
+            let has_contest_context = payload.contest_id.is_some()
+                || payload
+                    .contest_key
+                    .as_deref()
+                    .map(|k| !k.trim().is_empty())
+                    .unwrap_or(false);
+
+            if !has_contest_context
+                && !can_user_view_problem(
+                    &pool,
+                    pid,
+                    is_public,
+                    author_id,
+                    is_org_private,
+                    organization_id,
+                    Some(&user),
+                )
+                .await
             {
                 return crate::error::sanitized_error(
                     StatusCode::FORBIDDEN,
@@ -2195,6 +1715,240 @@ async fn create_submission(
         }
     };
 
+    // If submitting within a contest, resolve contest & enforce access/ban/window/limit policies
+    let mut resolved_contest_id: Option<i32> = None;
+    let mut contest_pretest_only = false;
+    let mut banned_judge_names: Vec<String> = Vec::new();
+
+    if payload.contest_id.is_some()
+        || payload
+            .contest_key
+            .as_deref()
+            .map(|k| !k.trim().is_empty())
+            .unwrap_or(false)
+    {
+        let crow = if let Some(cid) = payload.contest_id {
+            sqlx::query(
+                r#"
+                SELECT id, start_time, end_time, time_limit_seconds, locked_after,
+                       is_public, is_private, is_private_users, is_organization_private,
+                       organization_id::bigint AS organization_id, access_code, run_pretests_only
+                FROM contests
+                WHERE id = $1 AND deleted_at IS NULL
+                "#,
+            )
+            .bind(cid)
+            .fetch_optional(&pool)
+            .await
+        } else {
+            let ck = payload.contest_key.as_deref().unwrap_or("").trim().to_string();
+            sqlx::query(
+                r#"
+                SELECT id, start_time, end_time, time_limit_seconds, locked_after,
+                       is_public, is_private, is_private_users, is_organization_private,
+                       organization_id::bigint AS organization_id, access_code, run_pretests_only
+                FROM contests
+                WHERE key = $1 AND deleted_at IS NULL
+                "#,
+            )
+            .bind(&ck)
+            .fetch_optional(&pool)
+            .await
+        };
+
+        let c = match crow {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": "Contest not found" })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+                    .into_response();
+            }
+        };
+
+        let cid: i32 = c.get("id");
+        let org_id: Option<i64> = c.get("organization_id");
+        if super::contests::is_user_banned_from_contest(&pool, cid, user.id).await {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "You are banned from submitting in this contest." })),
+            )
+                .into_response();
+        }
+
+        if !super::contests::can_user_view_contest(
+            &pool,
+            cid,
+            c.get("is_public"),
+            c.get("is_private"),
+            c.get("is_private_users"),
+            c.get("is_organization_private"),
+            org_id,
+            &c.get::<String, _>("access_code"),
+            Some(&user),
+            false,
+        )
+        .await
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "You do not have permission to submit to this contest." })),
+            )
+                .into_response();
+        }
+
+        let cp_row = sqlx::query(
+            "SELECT is_pretested, max_submissions FROM contest_problems WHERE contest_id = $1 AND problem_id = $2",
+        )
+        .bind(cid)
+        .bind(problem_id)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten();
+
+        let Some(cp) = cp_row else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Problem is not part of this contest." })),
+            )
+                .into_response();
+        };
+
+        let cp_is_pretested: bool = cp.get("is_pretested");
+        let max_submissions: Option<i32> = cp.get("max_submissions");
+        let run_pretests: bool = c.get("run_pretests_only");
+        contest_pretest_only = run_pretests || cp_is_pretested;
+
+        let is_curator_or_tester = super::contests::can_user_edit_contest(&pool, cid, org_id, &user).await
+            || super::contests::is_contest_role_member(&pool, cid, user.id).await;
+
+        let start_time: chrono::DateTime<chrono::Utc> = c.get("start_time");
+        let end_time: chrono::DateTime<chrono::Utc> = c.get("end_time");
+        let locked_after: Option<chrono::DateTime<chrono::Utc>> = c.get("locked_after");
+        let tls: Option<f64> = c.get("time_limit_seconds");
+        let now = chrono::Utc::now();
+
+        if !is_curator_or_tester {
+            if let Some(la) = locked_after
+                && now > la
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Contest submissions are locked." })),
+                )
+                    .into_response();
+            }
+
+            let reg = sqlx::query(
+                "SELECT is_virtual, spectate, is_disqualified, virtual_start_time, participation_start_time FROM contest_registrations WHERE contest_id = $1 AND user_id = $2",
+            )
+            .bind(cid)
+            .bind(user.id)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten();
+
+            let Some(reg_row) = reg else {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "You must register for the contest before submitting." })),
+                )
+                    .into_response();
+            };
+
+            if reg_row.get::<bool, _>("spectate") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Spectators cannot submit solutions during a contest." })),
+                )
+                    .into_response();
+            }
+            if reg_row.get::<bool, _>("is_disqualified") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Disqualified participants cannot submit in this contest." })),
+                )
+                    .into_response();
+            }
+
+            let is_virtual: bool = reg_row.get("is_virtual");
+            let eff_start = reg_row
+                .get::<Option<chrono::DateTime<chrono::Utc>>, _>("participation_start_time")
+                .or_else(|| reg_row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("virtual_start_time"))
+                .unwrap_or(start_time);
+
+            if now < eff_start {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Contest has not started yet." })),
+                )
+                    .into_response();
+            }
+            if !is_virtual && now > end_time {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Contest window has ended." })),
+                )
+                    .into_response();
+            }
+            if is_virtual {
+                let contest_dur_secs = (end_time - start_time).num_seconds().max(0);
+                if (now - eff_start).num_seconds() > contest_dur_secs {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({ "error": "Your virtual contest window has ended." })),
+                    )
+                        .into_response();
+                }
+            }
+            if let Some(limit_secs) = tls
+                && (now - eff_start).num_seconds() as f64 > limit_secs
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "Your personal contest time limit has expired." })),
+                )
+                    .into_response();
+            }
+        }
+
+        if let Some(max_subs) = max_submissions {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM submissions WHERE contest_id = $1 AND problem_id = $2 AND user_id = $3",
+            )
+            .bind(cid)
+            .bind(problem_id)
+            .bind(user.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(0);
+            if count >= max_subs as i64 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Maximum submission limit reached for this contest problem." })),
+                )
+                    .into_response();
+            }
+        }
+
+        banned_judge_names = sqlx::query_scalar::<_, String>(
+            "SELECT j.name FROM contest_banned_judges cbj JOIN judge_judge j ON j.id = cbj.judge_id WHERE cbj.contest_id = $1",
+        )
+        .bind(cid as i64)
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_default();
+
+        resolved_contest_id = Some(cid);
+    }
+
     let insert_res = sqlx::query(
         r#"
         INSERT INTO submissions (user_id, problem_id, contest_id, language, source_code, verdict, points)
@@ -2204,7 +1958,7 @@ async fn create_submission(
     )
     .bind(user.id)
     .bind(problem_id)
-    .bind(payload.contest_id)
+    .bind(resolved_contest_id)
     .bind(&payload.language)
     .bind(&payload.source_code)
     .fetch_one(&pool)
@@ -2362,6 +2116,10 @@ async fn create_submission(
                 }
             }
 
+            if contest_pretest_only && testcase_jobs.iter().any(|t| t.is_pretest) {
+                testcase_jobs.retain(|t| t.is_pretest);
+            }
+
             if testcase_jobs.is_empty() {
                 testcase_jobs.push(tyyoj_shared::bridge::TestCaseJob {
                     id: 1,
@@ -2402,7 +2160,20 @@ async fn create_submission(
             let mut final_time = 0.0;
             let mut final_memory = 0;
 
-            if let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
+            let eligible_judges_available = if banned_judge_names.is_empty() {
+                true
+            } else {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM judge_judge WHERE online = TRUE AND is_blocked = FALSE AND NOT (name = ANY($1))",
+                )
+                .bind(&banned_judge_names)
+                .fetch_one(&pool)
+                .await
+                .unwrap_or(1)
+                    > 0
+            };
+
+            if eligible_judges_available && let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
                 let _ = sqlx::query(
                     "UPDATE judge_judge SET load = LEAST(grading_slots::float8, load + 1.0) WHERE online = TRUE",
                 )

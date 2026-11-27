@@ -65,19 +65,6 @@ pub struct AdminUserLookupQuery {
     pub search: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct AdminContestPayload {
-    pub key: String,
-    pub name: String,
-    pub description: Option<String>,
-    pub start_time: chrono::DateTime<chrono::Utc>,
-    pub end_time: chrono::DateTime<chrono::Utc>,
-    pub format: Option<String>,
-    pub is_frozen: Option<bool>,
-    pub is_rated: Option<bool>,
-    pub is_private: Option<bool>,
-    pub organization_id: Option<i64>,
-}
 
 #[derive(Debug, Deserialize)]
 pub struct AdminBlogPayload {
@@ -181,9 +168,59 @@ pub fn router(pool: PgPool) -> Router {
             post(super::problem_data::build_problem_data_zip)
                 .layer(axum::extract::DefaultBodyLimit::max(260 * 1024 * 1024)),
         )
-        // Contests CRUD
-        .route("/contests", get(list_admin_contests).post(create_admin_contest))
-        .route("/contest/{key}", put(update_admin_contest).delete(delete_admin_contest))
+        // Contests CRUD & Contest Actions
+        .route(
+            "/contests",
+            get(super::contests::list_admin_contests).post(super::contests::create_admin_contest),
+        )
+        .route("/contests/recover", post(super::contests::recover_admin_contests))
+        .route("/contests/rate-all", post(super::contests::rate_all_contests))
+        .route(
+            "/contests/{key}",
+            get(super::contests::get_admin_contest)
+                .put(super::contests::update_admin_contest)
+                .delete(super::contests::delete_admin_contest),
+        )
+        .route(
+            "/contest/{key}",
+            get(super::contests::get_admin_contest)
+                .put(super::contests::update_admin_contest)
+                .delete(super::contests::delete_admin_contest),
+        )
+        .route(
+            "/contests/{key}/rate",
+            post(super::contests::rate_contest_public),
+        )
+        .route(
+            "/contest/{key}/rate",
+            post(super::contests::rate_contest_public),
+        )
+        .route("/contests/{key}/clone", post(super::contests::clone_contest))
+        .route("/contest/{key}/clone", post(super::contests::clone_contest))
+        .route(
+            "/contests/{key}/make-problems-public",
+            post(super::contests::make_problems_public),
+        )
+        .route(
+            "/contest/{key}/make-problems-public",
+            post(super::contests::make_problems_public),
+        )
+        .route(
+            "/contests/{key}/download-data",
+            get(super::contests::download_contest_data),
+        )
+        .route(
+            "/contest/{key}/download-data",
+            get(super::contests::download_contest_data),
+        )
+        .route(
+            "/contests/{key}/announcements",
+            post(super::contests::create_contest_announcement),
+        )
+        .route(
+            "/contest/{key}/announcements",
+            post(super::contests::create_contest_announcement),
+        )
         // Organizations CRUD
         .route(
             "/organizations",
@@ -251,7 +288,7 @@ async fn get_admin_stats(
         .await
         .unwrap_or(0);
 
-    let contests_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM contests")
+    let contests_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM contests WHERE deleted_at IS NULL")
         .fetch_one(&pool)
         .await
         .unwrap_or(0);
@@ -623,173 +660,8 @@ async fn delete_admin_problem(
 }
 
 // -------------------------------------------------------------
-// 3. CONTESTS MANAGEMENT
+// 3. CONTESTS MANAGEMENT (delegated to api::contests)
 // -------------------------------------------------------------
-async fn list_admin_contests(
-    RequireStaff(_staff): RequireStaff,
-    State(pool): State<PgPool>,
-) -> impl IntoResponse {
-    let rows = sqlx::query(
-        r#"
-        SELECT c.id, c.key, c.name, c.description, c.start_time, c.end_time,
-               c.format, c.is_frozen, c.is_rated, c.is_private
-        FROM contests c
-        ORDER BY c.id DESC
-        LIMIT 100
-        "#,
-    )
-    .fetch_all(&pool)
-    .await;
-
-    match rows {
-        Ok(contests) => {
-            let data: Vec<_> = contests
-                .into_iter()
-                .map(|c| {
-                    serde_json::json!({
-                        "id": c.get::<i32, _>("id"),
-                        "key": c.get::<String, _>("key"),
-                        "name": c.get::<String, _>("name"),
-                        "description": c.get::<String, _>("description"),
-                        "start_time": c.get::<chrono::DateTime<chrono::Utc>, _>("start_time"),
-                        "end_time": c.get::<chrono::DateTime<chrono::Utc>, _>("end_time"),
-                        "format": c.get::<String, _>("format"),
-                        "is_frozen": c.get::<bool, _>("is_frozen"),
-                        "is_rated": c.get::<bool, _>("is_rated"),
-                        "is_private": c.get::<bool, _>("is_private"),
-                    })
-                })
-                .collect();
-            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
-        }
-        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
-            .into_response(),
-    }
-}
-
-async fn create_admin_contest(
-    RequireStaff(_staff): RequireStaff,
-    State(pool): State<PgPool>,
-    crate::error::AppJson(payload): crate::error::AppJson<AdminContestPayload>,
-) -> impl IntoResponse {
-    let res = sqlx::query(
-        r#"
-        INSERT INTO contests (key, name, description, start_time, end_time, format, is_frozen, is_rated, is_private, organization_id)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-        RETURNING id
-        "#,
-    )
-    .bind(&payload.key)
-    .bind(&payload.name)
-    .bind(payload.description.unwrap_or_default())
-    .bind(payload.start_time)
-    .bind(payload.end_time)
-    .bind(payload.format.unwrap_or_else(|| "tyyoj".into()))
-    .bind(payload.is_frozen.unwrap_or(false))
-    .bind(payload.is_rated.unwrap_or(true))
-    .bind(payload.is_private.unwrap_or(false))
-    .bind(payload.organization_id)
-    .fetch_one(&pool)
-    .await;
-
-    match res {
-        Ok(r) => {
-            let id: i32 = r.get("id");
-            crate::realtime::emit_contest_update(Some(&payload.key), "created");
-            Json(serde_json::json!({
-                "status": "success",
-                "message": format!("Contest {} created successfully", payload.key),
-                "id": id,
-                "key": payload.key
-            }))
-            .into_response()
-        }
-        Err(e) => crate::error::sanitized_error(StatusCode::BAD_REQUEST, e)
-            .into_response(),
-    }
-}
-
-async fn update_admin_contest(
-    RequireStaff(_staff): RequireStaff,
-    State(pool): State<PgPool>,
-    Path(key): Path<String>,
-    crate::error::AppJson(payload): crate::error::AppJson<AdminContestPayload>,
-) -> impl IntoResponse {
-    let res = sqlx::query(
-        r#"
-        UPDATE contests
-        SET name = COALESCE(NULLIF($2, ''), name),
-            description = COALESCE($3, description),
-            start_time = COALESCE($4, start_time),
-            end_time = COALESCE($5, end_time),
-            format = COALESCE($6, format),
-            is_frozen = COALESCE($7, is_frozen),
-            is_rated = COALESCE($8, is_rated),
-            is_private = COALESCE($9, is_private)
-        WHERE key = $1
-        RETURNING id
-        "#,
-    )
-    .bind(&key)
-    .bind(&payload.name)
-    .bind(&payload.description)
-    .bind(Some(payload.start_time))
-    .bind(Some(payload.end_time))
-    .bind(&payload.format)
-    .bind(payload.is_frozen)
-    .bind(payload.is_rated)
-    .bind(payload.is_private)
-    .fetch_optional(&pool)
-    .await;
-
-    match res {
-        Ok(Some(_)) => {
-            crate::realtime::emit_contest_update(Some(&key), "updated");
-            crate::realtime::emit_scoreboard_update(&key);
-            Json(serde_json::json!({
-                "status": "success",
-                "message": format!("Contest {} updated successfully", key)
-            }))
-            .into_response()
-        }
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Contest not found" })),
-        )
-            .into_response(),
-        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
-            .into_response(),
-    }
-}
-
-async fn delete_admin_contest(
-    RequireStaff(_staff): RequireStaff,
-    State(pool): State<PgPool>,
-    Path(key): Path<String>,
-) -> impl IntoResponse {
-    let res = sqlx::query("DELETE FROM contests WHERE key = $1")
-        .bind(&key)
-        .execute(&pool)
-        .await;
-
-    match res {
-        Ok(r) if r.rows_affected() > 0 => {
-            crate::realtime::emit_contest_update(Some(&key), "deleted");
-            Json(serde_json::json!({
-                "status": "success",
-                "message": format!("Contest {} deleted successfully", key)
-            }))
-            .into_response()
-        }
-        Ok(_) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Contest not found" })),
-        )
-            .into_response(),
-        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
-            .into_response(),
-    }
-}
 
 // -------------------------------------------------------------
 // 4. ORGANIZATIONS MANAGEMENT (delegated to api::organizations)
@@ -1893,12 +1765,28 @@ async fn rejudge(
             .into_response();
     }
 
-    let result = sqlx::query(
-        "UPDATE submissions SET verdict = 'QU', points = 0.0, time_taken = 0.0, memory_taken = 0 WHERE id = $1",
+    let result = if let Ok(Some(lock_ts)) = sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+        "SELECT c.contest_lock FROM submissions s JOIN contests c ON c.id = s.contest_id WHERE s.id = $1 AND c.deleted_at IS NULL",
     )
     .bind(id)
-    .execute(&pool)
-    .await;
+    .fetch_optional(&pool)
+    .await
+    .map(|r| r.flatten())
+    && chrono::Utc::now() >= lock_ts
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "Contest submissions are locked against rejudging after contest_lock." })),
+        )
+            .into_response();
+    } else {
+        sqlx::query(
+            "UPDATE submissions SET verdict = 'QU', points = 0.0, time_taken = 0.0, memory_taken = 0 WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+    };
 
     match result {
         Ok(res) if res.rows_affected() > 0 => {

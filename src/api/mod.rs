@@ -1,5 +1,6 @@
 pub mod admin_routes;
 pub mod auth_routes;
+pub mod contests;
 pub mod media;
 pub mod organizations;
 pub mod polygon_routes;

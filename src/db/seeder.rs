@@ -225,7 +225,7 @@ pub async fn seed_database(pool: &PgPool) -> Result<(), Box<dyn std::error::Erro
     // 6. Demo Contest: TYYOJ Welcome Contest
     let contest_row = sqlx::query(
         r#"
-        INSERT INTO contests (key, name, description, start_time, end_time, format, is_frozen, is_rated)
+        INSERT INTO contests (key, name, description, start_time, end_time, format, format_name, is_frozen, is_rated, is_public, is_private)
         VALUES (
             'tyyoj-round-1',
             'TYYOJ Opening Contest 2026',
@@ -233,10 +233,16 @@ pub async fn seed_database(pool: &PgPool) -> Result<(), Box<dyn std::error::Erro
             NOW() - INTERVAL '1 hour',
             NOW() + INTERVAL '23 hours',
             'tyyoj',
+            'tyyoj',
             FALSE,
-            TRUE
+            TRUE,
+            TRUE,
+            FALSE
         )
-        ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description
+        ON CONFLICT (key) WHERE deleted_at IS NULL DO UPDATE SET
+            name = EXCLUDED.name,
+            description = EXCLUDED.description,
+            is_public = TRUE
         RETURNING id
         "#,
     )
@@ -244,6 +250,20 @@ pub async fn seed_database(pool: &PgPool) -> Result<(), Box<dyn std::error::Erro
     .await?;
 
     let contest_id: i32 = contest_row.get("id");
+
+    // Ensure seeded contest always has at least one problem attached ('aplusb')
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO contest_problems (contest_id, problem_id, letter, label, order_index, points, partial)
+        SELECT $1, p.id, 'A', 'A', 1, 100.0, TRUE
+        FROM problems p
+        WHERE p.code = 'aplusb'
+        ON CONFLICT (contest_id, problem_id) DO NOTHING
+        "#,
+    )
+    .bind(contest_id)
+    .execute(pool)
+    .await;
 
     let _ = sqlx::query(
         r#"
