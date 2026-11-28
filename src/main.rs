@@ -27,13 +27,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     info!("Starting Toi Yêu Yuri Online Judge (TYYOJ) Backend Service...");
 
+    let runtime_env = api::v2_routes::current_tyyoj_env();
+    info!(environment = %runtime_env, "TYYOJ runtime environment initialized");
+
     // Connect to PostgreSQL
     let database_url = std::env::var("TYYOJ_DATABASE_URL")
         .unwrap_or_else(|_| "postgres://tyyoj:tyyoj@localhost:5432/tyyoj".to_string());
+
+    // Refuse starting a test-mode server against the production/primary database
+    let db_name = database_url
+        .split('?')
+        .next()
+        .unwrap_or(&database_url)
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    if runtime_env == "test" && db_name == "tyyoj" {
+        return Err("Refusing to start backend with TYYOJ_ENV=test against primary database 'tyyoj'; use 'tyyoj_test'".into());
+    }
     
     info!("Connecting to PostgreSQL database at {}", database_url);
+    let db_max_conns: u32 = std::env::var("TYYOJ_DB_MAX_CONNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|v| v.clamp(5, 200))
+        .unwrap_or(50);
+
     let pool = sqlx::postgres::PgPoolOptions::new()
-        .max_connections(20)
+        .max_connections(db_max_conns)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .idle_timeout(std::time::Duration::from_secs(300))
         .connect(&database_url)
         .await?;
 
@@ -70,6 +93,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let judge_prov_sql = include_str!("../migrations/015_judge_gui_provisioning.sql");
     sqlx::raw_sql(judge_prov_sql).execute(&pool).await?;
 
+    let scale_idx_sql = include_str!("../migrations/016_scale_indexes_and_redis.sql");
+    sqlx::raw_sql(scale_idx_sql).execute(&pool).await?;
+
+    let cloudflared_sql = include_str!("../migrations/017_cloudflared_tunnel.sql");
+    sqlx::raw_sql(cloudflared_sql).execute(&pool).await?;
+
     if let Err(e) = tokio::fs::create_dir_all(api::avatars::avatar_storage_dir()).await {
         tracing::warn!(error = %e, "Failed to pre-create avatar storage directory");
     }
@@ -87,9 +116,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Seed fixtures (demo.json, languages, navbar, admin user)
     db::seed_database(&pool).await?;
 
-    // Start TCP Bridge listener for judges on port 9999
+    // Start TCP Bridge listener for judges (default port 9999)
+    let bridge_port: u16 = std::env::var("TYYOJ_BRIDGE_PORT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(9999);
+    let bridge_bind = format!("0.0.0.0:{}", bridge_port);
     let (bridge_server, mut events_rx, dispatcher) =
-        bridge::BridgeServer::bind("0.0.0.0:9999", pool.clone()).await?;
+        bridge::BridgeServer::bind(&bridge_bind, pool.clone()).await?;
     bridge::set_judge_dispatcher(dispatcher);
     tokio::spawn(bridge_server.run());
 
@@ -144,8 +178,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());
 
-    // Listen on internal port 8000 (proxied via Nginx on port 80)
-    let bind_addr: SocketAddr = "0.0.0.0:8000".parse().unwrap();
+    // Listen on internal API port (default 8000, proxied via Nginx on port 7729)
+    let api_port: u16 = std::env::var("TYYOJ_API_PORT")
+        .or_else(|_| std::env::var("PORT"))
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(8000);
+    let bind_addr: SocketAddr = format!("0.0.0.0:{}", api_port).parse().unwrap();
     info!("TYYOJ Backend HTTP API listening on {}", bind_addr);
 
     let listener = TcpListener::bind(bind_addr).await?;

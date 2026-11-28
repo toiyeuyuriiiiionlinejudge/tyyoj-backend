@@ -21,7 +21,7 @@
   description: "Real-time Socket.IO communication"
 - name: "nginx"
   color: "009639"
-  description: "Nginx port 80 routing"
+  description: "Nginx port 7729 routing"
 - name: "podman"
   color: "892ca0"
   description: "Podman containerization"

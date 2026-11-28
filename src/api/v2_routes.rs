@@ -136,6 +136,200 @@ impl UserSortOrder {
             _ => Err("Invalid sort parameter. Allowed values: points_desc, points_asc, rating_desc, rating_asc, username_asc, username_desc"),
         }
     }
+
+    pub fn as_key(self) -> &'static str {
+        match self {
+            UserSortOrder::PointsDesc => "points_desc",
+            UserSortOrder::PointsAsc => "points_asc",
+            UserSortOrder::RatingDesc => "rating_desc",
+            UserSortOrder::RatingAsc => "rating_asc",
+            UserSortOrder::UsernameAsc => "username_asc",
+            UserSortOrder::UsernameDesc => "username_desc",
+        }
+    }
+}
+
+/// Public sample input/output pair returned inside problem details.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProblemSampleDto {
+    pub input: String,
+    pub output: String,
+}
+
+async fn load_problem_samples(
+    pool: &PgPool,
+    problem_id: i32,
+    problem_code: &str,
+    tc_vis: &str,
+) -> Vec<ProblemSampleDto> {
+    let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let db_rows = sqlx::query(
+        r#"
+        SELECT input_data, output_data, is_pretest
+        FROM testcases
+        WHERE problem_id = $1
+        ORDER BY is_pretest DESC, order_num ASC, id ASC
+        LIMIT 12
+        "#,
+    )
+    .bind(problem_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut pretests = Vec::new();
+    let mut fallbacks = Vec::new();
+    for r in db_rows {
+        let inp: String = r.get("input_data");
+        let out: String = r.get("output_data");
+        let is_pretest: bool = r.get("is_pretest");
+        if inp.len() > 4096 || out.len() > 4096 {
+            continue;
+        }
+        if !seen.insert((inp.clone(), out.clone())) {
+            continue;
+        }
+        let item = ProblemSampleDto {
+            input: inp,
+            output: out,
+        };
+        if is_pretest {
+            if pretests.len() < 3 {
+                pretests.push(item);
+            }
+        } else if fallbacks.len() < 2 {
+            fallbacks.push(item);
+        }
+    }
+    if !pretests.is_empty() {
+        return pretests;
+    }
+    if !fallbacks.is_empty() {
+        return fallbacks;
+    }
+
+    let archive_rows = sqlx::query(
+        r#"
+        SELECT input_file, output_file, is_pretest
+        FROM problem_testcases
+        WHERE problem_id = $1 AND case_type = 'normal'
+        ORDER BY is_pretest DESC, order_index ASC, id ASC
+        LIMIT 6
+        "#,
+    )
+    .bind(problem_id as i64)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    if archive_rows.is_empty() {
+        return Vec::new();
+    }
+    let Ok(prob_dir) = crate::problems::archive_parser::problem_dir_for(problem_code) else {
+        return Vec::new();
+    };
+    let has_pretest = archive_rows.iter().any(|r| r.get::<bool, _>("is_pretest"));
+    let mut out_samples = Vec::new();
+    for r in archive_rows {
+        let is_pretest: bool = r.get("is_pretest");
+        if has_pretest && !is_pretest {
+            continue;
+        }
+        if !has_pretest && tc_vis != "all" {
+            break;
+        }
+        let in_rel: String = r.get("input_file");
+        let out_rel: String = r.get("output_file");
+        let (Ok(in_clean), Ok(out_clean)) = (
+            crate::problems::archive_parser::sanitize_zip_entry_path(&in_rel),
+            crate::problems::archive_parser::sanitize_zip_entry_path(&out_rel),
+        ) else {
+            continue;
+        };
+        let (Ok(in_bytes), Ok(out_bytes)) = (
+            std::fs::read(prob_dir.join(in_clean)),
+            std::fs::read(prob_dir.join(out_clean)),
+        ) else {
+            continue;
+        };
+        if in_bytes.len() > 4096 || out_bytes.len() > 4096 {
+            continue;
+        }
+        let inp = String::from_utf8_lossy(&in_bytes).to_string();
+        let out = String::from_utf8_lossy(&out_bytes).to_string();
+        if seen.insert((inp.clone(), out.clone())) {
+            out_samples.push(ProblemSampleDto {
+                input: inp,
+                output: out,
+            });
+            if out_samples.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out_samples
+}
+
+/// Resolves normalized runtime environment name from `TYYOJ_ENV` or `TYYOJ_ENVIRONMENT`.
+pub fn current_tyyoj_env() -> &'static str {
+    static ENV_VAL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let val = ENV_VAL.get_or_init(|| {
+        std::env::var("TYYOJ_ENV")
+            .or_else(|_| std::env::var("TYYOJ_ENVIRONMENT"))
+            .unwrap_or_else(|_| "development".to_string())
+            .trim()
+            .to_ascii_lowercase()
+    });
+    match val.as_str() {
+        "production" | "prod" => "production",
+        "test" | "testing" => "test",
+        _ => "development",
+    }
+}
+
+/// Public platform health check (`GET /api/health` and `GET /api/v2/health`)
+/// probing PostgreSQL, Redis, active online judge counts, and runtime environment.
+async fn health_check(State(pool): State<PgPool>) -> impl IntoResponse {
+    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&pool)
+        .await
+        .is_ok();
+    let redis_ok = crate::utils::redis_cache::ping_redis().await;
+    let online_judges: i64 = if db_ok {
+        sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM judge_judge WHERE online = TRUE AND is_blocked = FALSE",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let status = if db_ok && redis_ok {
+        "ok"
+    } else if db_ok {
+        "degraded"
+    } else {
+        "error"
+    };
+    let http_status = if db_ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    (
+        http_status,
+        Json(serde_json::json!({
+            "status": status,
+            "environment": current_tyyoj_env(),
+            "database": if db_ok { "up" } else { "down" },
+            "redis": if redis_ok { "up" } else { "down" },
+            "online_judges": online_judges,
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +448,7 @@ pub fn router(pool: PgPool) -> Router {
         .route("/users", get(list_users))
         .route("/rankings", get(list_users))
         .route("/user/{username}", get(get_user))
+        .route("/health", get(health_check))
         .route("/status", get(get_judge_status))
         .route("/problems", get(list_problems).post(create_problem))
         .route("/problem/{code}", get(get_problem).put(update_problem))
@@ -470,122 +665,157 @@ async fn list_users(
         Err(err) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
     };
 
-    let (_page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
+    let (page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
+    let fetch_limit = limit + 1;
+    let search_raw = params.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let search_pattern = search_raw.map(|s| format!("%{}%", escape_like_pattern(s)));
 
-    let search_pattern = params.search.map(|s| format!("%{}%", escape_like_pattern(s.trim())));
+    let cache_key = format!(
+        "{}{}:{}:{}:{}",
+        crate::utils::redis_cache::RANKS_CACHE_PREFIX,
+        sort.as_key(),
+        page,
+        limit,
+        crate::utils::redis_cache::sha256_hex(search_raw.unwrap_or(""))
+    );
+    if let Some(cached) = crate::utils::redis_cache::cache_get_json::<serde_json::Value>(&cache_key).await {
+        return Json(cached).into_response();
+    }
 
-    let rows = match sort {
-        UserSortOrder::PointsDesc => {
-            sqlx::query(
-                r#"
-                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
-                       COALESCE(p.avatar_url, '') AS avatar_url
-                FROM users u
-                LEFT JOIN profiles p ON u.id = p.user_id
-                WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
-                ORDER BY p.points DESC NULLS LAST, u.id ASC
-                LIMIT $2 OFFSET $3
-                "#,
-            )
-            .bind(search_pattern).bind(limit).bind(offset)
-            .fetch_all(&pool).await
-        }
-        UserSortOrder::PointsAsc => {
-            sqlx::query(
-                r#"
-                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
-                       COALESCE(p.avatar_url, '') AS avatar_url
-                FROM users u
-                LEFT JOIN profiles p ON u.id = p.user_id
-                WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
-                ORDER BY p.points ASC NULLS FIRST, u.id ASC
-                LIMIT $2 OFFSET $3
-                "#,
-            )
-            .bind(search_pattern).bind(limit).bind(offset)
-            .fetch_all(&pool).await
-        }
-        UserSortOrder::RatingDesc => {
-            sqlx::query(
-                r#"
-                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
-                       COALESCE(p.avatar_url, '') AS avatar_url
-                FROM users u
-                LEFT JOIN profiles p ON u.id = p.user_id
-                WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
-                ORDER BY p.rating DESC NULLS LAST, u.id ASC
-                LIMIT $2 OFFSET $3
-                "#,
-            )
-            .bind(search_pattern).bind(limit).bind(offset)
-            .fetch_all(&pool).await
-        }
-        UserSortOrder::RatingAsc => {
-            sqlx::query(
-                r#"
-                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
-                       COALESCE(p.avatar_url, '') AS avatar_url
-                FROM users u
-                LEFT JOIN profiles p ON u.id = p.user_id
-                WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
-                ORDER BY p.rating ASC NULLS FIRST, u.id ASC
-                LIMIT $2 OFFSET $3
-                "#,
-            )
-            .bind(search_pattern).bind(limit).bind(offset)
-            .fetch_all(&pool).await
-        }
-        UserSortOrder::UsernameAsc => {
-            sqlx::query(
-                r#"
-                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
-                       COALESCE(p.avatar_url, '') AS avatar_url
-                FROM users u
-                LEFT JOIN profiles p ON u.id = p.user_id
-                WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
-                ORDER BY u.username ASC
-                LIMIT $2 OFFSET $3
-                "#,
-            )
-            .bind(search_pattern).bind(limit).bind(offset)
-            .fetch_all(&pool).await
-        }
-        UserSortOrder::UsernameDesc => {
-            sqlx::query(
-                r#"
-                SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
-                       COALESCE(p.avatar_url, '') AS avatar_url
-                FROM users u
-                LEFT JOIN profiles p ON u.id = p.user_id
-                WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
-                ORDER BY u.username DESC
-                LIMIT $2 OFFSET $3
-                "#,
-            )
-            .bind(search_pattern).bind(limit).bind(offset)
-            .fetch_all(&pool).await
-        }
-    };
+    let pool_ref = &pool;
+    let search_ref = &search_pattern;
+    let payload_opt = crate::utils::redis_cache::coalesce_cached(&cache_key, || async move {
+        let rows = match sort {
+            UserSortOrder::PointsDesc => {
+                sqlx::query(
+                    r#"
+                    SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                           COALESCE(p.avatar_url, '') AS avatar_url
+                    FROM users u
+                    LEFT JOIN profiles p ON u.id = p.user_id
+                    WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
+                    ORDER BY p.points DESC NULLS LAST, u.id ASC
+                    LIMIT $2 OFFSET $3
+                    "#,
+                )
+                .bind(search_ref.as_deref()).bind(fetch_limit).bind(offset)
+                .fetch_all(pool_ref).await
+            }
+            UserSortOrder::PointsAsc => {
+                sqlx::query(
+                    r#"
+                    SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                           COALESCE(p.avatar_url, '') AS avatar_url
+                    FROM users u
+                    LEFT JOIN profiles p ON u.id = p.user_id
+                    WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
+                    ORDER BY p.points ASC NULLS FIRST, u.id ASC
+                    LIMIT $2 OFFSET $3
+                    "#,
+                )
+                .bind(search_ref.as_deref()).bind(fetch_limit).bind(offset)
+                .fetch_all(pool_ref).await
+            }
+            UserSortOrder::RatingDesc => {
+                sqlx::query(
+                    r#"
+                    SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                           COALESCE(p.avatar_url, '') AS avatar_url
+                    FROM users u
+                    LEFT JOIN profiles p ON u.id = p.user_id
+                    WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
+                    ORDER BY p.rating DESC NULLS LAST, u.id ASC
+                    LIMIT $2 OFFSET $3
+                    "#,
+                )
+                .bind(search_ref.as_deref()).bind(fetch_limit).bind(offset)
+                .fetch_all(pool_ref).await
+            }
+            UserSortOrder::RatingAsc => {
+                sqlx::query(
+                    r#"
+                    SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                           COALESCE(p.avatar_url, '') AS avatar_url
+                    FROM users u
+                    LEFT JOIN profiles p ON u.id = p.user_id
+                    WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
+                    ORDER BY p.rating ASC NULLS FIRST, u.id ASC
+                    LIMIT $2 OFFSET $3
+                    "#,
+                )
+                .bind(search_ref.as_deref()).bind(fetch_limit).bind(offset)
+                .fetch_all(pool_ref).await
+            }
+            UserSortOrder::UsernameAsc => {
+                sqlx::query(
+                    r#"
+                    SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                           COALESCE(p.avatar_url, '') AS avatar_url
+                    FROM users u
+                    LEFT JOIN profiles p ON u.id = p.user_id
+                    WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
+                    ORDER BY u.username ASC
+                    LIMIT $2 OFFSET $3
+                    "#,
+                )
+                .bind(search_ref.as_deref()).bind(fetch_limit).bind(offset)
+                .fetch_all(pool_ref).await
+            }
+            UserSortOrder::UsernameDesc => {
+                sqlx::query(
+                    r#"
+                    SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                           COALESCE(p.avatar_url, '') AS avatar_url
+                    FROM users u
+                    LEFT JOIN profiles p ON u.id = p.user_id
+                    WHERE ($1::text IS NULL OR u.username ILIKE $1 ESCAPE '\')
+                    ORDER BY u.username DESC
+                    LIMIT $2 OFFSET $3
+                    "#,
+                )
+                .bind(search_ref.as_deref()).bind(fetch_limit).bind(offset)
+                .fetch_all(pool_ref).await
+            }
+        };
 
-    match rows {
-        Ok(users) => {
-            let data: Vec<_> = users
-                .into_iter()
-                .map(|u| {
-                    serde_json::json!({
-                        "id": u.get::<i32, _>("id"),
-                        "username": u.get::<String, _>("username"),
-                        "display_rank": u.get::<Option<String>, _>("display_rank").unwrap_or_else(|| "user".into()),
-                        "points": u.get::<Option<f64>, _>("points").unwrap_or(0.0),
-                        "rating": u.get::<Option<i32>, _>("rating").unwrap_or(1500),
-                        "avatar_url": u.get::<Option<String>, _>("avatar_url").unwrap_or_default(),
-                        "is_staff": u.get::<bool, _>("is_staff"),
+        match rows {
+            Ok(mut users) => {
+                let has_next = (users.len() as i64) > limit;
+                users.truncate(limit as usize);
+                let data: Vec<_> = users
+                    .into_iter()
+                    .map(|u| {
+                        serde_json::json!({
+                            "id": u.get::<i32, _>("id"),
+                            "username": u.get::<String, _>("username"),
+                            "display_rank": u.get::<Option<String>, _>("display_rank").unwrap_or_else(|| "user".into()),
+                            "points": u.get::<Option<f64>, _>("points").unwrap_or(0.0),
+                            "rating": u.get::<Option<i32>, _>("rating").unwrap_or(1500),
+                            "avatar_url": u.get::<Option<String>, _>("avatar_url").unwrap_or_default(),
+                            "is_staff": u.get::<bool, _>("is_staff"),
+                        })
                     })
-                })
-                .collect();
-            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+                    .collect();
+                Some((
+                    serde_json::json!({
+                        "status": "success",
+                        "data": data,
+                        "page": page,
+                        "limit": limit,
+                        "has_next": has_next,
+                    }),
+                    15,
+                    5,
+                ))
+            }
+            Err(_) => None,
         }
-        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+    })
+    .await;
+
+    match payload_opt {
+        Some(body) => Json(body).into_response(),
+        None => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed to query rankings")
             .into_response(),
     }
 }
@@ -811,9 +1041,11 @@ async fn list_problems(
     };
     let sort_key = sort.as_key();
 
-    let (_page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
+    let (page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
+    let fetch_limit = limit + 1;
 
-    let search_pattern = params.search.map(|s| format!("%{}%", escape_like_pattern(s.trim())));
+    let search_clean = params.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let search_pattern = search_clean.map(|s| format!("%{}%", escape_like_pattern(s)));
     let filter_diff = params.difficulty.filter(|&d| (1..=5).contains(&d));
     let filter_type = params.problem_type.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
     let filter_group = params.problem_group.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
@@ -824,6 +1056,131 @@ async fn list_problems(
     }).unwrap_or(false);
 
     let user_id = auth.0.as_ref().map(|u| u.id).unwrap_or(-1);
+
+    if auth.0.is_none() {
+        let filter_sig = format!(
+            "{}|{}|{}|{}|{}",
+            search_clean.unwrap_or(""),
+            filter_diff.map(|d| d.to_string()).unwrap_or_default(),
+            filter_type.as_deref().unwrap_or(""),
+            filter_group.as_deref().unwrap_or(""),
+            filter_tag.as_deref().unwrap_or(""),
+        );
+        let cache_key = format!(
+            "{}{}:{}:{}:{}:{}",
+            crate::utils::redis_cache::PROBS_LIST_CACHE_PREFIX,
+            resolved_lang,
+            sort_key,
+            page,
+            limit,
+            crate::utils::redis_cache::sha256_hex(&filter_sig),
+        );
+        if let Some(hit) = crate::utils::redis_cache::cache_get_json::<serde_json::Value>(&cache_key).await {
+            return Json(hit).into_response();
+        }
+        let pool_ref = &pool;
+        let resolved_ref = &resolved_lang;
+        let sp_ref = &search_pattern;
+        let ft_ref = &filter_type;
+        let fg_ref = &filter_group;
+        let ftag_ref = &filter_tag;
+        if let Some(body) = crate::utils::redis_cache::coalesce_cached(&cache_key, || async move {
+            let rows = sqlx::query(
+                r#"
+                SELECT p.code,
+                       COALESCE(pt.name, p.name) AS name,
+                       p.points,
+                       p.time_limit,
+                       p.memory_limit,
+                       p.is_public,
+                       p.is_organization_private,
+                       p.difficulty,
+                       p.problem_group,
+                       p.problem_types,
+                       p.problem_tags,
+                       ARRAY(
+                           SELECT u2.username
+                           FROM problem_authors pa
+                           JOIN users u2 ON pa.user_id = u2.id
+                           WHERE pa.problem_id = p.id
+                           ORDER BY u2.username ASC
+                       ) AS authors
+                FROM problems p
+                LEFT JOIN judge_problemtranslation pt ON p.id = pt.problem_id AND pt.lang = $1
+                WHERE (p.is_public = TRUE AND p.is_organization_private = FALSE)
+                AND ($2::text IS NULL OR p.code ILIKE $2 ESCAPE '\' OR COALESCE(pt.name, p.name) ILIKE $2 ESCAPE '\')
+                AND ($3::smallint IS NULL OR p.difficulty = $3)
+                AND ($4::text IS NULL OR $4 = ANY(p.problem_types))
+                AND ($5::text IS NULL OR p.problem_group = $5)
+                AND ($6::text IS NULL OR $6 = ANY(p.problem_tags))
+                ORDER BY
+                    (CASE WHEN $7 = 'code_asc' THEN p.code END) ASC,
+                    (CASE WHEN $7 = 'code_desc' THEN p.code END) DESC,
+                    (CASE WHEN $7 = 'name_asc' THEN COALESCE(pt.name, p.name) END) ASC,
+                    (CASE WHEN $7 = 'name_desc' THEN COALESCE(pt.name, p.name) END) DESC,
+                    (CASE WHEN $7 = 'points_asc' THEN p.points END) ASC,
+                    (CASE WHEN $7 = 'points_desc' THEN p.points END) DESC,
+                    (CASE WHEN $7 = 'difficulty_asc' THEN p.difficulty END) ASC,
+                    (CASE WHEN $7 = 'difficulty_desc' THEN p.difficulty END) DESC,
+                    p.code ASC
+                LIMIT $8 OFFSET $9
+                "#,
+            )
+            .bind(resolved_ref)
+            .bind(sp_ref.as_deref())
+            .bind(filter_diff)
+            .bind(ft_ref.as_deref())
+            .bind(fg_ref.as_deref())
+            .bind(ftag_ref.as_deref())
+            .bind(sort_key)
+            .bind(fetch_limit)
+            .bind(offset)
+            .fetch_all(pool_ref)
+            .await;
+
+            match rows {
+                Ok(mut problems) => {
+                    let has_next = (problems.len() as i64) > limit;
+                    problems.truncate(limit as usize);
+                    let data: Vec<_> = problems
+                        .into_iter()
+                        .map(|p| {
+                            serde_json::json!({
+                                "code": p.get::<String, _>("code"),
+                                "name": p.get::<String, _>("name"),
+                                "points": p.get::<i32, _>("points"),
+                                "time_limit": p.get::<f64, _>("time_limit"),
+                                "memory_limit": p.get::<i32, _>("memory_limit"),
+                                "is_public": p.get::<bool, _>("is_public"),
+                                "is_organization_private": p.get::<bool, _>("is_organization_private"),
+                                "difficulty": p.get::<i16, _>("difficulty"),
+                                "problem_group": p.get::<String, _>("problem_group"),
+                                "problem_types": p.get::<Vec<String>, _>("problem_types"),
+                                "problem_tags": p.get::<Vec<String>, _>("problem_tags"),
+                                "authors": p.get::<Vec<String>, _>("authors"),
+                            })
+                        })
+                        .collect();
+                    Some((
+                        serde_json::json!({
+                            "status": "success",
+                            "data": data,
+                            "page": page,
+                            "limit": limit,
+                            "has_next": has_next,
+                        }),
+                        30,
+                        10,
+                    ))
+                }
+                Err(_) => None,
+            }
+        })
+        .await
+        {
+            return Json(body).into_response();
+        }
+    }
 
     let rows = sqlx::query(
         r#"
@@ -885,13 +1242,15 @@ async fn list_problems(
     .bind(filter_group)
     .bind(filter_tag)
     .bind(sort_key)
-    .bind(limit)
+    .bind(fetch_limit)
     .bind(offset)
     .fetch_all(&pool)
     .await;
 
     match rows {
-        Ok(problems) => {
+        Ok(mut problems) => {
+            let has_next = (problems.len() as i64) > limit;
+            problems.truncate(limit as usize);
             let data: Vec<_> = problems
                 .into_iter()
                 .map(|p| {
@@ -911,9 +1270,193 @@ async fn list_problems(
                     })
                 })
                 .collect();
-            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+            Json(serde_json::json!({
+                "status": "success",
+                "data": data,
+                "page": page,
+                "limit": limit,
+                "has_next": has_next,
+            }))
+            .into_response()
         }
         Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProblemDetailDto {
+    id: i32,
+    code: String,
+    name: String,
+    description: String,
+    input_format: String,
+    output_format: String,
+    constraints: String,
+    notes: String,
+    editorial: String,
+    points: i32,
+    time_limit: f64,
+    memory_limit: i32,
+    is_public: bool,
+    difficulty: i16,
+    is_manually_managed: bool,
+    publish_date: chrono::DateTime<chrono::Utc>,
+    is_organization_private: bool,
+    organization_id: Option<i64>,
+    organization_name: Option<String>,
+    submission_source_visibility: String,
+    testcase_visibility: String,
+    testcase_result_visibility: String,
+    allow_view_feedback: bool,
+    allow_full_markdown: bool,
+    pdf_url: String,
+    source: String,
+    license: String,
+    partial_points: bool,
+    short_circuit: bool,
+    problem_group: String,
+    problem_types: Vec<String>,
+    problem_tags: Vec<String>,
+    allowed_languages: Vec<String>,
+    authors: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    curators: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    testers: Option<Vec<String>>,
+    can_edit: bool,
+    lang: String,
+    available_languages: Vec<String>,
+    translations: serde_json::Map<String, serde_json::Value>,
+    samples: Vec<ProblemSampleDto>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedPublicProblem {
+    problem_id: i32,
+    author_id: Option<i32>,
+    dto: ProblemDetailDto,
+}
+
+async fn build_problem_detail_dto(
+    pool: &PgPool,
+    p: &sqlx::postgres::PgRow,
+    resolved_lang: &str,
+    can_edit: bool,
+) -> ProblemDetailDto {
+    let prob_id: i32 = p.get("id");
+    let prob_code: String = p.get("code");
+    let is_public: bool = p.get("is_public");
+    let is_org_private: bool = p.get("is_organization_private");
+    let organization_id: Option<i64> = p.get("organization_id");
+    let tc_vis: String = p.get("testcase_visibility");
+
+    let roles = fetch_problem_roles(pool, prob_id).await;
+
+    let organization_name: Option<String> = if let Some(oid) = organization_id.and_then(|v| i32::try_from(v).ok()) {
+        sqlx::query_scalar("SELECT name FROM organizations WHERE id = $1")
+            .bind(oid)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let trans_rows = sqlx::query(
+        r#"
+        SELECT lang, name, description, input_format, output_format, constraints, notes, editorial
+        FROM judge_problemtranslation
+        WHERE problem_id = $1
+        "#,
+    )
+    .bind(prob_id)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let mut available_languages = Vec::new();
+    let mut translations_map = serde_json::Map::new();
+    let mut cur_trans: Option<serde_json::Value> = None;
+    let mut fallback_trans: Option<serde_json::Value> = None;
+
+    for tr in trans_rows {
+        let l: String = tr.get("lang");
+        available_languages.push(l.clone());
+        let t_val = serde_json::json!({
+            "name": tr.get::<String, _>("name"),
+            "description": tr.get::<String, _>("description"),
+            "input_format": tr.get::<String, _>("input_format"),
+            "output_format": tr.get::<String, _>("output_format"),
+            "constraints": tr.get::<String, _>("constraints"),
+            "notes": tr.get::<String, _>("notes"),
+            "editorial": tr.get::<String, _>("editorial"),
+        });
+        if l == resolved_lang {
+            cur_trans = Some(t_val.clone());
+        } else if fallback_trans.is_none() {
+            fallback_trans = Some(t_val.clone());
+        }
+        translations_map.insert(l, t_val);
+    }
+
+    if available_languages.is_empty() {
+        available_languages = vec!["vi".into(), "en".into()];
+    }
+
+    let active = cur_trans.or(fallback_trans);
+    let name = active.as_ref().and_then(|t| t.get("name")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| p.get::<String, _>("name"));
+    let description = active.as_ref().and_then(|t| t.get("description")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| p.get::<String, _>("description"));
+    let input_format = active.as_ref().and_then(|t| t.get("input_format")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let output_format = active.as_ref().and_then(|t| t.get("output_format")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let constraints = active.as_ref().and_then(|t| t.get("constraints")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let notes = active.as_ref().and_then(|t| t.get("notes")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let editorial = active.as_ref().and_then(|t| t.get("editorial")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+    let samples = load_problem_samples(pool, prob_id, &prob_code, &tc_vis).await;
+
+    ProblemDetailDto {
+        id: prob_id,
+        code: prob_code,
+        name,
+        description,
+        input_format,
+        output_format,
+        constraints,
+        notes,
+        editorial,
+        points: p.get::<i32, _>("points"),
+        time_limit: p.get::<f64, _>("time_limit"),
+        memory_limit: p.get::<i32, _>("memory_limit"),
+        is_public,
+        difficulty: p.get::<i16, _>("difficulty"),
+        is_manually_managed: p.get::<bool, _>("is_manually_managed"),
+        publish_date: p.get::<chrono::DateTime<chrono::Utc>, _>("publish_date"),
+        is_organization_private: is_org_private,
+        organization_id,
+        organization_name,
+        submission_source_visibility: p.get::<String, _>("submission_source_visibility"),
+        testcase_visibility: tc_vis,
+        testcase_result_visibility: p.get::<String, _>("testcase_result_visibility"),
+        allow_view_feedback: p.get::<bool, _>("allow_view_feedback"),
+        allow_full_markdown: p.get::<bool, _>("allow_full_markdown"),
+        pdf_url: p.get::<String, _>("pdf_url"),
+        source: p.get::<String, _>("source"),
+        license: p.get::<String, _>("license"),
+        partial_points: p.get::<bool, _>("partial_points"),
+        short_circuit: p.get::<bool, _>("short_circuit"),
+        problem_group: p.get::<String, _>("problem_group"),
+        problem_types: p.get::<Vec<String>, _>("problem_types"),
+        problem_tags: p.get::<Vec<String>, _>("problem_tags"),
+        allowed_languages: p.get::<Vec<String>, _>("allowed_languages"),
+        authors: roles.authors,
+        curators: if can_edit { Some(roles.curators) } else { None },
+        testers: if can_edit { Some(roles.testers) } else { None },
+        can_edit,
+        lang: resolved_lang.to_string(),
+        available_languages,
+        translations: translations_map,
+        samples,
     }
 }
 
@@ -925,6 +1468,70 @@ async fn get_problem(
     Query(params): Query<PaginationQuery>,
 ) -> impl IntoResponse {
     let resolved_lang = resolve_lang(params.lang.as_deref(), &auth, &headers);
+
+    if params.contest.is_none() {
+        let cache_key = format!(
+            "{}{}:{}",
+            crate::utils::redis_cache::PROB_CACHE_PREFIX,
+            code,
+            resolved_lang
+        );
+        let pool_ref = &pool;
+        let code_ref = &code;
+        let lang_ref = &resolved_lang;
+        if let Some(cached) = crate::utils::redis_cache::coalesce_cached::<CachedPublicProblem, _, _>(&cache_key, || async move {
+            let row = sqlx::query(
+                r#"
+                SELECT id, code, name, description, points, time_limit, memory_limit, is_public, author_id,
+                       difficulty, is_manually_managed, publish_date, is_organization_private,
+                       organization_id::bigint AS organization_id,
+                       submission_source_visibility, testcase_visibility, testcase_result_visibility,
+                       allow_view_feedback, allow_full_markdown, allow_source_access,
+                       pdf_url, source, license, partial_points, short_circuit,
+                       problem_group, problem_types, problem_tags, allowed_languages
+                FROM problems
+                WHERE code = $1
+                "#,
+            )
+            .bind(code_ref)
+            .fetch_optional(pool_ref)
+            .await
+            .ok()
+            .flatten()?;
+
+            let is_public: bool = row.get("is_public");
+            let is_org_private: bool = row.get("is_organization_private");
+            if !is_public || is_org_private {
+                return None;
+            }
+            let prob_id: i32 = row.get("id");
+            let author_id: Option<i32> = row.get("author_id");
+            let dto = build_problem_detail_dto(pool_ref, &row, lang_ref, false).await;
+            Some((
+                CachedPublicProblem {
+                    problem_id: prob_id,
+                    author_id,
+                    dto,
+                },
+                60,
+                15,
+            ))
+        })
+        .await
+        {
+            let needs_editor_view = match auth.0.as_ref() {
+                Some(u) => can_user_edit_problem(&pool, cached.problem_id, cached.author_id, u).await,
+                None => false,
+            };
+            if !needs_editor_view {
+                return Json(serde_json::json!({
+                    "status": "success",
+                    "data": cached.dto
+                }))
+                .into_response();
+            }
+        }
+    }
 
     let row = sqlx::query(
         r#"
@@ -998,159 +1605,7 @@ async fn get_problem(
                 None => false,
             };
 
-            let roles = fetch_problem_roles(&pool, prob_id).await;
-
-            // Fetch organization name if bound
-            let organization_name: Option<String> = if let Some(oid) = organization_id.and_then(|v| i32::try_from(v).ok()) {
-                sqlx::query_scalar("SELECT name FROM organizations WHERE id = $1")
-                    .bind(oid)
-                    .fetch_optional(&pool)
-                    .await
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-
-            // Fetch translations from judge_problemtranslation
-            let trans_rows = sqlx::query(
-                r#"
-                SELECT lang, name, description, input_format, output_format, constraints, notes, editorial
-                FROM judge_problemtranslation
-                WHERE problem_id = $1
-                "#,
-            )
-            .bind(prob_id)
-            .fetch_all(&pool)
-            .await
-            .unwrap_or_default();
-
-            let mut available_languages = Vec::new();
-            let mut translations_map = serde_json::Map::new();
-            let mut cur_trans: Option<serde_json::Value> = None;
-            let mut fallback_trans: Option<serde_json::Value> = None;
-
-            for tr in trans_rows {
-                let l: String = tr.get("lang");
-                available_languages.push(l.clone());
-                let t_val = serde_json::json!({
-                    "name": tr.get::<String, _>("name"),
-                    "description": tr.get::<String, _>("description"),
-                    "input_format": tr.get::<String, _>("input_format"),
-                    "output_format": tr.get::<String, _>("output_format"),
-                    "constraints": tr.get::<String, _>("constraints"),
-                    "notes": tr.get::<String, _>("notes"),
-                    "editorial": tr.get::<String, _>("editorial"),
-                });
-                if l == resolved_lang {
-                    cur_trans = Some(t_val.clone());
-                } else if fallback_trans.is_none() {
-                    fallback_trans = Some(t_val.clone());
-                }
-                translations_map.insert(l, t_val);
-            }
-
-            if available_languages.is_empty() {
-                available_languages = vec!["vi".into(), "en".into()];
-            }
-
-            let active = cur_trans.or(fallback_trans);
-            let name = active.as_ref().and_then(|t| t.get("name")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| p.get::<String, _>("name"));
-            let description = active.as_ref().and_then(|t| t.get("description")).and_then(|v| v.as_str()).map(String::from).unwrap_or_else(|| p.get::<String, _>("description"));
-            let input_format = active.as_ref().and_then(|t| t.get("input_format")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let output_format = active.as_ref().and_then(|t| t.get("output_format")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let constraints = active.as_ref().and_then(|t| t.get("constraints")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let notes = active.as_ref().and_then(|t| t.get("notes")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let editorial = active.as_ref().and_then(|t| t.get("editorial")).and_then(|v| v.as_str()).unwrap_or("").to_string();
-
-            #[derive(Serialize)]
-            struct ProblemDetailDto {
-                id: i32,
-                code: String,
-                name: String,
-                description: String,
-                input_format: String,
-                output_format: String,
-                constraints: String,
-                notes: String,
-                editorial: String,
-                points: i32,
-                time_limit: f64,
-                memory_limit: i32,
-                is_public: bool,
-                difficulty: i16,
-                is_manually_managed: bool,
-                publish_date: chrono::DateTime<chrono::Utc>,
-                is_organization_private: bool,
-                organization_id: Option<i64>,
-                organization_name: Option<String>,
-                submission_source_visibility: String,
-                testcase_visibility: String,
-                testcase_result_visibility: String,
-                allow_view_feedback: bool,
-                allow_full_markdown: bool,
-                pdf_url: String,
-                source: String,
-                license: String,
-                partial_points: bool,
-                short_circuit: bool,
-                problem_group: String,
-                problem_types: Vec<String>,
-                problem_tags: Vec<String>,
-                allowed_languages: Vec<String>,
-                authors: Vec<String>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                curators: Option<Vec<String>>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                testers: Option<Vec<String>>,
-                can_edit: bool,
-                lang: String,
-                available_languages: Vec<String>,
-                translations: serde_json::Map<String, serde_json::Value>,
-            }
-
-            let dto = ProblemDetailDto {
-                id: prob_id,
-                code: p.get::<String, _>("code"),
-                name,
-                description,
-                input_format,
-                output_format,
-                constraints,
-                notes,
-                editorial,
-                points: p.get::<i32, _>("points"),
-                time_limit: p.get::<f64, _>("time_limit"),
-                memory_limit: p.get::<i32, _>("memory_limit"),
-                is_public,
-                difficulty: p.get::<i16, _>("difficulty"),
-                is_manually_managed: p.get::<bool, _>("is_manually_managed"),
-                publish_date: p.get::<chrono::DateTime<chrono::Utc>, _>("publish_date"),
-                is_organization_private: is_org_private,
-                organization_id,
-                organization_name,
-                submission_source_visibility: p.get::<String, _>("submission_source_visibility"),
-                testcase_visibility: p.get::<String, _>("testcase_visibility"),
-                testcase_result_visibility: p.get::<String, _>("testcase_result_visibility"),
-                allow_view_feedback: p.get::<bool, _>("allow_view_feedback"),
-                allow_full_markdown: p.get::<bool, _>("allow_full_markdown"),
-                pdf_url: p.get::<String, _>("pdf_url"),
-                source: p.get::<String, _>("source"),
-                license: p.get::<String, _>("license"),
-                partial_points: p.get::<bool, _>("partial_points"),
-                short_circuit: p.get::<bool, _>("short_circuit"),
-                problem_group: p.get::<String, _>("problem_group"),
-                problem_types: p.get::<Vec<String>, _>("problem_types"),
-                problem_tags: p.get::<Vec<String>, _>("problem_tags"),
-                allowed_languages: p.get::<Vec<String>, _>("allowed_languages"),
-                authors: roles.authors,
-                curators: if can_edit { Some(roles.curators) } else { None },
-                testers: if can_edit { Some(roles.testers) } else { None },
-                can_edit,
-                lang: resolved_lang,
-                available_languages,
-                translations: translations_map,
-            };
+            let dto = build_problem_detail_dto(&pool, &p, &resolved_lang, can_edit).await;
 
             Json(serde_json::json!({
                 "status": "success",
@@ -1277,12 +1732,15 @@ async fn save_problem_translation(
     .await;
 
     match res {
-        Ok(_) => Json(serde_json::json!({
-            "status": "success",
-            "message": "Problem translation saved successfully",
-            "lang": lang_lower
-        }))
-        .into_response(),
+        Ok(_) => {
+            crate::utils::redis_cache::invalidate_problem_cache(&code).await;
+            Json(serde_json::json!({
+                "status": "success",
+                "message": "Problem translation saved successfully",
+                "lang": lang_lower
+            }))
+            .into_response()
+        }
         Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
     }
@@ -1335,6 +1793,8 @@ async fn delete_problem_translation(
         .bind(&lang_lower)
         .execute(&pool)
         .await;
+
+    crate::utils::redis_cache::invalidate_problem_cache(&code).await;
 
     Json(serde_json::json!({
         "status": "success",
@@ -1584,7 +2044,8 @@ async fn list_submissions(
         Err(err) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
     };
 
-    let (_page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
+    let (page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
+    let fetch_limit = limit + 1;
 
     let rows = match sort {
         SubmissionSortOrder::IdDesc => {
@@ -1603,7 +2064,7 @@ async fn list_submissions(
                 LIMIT $5 OFFSET $6
                 "#,
             )
-            .bind(params.problem).bind(params.user).bind(params.language).bind(params.verdict).bind(limit).bind(offset)
+            .bind(params.problem).bind(params.user).bind(params.language).bind(params.verdict).bind(fetch_limit).bind(offset)
             .fetch_all(&pool).await
         }
         SubmissionSortOrder::IdAsc => {
@@ -1622,7 +2083,7 @@ async fn list_submissions(
                 LIMIT $5 OFFSET $6
                 "#,
             )
-            .bind(params.problem).bind(params.user).bind(params.language).bind(params.verdict).bind(limit).bind(offset)
+            .bind(params.problem).bind(params.user).bind(params.language).bind(params.verdict).bind(fetch_limit).bind(offset)
             .fetch_all(&pool).await
         }
         SubmissionSortOrder::TimeDesc => {
@@ -1641,7 +2102,7 @@ async fn list_submissions(
                 LIMIT $5 OFFSET $6
                 "#,
             )
-            .bind(params.problem).bind(params.user).bind(params.language).bind(params.verdict).bind(limit).bind(offset)
+            .bind(params.problem).bind(params.user).bind(params.language).bind(params.verdict).bind(fetch_limit).bind(offset)
             .fetch_all(&pool).await
         }
         SubmissionSortOrder::MemoryDesc => {
@@ -1660,13 +2121,15 @@ async fn list_submissions(
                 LIMIT $5 OFFSET $6
                 "#,
             )
-            .bind(params.problem).bind(params.user).bind(params.language).bind(params.verdict).bind(limit).bind(offset)
+            .bind(params.problem).bind(params.user).bind(params.language).bind(params.verdict).bind(fetch_limit).bind(offset)
             .fetch_all(&pool).await
         }
     };
 
     match rows {
-        Ok(submissions) => {
+        Ok(mut submissions) => {
+            let has_next = (submissions.len() as i64) > limit;
+            submissions.truncate(limit as usize);
             let data: Vec<_> = submissions
                 .into_iter()
                 .map(|s| {
@@ -1684,7 +2147,14 @@ async fn list_submissions(
                     })
                 })
                 .collect();
-            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+            Json(serde_json::json!({
+                "status": "success",
+                "data": data,
+                "page": page,
+                "limit": limit,
+                "has_next": has_next,
+            }))
+            .into_response()
         }
         Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
             .into_response(),
@@ -1786,6 +2256,7 @@ async fn create_submission(
 
     // If submitting within a contest, resolve contest & enforce access/ban/window/limit policies
     let mut resolved_contest_id: Option<i32> = None;
+    let mut resolved_contest_key: Option<String> = None;
     let mut contest_pretest_only = false;
     let mut banned_judge_names: Vec<String> = Vec::new();
 
@@ -1799,7 +2270,7 @@ async fn create_submission(
         let crow = if let Some(cid) = payload.contest_id {
             sqlx::query(
                 r#"
-                SELECT id, start_time, end_time, time_limit_seconds, locked_after,
+                SELECT id, key, start_time, end_time, time_limit_seconds, locked_after,
                        is_public, is_private, is_private_users, is_organization_private,
                        organization_id::bigint AS organization_id, access_code, run_pretests_only
                 FROM contests
@@ -1813,7 +2284,7 @@ async fn create_submission(
             let ck = payload.contest_key.as_deref().unwrap_or("").trim().to_string();
             sqlx::query(
                 r#"
-                SELECT id, start_time, end_time, time_limit_seconds, locked_after,
+                SELECT id, key, start_time, end_time, time_limit_seconds, locked_after,
                        is_public, is_private, is_private_users, is_organization_private,
                        organization_id::bigint AS organization_id, access_code, run_pretests_only
                 FROM contests
@@ -2016,6 +2487,7 @@ async fn create_submission(
         .unwrap_or_default();
 
         resolved_contest_id = Some(cid);
+        resolved_contest_key = Some(c.get::<String, _>("key"));
     }
 
     let insert_res = sqlx::query(
@@ -2300,6 +2772,10 @@ async fn create_submission(
                     .bind(ping_sample_ms)
                     .execute(&pool)
                     .await;
+                    crate::utils::redis_cache::invalidate_rankings_cache().await;
+                    if let Some(ref ckey) = resolved_contest_key {
+                        crate::utils::redis_cache::invalidate_scoreboard_cache(ckey).await;
+                    }
                     crate::realtime::emit_submission_by_id(&pool, sub_id).await;
                 } else {
                     let _ = sqlx::query("UPDATE judge_judge SET load = 0.0 WHERE online = TRUE")

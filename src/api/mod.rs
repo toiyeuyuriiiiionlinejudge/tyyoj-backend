@@ -4,6 +4,7 @@
 pub mod admin_routes;
 pub mod auth_routes;
 pub mod avatars;
+pub mod cloudflared;
 pub mod contests;
 pub mod media;
 pub mod organizations;

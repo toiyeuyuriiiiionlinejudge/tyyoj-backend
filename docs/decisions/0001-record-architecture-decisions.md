@@ -4,39 +4,37 @@
 Accepted
 
 ## Context
-The legacy VNOI Online Judge / DMOJ platform consists of tightly coupled Django applications (`oj`), Python/Cython execution daemons (`judge-server`), raw WebSocket daemons (`wsevent`), and standalone doc repositories.
-To achieve sub-millisecond execution safety, modern modular developer ergonomics, independent scalability, and strict security sandboxing, we must partition the system into clean, decoupled repositories under `~/projects/tyyoj/` with clear responsibilities.
+The legacy competitive programming judge ecosystem coupled web UI, synchronous backend handlers, Python/Cython execution daemons, WebSocket brokers, and standalone docs tightly together.
+To achieve sub-millisecond execution safety, modern modular ergonomics, independent scalability, and strict sandboxing, we partition TYYOJ into cohesive, decoupled repositories under `~/projects/tyyoj/`.
 
 ## Decision
-We partition Toi Yêu Yuri Online Judge into 7 independent repositories:
+We partition Toi Yêu Yuri Online Judge across specialized repositories under `toiyeuyuriiiiionlinejudge`:
 
-1. `tyyoj-shared`:
-   - Responsibilities: Core domain entities, wire framing protocol (`!I` + zlib JSON), 14 standard verdicts, 6 contest scoring engines (TYYOJ, ICPC, IOI, Legacy IOI, AtCoder, ECOO), Elo/MMR rating math, error definitions.
-   - Boundaries: Zero IO dependencies; pure types and algorithms shared across backend and judge.
+1. `tyyoj` & `tyyoj-docs`:
+   - Master overview + offline bilingual (`vi`/`en`) Docsify portal served at `/docs/`.
 
-2. `tyyoj-backend`:
-   - Responsibilities: Rust Axum HTTP API (`/api/...`), PostgreSQL SQLx migrations, comprehensive auth (2-step registration, PBKDF2+Argon2 legacy support, TOTP, WebAuthn, OAuth, impersonation), 33-permission RBAC, TCP bridge server (`:9999`), RabbitMQ publisher, fixture seeder.
-   - Boundaries: All HTTP endpoints mounted strictly under `/api/...` behind Nginx.
+2. `tyyoj-shared`:
+   - Responsibilities: Core domain entities, wire framing protocol (`!I` + zlib JSON), 14 standard verdicts, 6 contest scoring engines, Elo/MMR rating math, SSRF scheme/host validators.
 
-3. `tyyoj-judge`:
-   - Responsibilities: Standalone Rust execution daemon, TCP bridge client to backend, Linux sandbox (`ptrace`, namespaces, cgroups v2, seccomp-bpf), 80+ language compilers/interpreters, custom checkers (`testlib.h`), interactive graders.
-   - Boundaries: No direct database access; communicates strictly via TCP Bridge.
+3. `tyyoj-backend`:
+   - Responsibilities: Rust Axum HTTP API (`/api/v2/...`), 17 idempotent PostgreSQL SQLx migrations, Argon2id/PBKDF2 auth, TOTP/WebAuthn 2FA, 33-permission RBAC + 4 admin tiers, TCP bridge (`:9999`), Redis-first single-flight caching/rate-limiting/locking, 1:1 WebP avatars, active script-injection rejection, Owner-only `cloudflared` Podman provisioning.
 
-4. `tyyoj-realtime`:
-   - Responsibilities: Socket.IO server serving `/socket.io/` behind Nginx, AMQP/Redis event consumer, authenticated room subscription multiplexing (`user:<id>`, `submission:<id>`, `contest:<key>`).
-   - Boundaries: Stateless horizontal scaling backed by Redis adapter.
+4. `tyyoj-judge`:
+   - Responsibilities: Standalone Rust execution daemon, TCP bridge client (`:9999`), Linux `ptrace`/`wait4` resource enforcement, custom checkers (`testlib.h`), interactive graders.
 
-5. `tyyoj-frontend`:
-   - Responsibilities: React 19 + TypeScript + Vite + Tailwind CSS SPA, 100% offline/local assets (zero CDN), local bundled `@fontsource/*`, `katex`, `lucide-react`, CodeMirror 6, `socket.io-client`, branded with local `/logo.webp`.
-   - Boundaries: 100% URL route and template parity with legacy upstream.
+5. `tyyoj-realtime`:
+   - Responsibilities: Socket.IO gateway (`/socket.io/`), Redis pub-sub adapter, authenticated room multiplexing & staff-only telemetry protection.
 
-6. `tyyoj-media`:
-   - Responsibilities: Camo image proxying (`/camo/`), Mathoid/KaTeX equation rendering, PDF statement/editorial generator.
+6. `tyyoj-frontend`:
+   - Responsibilities: React 19 + TypeScript + Vite + Tailwind CSS SPA, 100% offline/local assets (zero CDN), CodeMirror 6, KaTeX, Command Palette (`Ctrl+K`), WebP assets, bilingual `vi`/`en` UI.
 
-7. `tyyoj-infra`:
-   - Responsibilities: Nginx host port 80 routing, Podman compose orchestration, health checks, deployment automation (`deploy_dev_port80.sh`), and end-to-end verification test suite (`test_all.sh`).
+7. `tyyoj-media`:
+   - Responsibilities: SSRF-hardened HMAC Camo proxy (`/camo/`) and offline KaTeX SVG renderer with in-memory LRU + Redis caching.
+
+8. `tyyoj-infra`:
+   - Responsibilities: Nginx reverse proxy on **Port 7729**, rootless Podman Compose & systemd Quadlets, deployment automation (`deploy_port7729.sh`, `deploy_prod_podman.sh`), and production-isolated automated verification (`run_isolated_tests.sh`, `test_all.sh`).
 
 ## Consequences
-- Independent build, test, and release cycles per component.
-- Clear security isolation between untrusted sandbox judging and the API/database layer.
-- Zero external CDNs and unified port 80 routing eliminates CORS and asset latency.
+- Independent build, clippy, and test verification per component.
+- Clean security isolation between untrusted sandbox execution, `tyyoj-cloudflared`, and core DB services.
+- Unified Port 7729 ingress eliminates cross-origin latency and keeps test execution strictly isolated on `:17729` + `tyyoj_test`.

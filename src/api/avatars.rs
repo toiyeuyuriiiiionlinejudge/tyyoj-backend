@@ -364,7 +364,7 @@ pub async fn serve_avatar_file(Path(file): Path<String>) -> Response {
             header::CONTENT_DISPOSITION,
             format!("inline; filename=\"{}.webp\"", id),
         )
-        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .header(header::CACHE_CONTROL, "public, max-age=604800, immutable")
         .body(Body::from(bytes))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

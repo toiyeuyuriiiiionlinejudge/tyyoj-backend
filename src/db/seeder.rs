@@ -172,8 +172,12 @@ pub async fn seed_database(pool: &PgPool) -> Result<(), Box<dyn std::error::Erro
             let _ = sqlx::query(
                 r#"
                 INSERT INTO testcases (problem_id, order_num, input_data, output_data, points, is_pretest)
-                VALUES ($1, 1, '2 3', '5', 50, TRUE), ($1, 2, '100 200', '300', 50, FALSE)
-                ON CONFLICT (id) DO NOTHING
+                SELECT $1, v.order_num, v.input_data, v.output_data, v.points, v.is_pretest
+                FROM (VALUES
+                    (1, '2 3', '5', 50, TRUE),
+                    (2, '100 200', '300', 50, FALSE)
+                ) AS v(order_num, input_data, output_data, points, is_pretest)
+                WHERE NOT EXISTS (SELECT 1 FROM testcases WHERE problem_id = $1)
                 "#,
             )
             .bind(prob_id)
@@ -202,6 +206,21 @@ pub async fn seed_database(pool: &PgPool) -> Result<(), Box<dyn std::error::Erro
             .execute(pool)
             .await;
         } else if code == "fibonacci" {
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO testcases (problem_id, order_num, input_data, output_data, points, is_pretest)
+                SELECT $1, v.order_num, v.input_data, v.output_data, v.points, v.is_pretest
+                FROM (VALUES
+                    (1, '5', '5', 25, TRUE),
+                    (2, '10', '55', 75, FALSE)
+                ) AS v(order_num, input_data, output_data, points, is_pretest)
+                WHERE NOT EXISTS (SELECT 1 FROM testcases WHERE problem_id = $1)
+                "#,
+            )
+            .bind(prob_id)
+            .execute(pool)
+            .await;
+
             // Seed Problem Translations for fibonacci
             let _ = sqlx::query(
                 r#"

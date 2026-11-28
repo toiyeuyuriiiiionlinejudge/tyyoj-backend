@@ -274,6 +274,19 @@ pub fn router(pool: PgPool) -> Router {
         .route("/tickets/{id}/reply", post(reply_admin_ticket))
         .route("/ticket/{id}/close", post(close_admin_ticket))
         .route("/config", get(get_admin_config).put(update_admin_config))
+        .route(
+            "/cloudflared",
+            get(super::cloudflared::get_cloudflared_config)
+                .put(super::cloudflared::update_cloudflared_config),
+        )
+        .route(
+            "/cloudflared/restart",
+            post(super::cloudflared::restart_cloudflared),
+        )
+        .route(
+            "/cloudflared/logs",
+            get(super::cloudflared::get_cloudflared_logs),
+        )
         .with_state(pool)
 }
 
@@ -667,11 +680,14 @@ async fn delete_admin_problem(
         .await;
 
     match res {
-        Ok(r) if r.rows_affected() > 0 => Json(serde_json::json!({
-            "status": "success",
-            "message": format!("Problem {} deleted successfully", code)
-        }))
-        .into_response(),
+        Ok(r) if r.rows_affected() > 0 => {
+            crate::utils::redis_cache::invalidate_problem_cache(&code).await;
+            Json(serde_json::json!({
+                "status": "success",
+                "message": format!("Problem {} deleted successfully", code)
+            }))
+            .into_response()
+        }
         Ok(_) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Problem not found" })),

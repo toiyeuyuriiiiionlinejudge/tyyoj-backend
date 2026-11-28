@@ -1,24 +1,32 @@
 openapi: 3.0.3
 info:
   title: Toi Yêu Yuri Online Judge (TYYOJ) API
-  version: 0.1.0
-  description: Official REST API for TYYOJ online judge platform.
+  version: 0.2.0
+  description: Official REST API v2 for TYYOJ online judge platform.
 servers:
-  - url: http://localhost:80/api
-    description: Dev Port 80 Localhost
+  - url: http://localhost:7729/api
+    description: Local Nginx Ingress Port 7729
+  - url: http://127.0.0.1:17729/api
+    description: Isolated Test Harness Port 17729
 paths:
+  /health:
+    get:
+      summary: Service health, database, Redis, online judges & runtime environment
+      responses:
+        '200':
+          description: Healthy service telemetry
   /v2/users:
     get:
-      summary: List users
+      summary: List users (paginated with has_next)
       responses:
         '200':
-          description: A list of users
+          description: A paginated list of users
   /v2/problems:
     get:
-      summary: List problems
+      summary: List problems (cached, paginated)
       responses:
         '200':
-          description: A list of problems
+          description: A paginated list of problems
   /v2/contests:
     get:
       summary: List contests
@@ -31,3 +39,9 @@ paths:
       responses:
         '200':
           description: A list of submissions
+  /v2/admin/cloudflared:
+    get:
+      summary: Owner-only Cloudflare Tunnel configuration & container runtime status
+      responses:
+        '200':
+          description: Sanitized config and generated config.yml preview

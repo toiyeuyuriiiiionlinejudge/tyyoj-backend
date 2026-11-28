@@ -26,8 +26,13 @@ pub const MAX_UPLOAD_TOTAL_BYTES: i64 = 256 * 1024 * 1024; // 256 MB
 pub const MAX_CONCURRENT_SESSIONS_PER_USER: i64 = 5;
 
 fn upload_staging_dir(upload_id: Uuid) -> PathBuf {
+    let base = std::env::var("TYYOJ_UPLOAD_TMP_DIR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/tmp/tyyoj_uploads".to_string());
     let id_str = upload_id.to_string();
-    PathBuf::from("/tmp/tyyoj_uploads").join(id_str)
+    PathBuf::from(base).join(id_str)
 }
 
 fn staging_chunk_path(staging: &std::path::Path, chunk_index: i32) -> PathBuf {

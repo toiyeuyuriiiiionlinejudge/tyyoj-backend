@@ -800,6 +800,7 @@ pub async fn process_archive_and_checker_save(
     if let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
         dispatcher.notify_problem_updated(&prob.code);
     }
+    crate::utils::redis_cache::invalidate_problem_cache(&prob.code).await;
 
     match load_problem_data_response(pool, prob).await {
         Ok(json) => Json(json).into_response(),
@@ -1144,6 +1145,7 @@ pub async fn save_problem_data(
     if let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
         dispatcher.notify_problem_updated(&prob.code);
     }
+    crate::utils::redis_cache::invalidate_problem_cache(&prob.code).await;
 
     match load_problem_data_response(&pool, &prob).await {
         Ok(json) => Json(json).into_response(),

@@ -628,6 +628,7 @@ pub async fn create_full_problem(
                 Some(creator_id),
             )
             .await;
+            crate::utils::redis_cache::invalidate_problem_cache(&code).await;
             Ok((prob_id, code))
         }
         Err(e) => {
@@ -782,6 +783,7 @@ pub async fn update_full_problem(
                 None,
             )
             .await;
+            crate::utils::redis_cache::invalidate_problem_cache(code).await;
             Ok(prob_id)
         }
         Ok(None) => Err((StatusCode::NOT_FOUND, "The requested resource could not be found.")),

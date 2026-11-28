@@ -25,8 +25,8 @@ TYYOJ stands on the shoulders of giants and owes its architectural foundation, a
 
 ## 3. Real-Time & Networking
 - **Socket.IO**: Guillermo Rauch and Socket.IO contributors for real-time WebSocket / HTTP long-polling abstraction and room clustering.
-- **Nginx**: Igor Sysoev and Nginx Inc. for high-performance reverse proxy routing on port 80.
-- **RabbitMQ & Redis / Valkey**: AMQP message broker and in-memory cache/adapter infrastructure.
+- **Nginx**: Igor Sysoev and Nginx Inc. for high-performance reverse proxy routing on port 7729.
+- **Redis / Valkey**: High-speed in-memory cache, sliding-window limiter, and pub/sub adapter infrastructure.
 
 ## 4. Systems, Compilers & Rust Crates
 - **Rust Language Team**: Safe systems programming foundation.

@@ -1414,6 +1414,8 @@ async fn apply_rating_for_contest_id(
 
     tx.commit().await.map_err(|e| e.to_string())?;
 
+    crate::utils::redis_cache::invalidate_scoreboard_cache(contest_key).await;
+    crate::utils::redis_cache::invalidate_rankings_cache().await;
     crate::realtime::emit_scoreboard_update(contest_key);
     crate::realtime::emit_contest_update(Some(contest_key), "rated");
 
@@ -2551,6 +2553,72 @@ pub async fn spectate_contest(
     register_contest_impl(user, pool, key, inner).await
 }
 
+/// Builds the JSON scoreboard `data` object for a contest.
+async fn build_scoreboard_data_json(
+    pool: &PgPool,
+    key: &str,
+    contest_id: i32,
+    viewer_id: Option<i32>,
+    can_bypass: bool,
+    format_override: Option<&str>,
+) -> Result<serde_json::Value, sqlx::Error> {
+    let sb = compute_contest_scoreboard(pool, contest_id, viewer_id, can_bypass, format_override)
+        .await?;
+
+    let problems_meta: Vec<_> = sb
+        .problems
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "problem_id": p.problem_id,
+                "code": p.code,
+                "name": p.name,
+                "label": p.label,
+                "points": p.max_points,
+            })
+        })
+        .collect();
+
+    let standings_json: Vec<_> = sb
+        .standings
+        .into_iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            serde_json::json!({
+                "rank": idx + 1,
+                "user": s.username,
+                "username": s.username,
+                "avatar_url": s.avatar_url,
+                "org_short_name": s.org_short_name,
+                "total_points": s.total_points,
+                "total_score": s.total_points,
+                "points": s.total_points,
+                "solved_count": s.solved_count,
+                "penalty": s.penalty,
+                "rating_delta": s.rating_delta,
+                "is_virtual": s.is_virtual,
+                "is_disqualified": s.is_disqualified,
+                "is_official": s.is_official,
+                "problem_scores": s.cells,
+                "problem": s.primary_problem,
+                "verdict": s.primary_verdict,
+                "submitted_at": s.last_submitted_at,
+            })
+        })
+        .collect();
+
+    Ok(serde_json::json!({
+        "contest_key": key,
+        "format": sb.effective_format,
+        "format_name": sb.effective_format,
+        "points_precision": sb.points_precision,
+        "show_short_display": sb.show_short_display,
+        "is_currently_frozen": sb.is_currently_frozen,
+        "problems": problems_meta,
+        "standings": standings_json,
+    }))
+}
+
 /// `GET /api/v2/contest/{key}/scoreboard`
 pub async fn get_contest_scoreboard(
     OptionalAuthUser(auth_user): OptionalAuthUser,
@@ -2561,7 +2629,8 @@ pub async fn get_contest_scoreboard(
     let crow = sqlx::query(
         r#"
         SELECT id, end_time, is_public, is_private, is_private_users, is_organization_private,
-               organization_id::bigint AS organization_id, access_code, scoreboard_visibility, ranking_access_code
+               organization_id::bigint AS organization_id, access_code, scoreboard_visibility,
+               ranking_access_code, is_frozen, freeze_time, scoreboard_cache_duration
         FROM contests
         WHERE key = $1 AND deleted_at IS NULL
         "#,
@@ -2586,6 +2655,9 @@ pub async fn get_contest_scoreboard(
     let access_code: String = c.get("access_code");
     let sb_vis: String = c.get("scoreboard_visibility");
     let ranking_code: String = c.get("ranking_access_code");
+    let is_frozen_flag: bool = c.get("is_frozen");
+    let freeze_time: Option<DateTime<Utc>> = c.get("freeze_time");
+    let sb_cache_dur: i32 = c.get("scoreboard_cache_duration");
 
     if !can_user_view_contest(
         &pool,
@@ -2656,8 +2728,47 @@ pub async fn get_contest_scoreboard(
         }
     }
 
-    let sb = match compute_contest_scoreboard(
+    let now = Utc::now();
+    let is_currently_frozen = now < end_time
+        && (is_frozen_flag || freeze_time.map(|ft| now >= ft).unwrap_or(false));
+    let can_cache_shared = !is_currently_frozen || can_bypass || auth_user.is_none();
+
+    if can_cache_shared {
+        let fmt_key = params.format.as_deref().unwrap_or("default").trim();
+        let scope = if can_bypass { "bypass" } else { "std" };
+        let sb_cache_key = format!(
+            "{}{}:{}:{}",
+            crate::utils::redis_cache::SCOREBOARD_CACHE_PREFIX,
+            key,
+            fmt_key,
+            scope
+        );
+        let ttl_base = u64::try_from(sb_cache_dur).unwrap_or(0).max(5);
+        let pool_ref = &pool;
+        let key_ref = &key;
+        let fmt_opt = params.format.as_deref();
+        if let Some(cached_data) = crate::utils::redis_cache::coalesce_cached(&sb_cache_key, || async move {
+            match build_scoreboard_data_json(pool_ref, key_ref, cid, None, can_bypass, fmt_opt).await {
+                Ok(data) => Some((data, ttl_base, 5)),
+                Err(e) => {
+                    tracing::error!(error = %e, "Failed to compute cached contest scoreboard");
+                    None
+                }
+            }
+        })
+        .await
+        {
+            return Json(serde_json::json!({
+                "status": "success",
+                "data": cached_data
+            }))
+            .into_response();
+        }
+    }
+
+    match build_scoreboard_data_json(
         &pool,
+        &key,
         cid,
         auth_user.as_ref().map(|u| u.id),
         can_bypass,
@@ -2665,66 +2776,13 @@ pub async fn get_contest_scoreboard(
     )
     .await
     {
-        Ok(s) => s,
-        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-
-    let problems_meta: Vec<_> = sb
-        .problems
-        .iter()
-        .map(|p| {
-            serde_json::json!({
-                "problem_id": p.problem_id,
-                "code": p.code,
-                "name": p.name,
-                "label": p.label,
-                "points": p.max_points,
-            })
-        })
-        .collect();
-
-    let standings_json: Vec<_> = sb
-        .standings
-        .into_iter()
-        .enumerate()
-        .map(|(idx, s)| {
-            serde_json::json!({
-                "rank": idx + 1,
-                "user": s.username,
-                "username": s.username,
-                "avatar_url": s.avatar_url,
-                "org_short_name": s.org_short_name,
-                "total_points": s.total_points,
-                "total_score": s.total_points,
-                "points": s.total_points,
-                "solved_count": s.solved_count,
-                "penalty": s.penalty,
-                "rating_delta": s.rating_delta,
-                "is_virtual": s.is_virtual,
-                "is_disqualified": s.is_disqualified,
-                "is_official": s.is_official,
-                "problem_scores": s.cells,
-                "problem": s.primary_problem,
-                "verdict": s.primary_verdict,
-                "submitted_at": s.last_submitted_at,
-            })
-        })
-        .collect();
-
-    Json(serde_json::json!({
-        "status": "success",
-        "data": {
-            "contest_key": key,
-            "format": sb.effective_format,
-            "format_name": sb.effective_format,
-            "points_precision": sb.points_precision,
-            "show_short_display": sb.show_short_display,
-            "is_currently_frozen": sb.is_currently_frozen,
-            "problems": problems_meta,
-            "standings": standings_json,
-        }
-    }))
-    .into_response()
+        Ok(data) => Json(serde_json::json!({
+            "status": "success",
+            "data": data
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 /// `GET /api/v2/contest/{key}/statistics`: Per-problem AC counts, verdicts, and languages.

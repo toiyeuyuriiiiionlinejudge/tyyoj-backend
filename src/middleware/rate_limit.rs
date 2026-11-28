@@ -8,11 +8,11 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use redis::aio::MultiplexedConnection;
+use crate::utils::redis_cache::{get_redis_conn, invalidate_redis_conn};
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const RATE_LIMIT_LUA: &str = r#"
 local key = KEYS[1]
@@ -34,9 +34,6 @@ redis.call('ZADD', key, now, member)
 redis.call('PEXPIRE', key, window)
 return {1, limit - count - 1, window}
 "#;
-
-static REDIS_CONN: LazyLock<tokio::sync::Mutex<Option<MultiplexedConnection>>> =
-    LazyLock::new(|| tokio::sync::Mutex::new(None));
 
 static MEMORY_WINDOWS: LazyLock<Mutex<HashMap<String, Vec<u128>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -64,30 +61,6 @@ enum PolicyKind {
     Upload,
     ApiGeneral,
     None,
-}
-
-fn redis_url() -> String {
-    std::env::var("TYYOJ_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string())
-}
-
-async fn get_redis_conn() -> Option<MultiplexedConnection> {
-    let mut guard = REDIS_CONN.lock().await;
-    if let Some(ref conn) = *guard {
-        return Some(conn.clone());
-    }
-    let client = redis::Client::open(redis_url()).ok()?;
-    match tokio::time::timeout(Duration::from_millis(500), client.get_multiplexed_async_connection()).await {
-        Ok(Ok(conn)) => {
-            *guard = Some(conn.clone());
-            Some(conn)
-        }
-        _ => None,
-    }
-}
-
-async fn invalidate_redis_conn() {
-    let mut guard = REDIS_CONN.lock().await;
-    *guard = None;
 }
 
 pub async fn check_rate_limit_window(key: &str, limit: u64, window_secs: u64) -> RateLimitDecision {

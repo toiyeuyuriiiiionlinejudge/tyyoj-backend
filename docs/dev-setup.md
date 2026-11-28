@@ -2,16 +2,22 @@
 
 ## Prerequisites
 - Debian 13 (Trixie) or Linux x86_64
-- Rust 1.100.0 (`rustup default stable`)
-- Node.js 26.13.1 LTS & npm
-- Podman & podman-compose
-- PostgreSQL client (`psql`) & `libpq-dev`
-- Port 80 binding permission (`net.ipv4.ip_unprivileged_port_start=80`)
+- Rust toolchain (`rustup default stable`)
+- Node.js 26 LTS & npm
+- Podman & `podman-compose`
+- PostgreSQL 17 client (`psql`), `libpq-dev`, and Redis 7.4 (`redis-cli`)
 
-## Quickstart Deployment
-Run the unified dev deployment script from `tyyoj-infra`:
+## Quickstart Deployment (Port 7729)
+Run the unified deployment script from `tyyoj-infra`:
 ```bash
 cd ~/projects/tyyoj/tyyoj-infra
-./scripts/deploy_dev_port80.sh
+./scripts/deploy_port7729.sh
 ```
-Verify the live platform at `http://localhost:80/`.
+Verify the live platform at `http://localhost:7729/` and docs at `http://localhost:7729/docs/`.
+
+## Production-Isolated Verification Tests
+```bash
+cd ~/projects/tyyoj/tyyoj-infra
+./scripts/test_all.sh
+```
+All automated test suites run strictly inside `run_isolated_tests.sh` (`tyyoj_test` database, Redis DB `1`, port `17729`) and abort automatically if production variables or databases are targeted.

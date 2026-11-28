@@ -145,6 +145,9 @@ pub struct RequireStaff(pub AuthUser);
 
 pub struct RequireSuperuser(pub AuthUser);
 
+/// Extractor requiring the authenticated user to hold `admin_tier == "owner"`.
+pub struct RequireOwner(pub AuthUser);
+
 pub struct RequireActiveUser(pub AuthUser);
 
 // Helper function to extract user from parts and pool
@@ -313,6 +316,27 @@ where
             Ok(RequireSuperuser(user))
         } else {
             Err(crate::error::sanitized_error(StatusCode::FORBIDDEN, "Non-superuser user denied superuser access").into_response())
+        }
+    }
+}
+
+impl<S> FromRequestParts<S> for RequireOwner
+where
+    S: Send + Sync,
+    PgPool: axum::extract::FromRef<S>,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let user = AuthUser::from_request_parts(parts, state).await?;
+        if user.is_owner() {
+            Ok(RequireOwner(user))
+        } else {
+            Err(crate::error::sanitized_error(
+                StatusCode::FORBIDDEN,
+                "Non-owner user denied owner-only access",
+            )
+            .into_response())
         }
     }
 }
