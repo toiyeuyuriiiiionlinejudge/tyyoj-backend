@@ -1359,7 +1359,6 @@ fn can_manage_judge(user: &AuthUser, perm: &str) -> bool {
     user.is_superuser
         || matches!(user.admin_tier.as_str(), "owner" | "super_admin")
         || user.has_perm(perm)
-        || user.has_perm("change_judge")
 }
 
 fn validate_judge_name(raw: &str) -> Result<String, &'static str> {

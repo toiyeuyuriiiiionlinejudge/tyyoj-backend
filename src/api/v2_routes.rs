@@ -2331,9 +2331,10 @@ async fn create_submission(
 async fn get_submission(State(pool): State<PgPool>, Path(id): Path<i32>) -> impl IntoResponse {
     let row = sqlx::query(
         r#"
-        SELECT s.id, u.username, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
+        SELECT s.id, u.username, COALESCE(pr.avatar_url, '') AS avatar_url, p.code as problem_code, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
         FROM submissions s
         JOIN users u ON s.user_id = u.id
+        LEFT JOIN profiles pr ON pr.user_id = u.id
         JOIN problems p ON s.problem_id = p.id
         WHERE s.id = $1
         "#,
@@ -2377,6 +2378,7 @@ async fn get_submission(State(pool): State<PgPool>, Path(id): Path<i32>) -> impl
                 "data": {
                     "id": s.get::<i32, _>("id"),
                     "username": s.get::<String, _>("username"),
+                    "avatar_url": s.get::<String, _>("avatar_url"),
                     "problem": s.get::<String, _>("problem_code"),
                     "language": s.get::<String, _>("language"),
                     "verdict": s.get::<String, _>("verdict"),
@@ -2705,9 +2707,10 @@ async fn list_comments(State(pool): State<PgPool>, Query(params): Query<Paginati
 
     let rows = sqlx::query(
         r#"
-        SELECT c.id, u.username, c.body, c.score, c.is_locked, c.created_at, p.code as problem_code
+        SELECT c.id, u.username, COALESCE(pr.avatar_url, '') AS avatar_url, c.body, c.score, c.is_locked, c.created_at, p.code as problem_code
         FROM comments c
         JOIN users u ON c.user_id = u.id
+        LEFT JOIN profiles pr ON pr.user_id = u.id
         LEFT JOIN problems p ON c.problem_id = p.id
         WHERE ($1::text IS NULL OR p.code = $1)
         ORDER BY c.id ASC
@@ -2728,6 +2731,7 @@ async fn list_comments(State(pool): State<PgPool>, Query(params): Query<Paginati
                     serde_json::json!({
                         "id": c.get::<i32, _>("id"),
                         "username": c.get::<String, _>("username"),
+                        "avatar_url": c.get::<String, _>("avatar_url"),
                         "body": c.get::<String, _>("body"),
                         "score": c.get::<i32, _>("score"),
                         "is_locked": c.get::<bool, _>("is_locked"),

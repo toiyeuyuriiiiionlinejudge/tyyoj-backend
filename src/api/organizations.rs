@@ -800,7 +800,11 @@ pub async fn join_organization(
     }
 
     // Closed organization without access code match -> create/update pending join request
-    let msg = payload.message.unwrap_or_default().trim().to_string();
+    let raw_msg = payload.message.unwrap_or_default();
+    let msg = match crate::utils::sanitize::reject_and_sanitize_rich(raw_msg.trim()) {
+        Ok(clean) => clean,
+        Err(err) => return axum::response::IntoResponse::into_response(err),
+    };
     let existing_req: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM organization_join_requests WHERE organization_id = $1 AND user_id = $2 AND status = 'pending' LIMIT 1",
     )
