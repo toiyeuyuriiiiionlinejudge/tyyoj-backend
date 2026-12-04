@@ -188,6 +188,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // Reset stale online markers left over from previous runs or baseline schema seed
+    let _ = sqlx::query("UPDATE judge_judge SET online = FALSE, load = 0.0 WHERE online = TRUE")
+        .execute(&pool)
+        .await;
+
     // Background expired chunk upload session cleanup every 5 minutes
     let cleanup_pool = pool.clone();
     tokio::spawn(async move {
@@ -222,7 +227,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let count = active_counts.entry(jname.to_string()).or_insert(0);
                         *count += 1;
                         let _ = sqlx::query(
-                            "UPDATE judge_judge SET online = TRUE, start_time = NOW(), load = 0.0 WHERE name = $1",
+                            r#"
+                            INSERT INTO judge_judge (name, auth_key, auth_key_prefix, is_blocked, online, start_time, load)
+                            VALUES ($1, '', 'env', FALSE, TRUE, NOW(), 0.0)
+                            ON CONFLICT (name) DO UPDATE SET online = TRUE, start_time = NOW(), load = 0.0
+                            "#,
                         )
                         .bind(jname)
                         .execute(&bridge_pool)
