@@ -1,0 +1,382 @@
+openapi: 3.0.3
+info:
+  title: Toi Yêu Yuri Online Judge (TYYOJ) API
+  version: 0.2.0
+  description: Official REST API v2 for TYYOJ online judge platform.
+servers:
+  - url: http://localhost:7729/api
+    description: Local Nginx Ingress Port 7729
+  - url: http://127.0.0.1:17729/api
+    description: Isolated Test Harness Port 17729
+paths:
+  /health:
+    get:
+      summary: Service health, database, Redis, online judges & runtime environment
+      responses:
+        '200':
+          description: Healthy service telemetry
+  /v2/users:
+    get:
+      summary: List users (paginated with has_next)
+      responses:
+        '200':
+          description: A paginated list of users
+  /v2/user/{username}:
+    get:
+      summary: Get user profile and solved-problem rating_brackets across 8 brackets
+      parameters:
+        - name: username
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: User profile including rating_brackets (<1000..2400+)
+  /v2/problems:
+    get:
+      summary: List problems (cached, paginated, filterable/sortable by difficulty_rating)
+      parameters:
+        - name: min_rating
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 4000
+        - name: max_rating
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 4000
+        - name: sort
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [rating_asc, rating_desc]
+      responses:
+        '200':
+          description: A paginated list of problems with numeric difficulty_rating (0..=4000)
+  /v2/contests:
+    get:
+      summary: List contests
+      responses:
+        '200':
+          description: A list of contests
+  /v2/submissions:
+    get:
+      summary: List submissions
+      responses:
+        '200':
+          description: A list of submissions
+  /v2/organization/{slug}:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      summary: Get organization detail with explicit server-computed caller capability flags (can_*, is_*)
+      responses:
+        '200':
+          description: Organization metadata plus caller capability booleans (all false for unauthenticated guests)
+  /v2/organization/{slug}/settings:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+    put:
+      summary: Update organization settings (org admin or RBAC edit_all_organization required)
+      responses:
+        '200':
+          description: Organization settings updated
+        '401':
+          description: Unauthenticated caller
+        '403':
+          description: Caller lacks organization management authorization
+  /v2/organization/{slug}/admins:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+    post:
+      summary: Promote an existing organization member to organization admin
+      responses:
+        '200':
+          description: Member promoted
+        '401':
+          description: Unauthenticated caller
+        '403':
+          description: Caller lacks organization management authorization
+  /v2/organization/{slug}/billing:
+    parameters:
+      - name: slug
+        in: path
+        required: true
+        schema:
+          type: string
+    get:
+      summary: Retrieve organization billing and quota usage (org admin or global org admin only)
+      responses:
+        '200':
+          description: Organization billing details
+        '401':
+          description: Unauthenticated caller
+        '403':
+          description: Forbidden for non-admin members and non-members
+  /v2/admin/users:
+    get:
+      summary: List users in paginated Admin User & Profile directory
+      parameters:
+        - name: page
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+        - name: per_page
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+        - name: q
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            type: string
+            enum: [all, active, inactive, banned, staff]
+        - name: tier
+          in: query
+          schema:
+            type: string
+            enum: [all, owner, super_admin, content_admin, curator, none]
+      responses:
+        '200':
+          description: Paginated admin user rows with group and permission metadata
+        '403':
+          description: Forbidden for non-staff or unpermitted actors
+    post:
+      summary: Create a new user account and profile
+      responses:
+        '201':
+          description: User account and profile created
+        '400':
+          description: Validation error (weak password, invalid IP CIDR allowlist, or unsafe script)
+        '403':
+          description: Forbidden (e.g., non-owner attempting to assign admin_tier = 'owner')
+  /v2/admin/users/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+    get:
+      summary: Retrieve full account, profile, group RBAC, 2FA, WebAuthn, and picker metadata
+      responses:
+        '200':
+          description: Full user/profile payload plus picker catalogs
+        '404':
+          description: User not found
+    put:
+      summary: Update user account, tier/quota, direct & group permissions, extended profile, moderation, and security
+      responses:
+        '200':
+          description: User account and profile updated (deactivation/ban revokes active tokens)
+        '400':
+          description: Validation error (invalid IP allowlist CIDR, script injection, or sole-owner demotion)
+        '403':
+          description: Forbidden for non-owners editing an owner account or assigning admin_tier = 'owner'
+    delete:
+      summary: Delete a non-owner, non-self user account
+      responses:
+        '200':
+          description: User account deleted and sessions revoked
+        '400':
+          description: Cannot delete own account
+        '403':
+          description: Owner accounts cannot be deleted via admin deletion endpoint
+  /v2/admin/users/{id}/password:
+    post:
+      summary: Administrative password reset with immediate session revocation
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Password updated via Argon2id and all active tokens revoked
+        '400':
+          description: Password failed policy check
+        '403':
+          description: Forbidden for non-owners targeting an owner
+  /v2/admin/users/{id}/reset-2fa:
+    post:
+      summary: Disable TOTP two-factor authentication for a user
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: TOTP 2FA reset and disabled
+        '403':
+          description: Forbidden for non-owners targeting another owner
+  /v2/admin/users/{id}/webauthn/{cred_id}:
+    delete:
+      summary: Revoke an enrolled WebAuthn security key
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+        - name: cred_id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: WebAuthn credential removed
+        '403':
+          description: Forbidden for non-owners targeting an owner
+  /v2/admin/users/{id}/avatar:
+    delete:
+      summary: Clear a user's uploaded avatar back to default
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Avatar cleared
+        '403':
+          description: Forbidden for non-owners targeting an owner
+  /v2/admin/groups:
+    get:
+      summary: List RBAC auth_groups alongside permission, organization, and contest pickers
+      responses:
+        '200':
+          description: RBAC groups and picker metadata
+    post:
+      summary: Create a new RBAC auth_group with initial permission IDs
+      responses:
+        '201':
+          description: Group created
+  /v2/admin/cloudflared:
+    get:
+      summary: Owner-only Cloudflare Tunnel configuration & container runtime status
+      description: >-
+        Requires `RequireOwner` (`admin_tier == 'owner'`). Returns sanitized
+        `cloudflared_config` settings (`has_token` / `has_credentials` instead
+        of raw secrets), generated `config.yml` preview, and live Podman
+        `runtime` telemetry (`network`, `networks`, `nginx_container`,
+        `resolution_mode`, `origin_url`, `origin_reachable`, `origin_status`).
+      responses:
+        '200':
+          description: >-
+            Sanitized config, generated config.yml preview, and Podman network
+            attachment / origin reachability status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, data]
+                properties:
+                  status:
+                    type: string
+                    example: success
+                  data:
+                    type: object
+                    required: [enabled, auth_mode, has_token, has_credentials, config_yml_preview, runtime]
+                    properties:
+                      enabled:
+                        type: boolean
+                      auth_mode:
+                        type: string
+                        enum: [token, credentials]
+                      has_token:
+                        type: boolean
+                      has_credentials:
+                        type: boolean
+                      tunnel_id:
+                        type: string
+                      config_yml_preview:
+                        type: string
+                      runtime:
+                        $ref: '#/components/schemas/CloudflaredRuntimeStatus'
+        '403':
+          description: Forbidden for non-owner accounts
+components:
+  schemas:
+    CloudflaredRuntimeStatus:
+      type: object
+      description: Live Podman container state, Nginx network attachment, and origin reachability telemetry for tyyoj-cloudflared.
+      required:
+        - container_exists
+        - running
+        - status
+        - uptime
+        - health
+        - origin_url
+        - origin_reachable
+      properties:
+        container_exists:
+          type: boolean
+        running:
+          type: boolean
+        status:
+          type: string
+        uptime:
+          type: string
+        health:
+          type: string
+        network:
+          type: string
+          nullable: true
+          description: Primary Podman network attached to tyyoj-cloudflared (or target network when stopped).
+        networks:
+          type: array
+          items:
+            type: string
+          description: All Podman networks currently attached to tyyoj-cloudflared.
+        nginx_container:
+          type: string
+          nullable: true
+          description: Active Nginx container matched via Podman inspection (omitted when Nginx runs on the host).
+        resolution_mode:
+          type: string
+          nullable: true
+          enum: [nginx_container_dns, nginx_container_bridge, host_gateway_fallback, env_override]
+          description: Network and host-gateway resolution strategy used for reaching http://tyyoj-nginx:7729.
+        origin_url:
+          type: string
+          description: Upstream health probe URL for the primary HTTP ingress rule (default http://tyyoj-nginx:7729/api/health).
+        origin_reachable:
+          type: boolean
+          description: Whether the upstream Nginx origin probe succeeded and network/--add-host wiring matches.
+        origin_status:
+          type: string
+          nullable: true
+          description: Diagnostic origin probe message, network mismatch hint, or missing --add-host warning.
+        last_error:
+          type: string
+          nullable: true
