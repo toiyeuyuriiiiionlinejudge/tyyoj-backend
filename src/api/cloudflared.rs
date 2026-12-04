@@ -2,7 +2,8 @@
 //! persistence, `config.yml` synthesis, and Podman container lifecycle control.
 
 use super::podman_util::{
-    podman_bin, resolve_cloudflared_network_target, CloudflaredNetworkTarget,
+    podman_bin, resolve_cloudflared_mount_source, resolve_cloudflared_network_target,
+    CloudflaredNetworkTarget,
 };
 use crate::error::{err_resp, AppJson};
 use crate::permissions::RequireOwner;
@@ -1132,7 +1133,8 @@ fn apply_podman_lifecycle(
     }
 
     let target = resolve_cloudflared_network_target();
-    let volume_spec = format!("{}:/etc/cloudflared:ro", dir.display());
+    let mount_source = resolve_cloudflared_mount_source(&bin, &dir);
+    let volume_spec = format!("{}:/etc/cloudflared:ro", mount_source);
 
     let mut args: Vec<String> = vec![
         "run".into(),
@@ -1140,6 +1142,8 @@ fn apply_podman_lifecycle(
         "--name".into(),
         cname.clone(),
         "--restart=unless-stopped".into(),
+        "--user".into(),
+        "0:0".into(),
         "--cap-drop=ALL".into(),
         "--security-opt=no-new-privileges".into(),
         "--read-only".into(),

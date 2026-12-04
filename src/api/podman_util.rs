@@ -71,7 +71,11 @@ fn is_custom_dns_network(net: &str) -> bool {
 }
 
 /// Resolves fallback Podman bridge network when no active `tyyoj-nginx` container network is found.
-fn resolve_fallback_podman_network(bin: &str, env_override: Option<&str>) -> String {
+fn resolve_fallback_podman_network(
+    bin: &str,
+    env_override: Option<&str>,
+    is_test_env: bool,
+) -> String {
     if let Some(trimmed) = env_override.map(str::trim).filter(|s| is_valid_podman_name(s)) {
         if !Command::new(bin)
             .args(["network", "exists", trimmed])
@@ -82,22 +86,27 @@ fn resolve_fallback_podman_network(bin: &str, env_override: Option<&str>) -> Str
         }
         return trimmed.to_string();
     }
-    for candidate in ["tyyoj-net-prod", "tyyoj-net", "tyyoj_net"] {
+    let (candidates, default_net): (&[&str], &str) = if is_test_env {
+        (&["tyyoj-net-test", "tyyoj_test_net"], "tyyoj-net-test")
+    } else {
+        (&["tyyoj-net-prod", "tyyoj-net", "tyyoj_net"], "tyyoj-net")
+    };
+    for candidate in candidates {
         if Command::new(bin)
             .args(["network", "exists", candidate])
             .status()
             .is_ok_and(|s| s.success())
         {
-            return candidate.to_string();
+            return (*candidate).to_string();
         }
     }
-    let _ = Command::new(bin).args(["network", "create", "tyyoj-net"]).status();
+    let _ = Command::new(bin).args(["network", "create", default_net]).status();
     if Command::new(bin)
-        .args(["network", "exists", "tyyoj-net"])
+        .args(["network", "exists", default_net])
         .status()
         .is_ok_and(|s| s.success())
     {
-        "tyyoj-net".to_string()
+        default_net.to_string()
     } else {
         "podman".to_string()
     }
@@ -122,7 +131,7 @@ pub fn select_nginx_container(
     }
 
     let preferred: &[&str] = if is_test_env {
-        &["tyyoj-nginx-test", "tyyoj-nginx", "tyyoj-nginx-prod"]
+        &["tyyoj-nginx-test"]
     } else {
         &["tyyoj-nginx", "tyyoj-nginx-prod"]
     };
@@ -141,7 +150,12 @@ pub fn select_nginx_container(
                 || lower.ends_with("_nginx_1")
                 || lower.ends_with("-nginx-1")
                 || lower.ends_with("_nginx-1");
-            matches_nginx && (is_test_env || !lower.contains("test"))
+            let env_matches = if is_test_env {
+                lower.contains("test") || lower.contains("probe")
+            } else {
+                !lower.contains("test") && !lower.contains("probe")
+            };
+            matches_nginx && env_matches
         })
         .map(|s| (*s).to_string())
 }
@@ -258,7 +272,7 @@ pub fn resolve_cloudflared_network_target() -> CloudflaredNetworkTarget {
         .map(|c| inspect_container_networks(&bin, c))
         .unwrap_or_default();
 
-    let fallback_bridge = resolve_fallback_podman_network(&bin, net_override.as_deref());
+    let fallback_bridge = resolve_fallback_podman_network(&bin, net_override.as_deref(), is_test_env);
     classify_cloudflared_network_from_nginx(
         nginx_container,
         &nginx_networks,
@@ -426,15 +440,22 @@ fn backend_container_candidates() -> Vec<String> {
     out
 }
 
-/// Inspects Podman container mounts and `podman volume ls` to resolve the active `problems_data` volume.
-pub fn select_problems_volume(volumes_stdout: &str, env_mode: &str) -> Option<String> {
+/// Shared Podman named-volume selector matching environment-isolated candidates.
+fn select_named_volume(
+    volumes_stdout: &str,
+    preferred_prod: &[&str],
+    preferred_dev: &[&str],
+    preferred_test: &[&str],
+    keyword: &str,
+    env_mode: &str,
+) -> Option<String> {
     let is_test = env_mode.eq_ignore_ascii_case("test");
     let preferred: &[&str] = if is_test {
-        &["problems_test_data", "tyyoj_problems_data", "problems_data"]
+        preferred_test
     } else if env_mode.eq_ignore_ascii_case("production") {
-        &["tyyoj_problems_data", "problems_data", "podman_problems_data"]
+        preferred_prod
     } else {
-        &["problems_data", "tyyoj_problems_data", "podman_problems_data"]
+        preferred_dev
     };
 
     let names: Vec<&str> = volumes_stdout
@@ -452,78 +473,151 @@ pub fn select_problems_volume(volumes_stdout: &str, env_mode: &str) -> Option<St
     names
         .iter()
         .find(|n| {
-            let matches_data =
-                n.contains("problems_data") || (is_test && n.contains("problems_test_data"));
-            matches_data && (is_test || !n.contains("test"))
+            let has_kw = n.contains(keyword);
+            if is_test {
+                has_kw && n.contains("test")
+            } else {
+                has_kw && !n.contains("test")
+            }
         })
         .map(|s| (*s).to_string())
 }
 
-fn detect_inspected_problems_volume(bin: &str) -> Option<String> {
+/// Inspects `podman volume ls` output to resolve the active `problems_data` volume.
+pub fn select_problems_volume(volumes_stdout: &str, env_mode: &str) -> Option<String> {
+    select_named_volume(
+        volumes_stdout,
+        &["tyyoj_problems_data", "problems_data", "podman_problems_data"],
+        &["problems_data", "tyyoj_problems_data", "podman_problems_data"],
+        &["problems_test_data", "tyyoj_problems_test_data"],
+        "problems",
+        env_mode,
+    )
+}
+
+/// Selects the persisted Cloudflared named volume from `podman volume ls` output.
+pub fn select_cloudflared_volume(volumes_stdout: &str, env_mode: &str) -> Option<String> {
+    select_named_volume(
+        volumes_stdout,
+        &["tyyoj_cloudflared_data", "cloudflared_data", "podman_cloudflared_data"],
+        &["cloudflared_data", "tyyoj_cloudflared_data", "podman_cloudflared_data"],
+        &["cloudflared_test_data", "tyyoj_cloudflared_test_data"],
+        "cloudflared",
+        env_mode,
+    )
+}
+
+/// Inspects the running backend container's mounts to resolve the host volume/bind source for `dest_path`.
+pub fn detect_inspected_mount_source(bin: &str, dest_path: &str) -> Option<String> {
     if !Path::new("/run/.containerenv").exists() {
         return None;
     }
+    let normalized_dest = dest_path.trim().trim_end_matches('/');
     for cname in backend_container_candidates() {
         let Ok(out) = Command::new(bin)
             .args([
                 "inspect",
                 &cname,
                 "--format",
-                "{{range .Mounts}}{{if eq .Destination \"/var/problems\"}}{{.Type}}|{{.Name}}|{{.Source}}{{end}}{{end}}",
+                "{{range .Mounts}}{{.Destination}}|{{.Type}}|{{.Name}}|{{.Source}}\n{{end}}",
             ])
             .output()
         else {
             continue;
         };
         if out.status.success() {
-            let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let mut parts = line.split('|');
-            let mount_type = parts.next().unwrap_or("");
-            let vol_name = parts.next().unwrap_or("").trim();
-            let bind_source = parts.next().unwrap_or("").trim();
-            if mount_type == "volume" && !vol_name.is_empty() {
-                return Some(vol_name.to_string());
-            }
-            if mount_type == "bind" && !bind_source.is_empty() {
-                return Some(bind_source.to_string());
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.trim().split('|');
+                let dest = parts.next().unwrap_or("").trim().trim_end_matches('/');
+                if dest != normalized_dest {
+                    continue;
+                }
+                let mount_type = parts.next().unwrap_or("");
+                let vol_name = parts.next().unwrap_or("").trim();
+                let bind_source = parts.next().unwrap_or("").trim();
+                if mount_type == "volume" && !vol_name.is_empty() {
+                    return Some(vol_name.to_string());
+                }
+                if mount_type == "bind" && !bind_source.is_empty() {
+                    return Some(bind_source.to_string());
+                }
             }
         }
     }
     None
 }
 
-fn resolve_existing_problems_volume(bin: &str) -> Option<String> {
-    if let Some(vol) = detect_inspected_problems_volume(bin) {
-        return Some(vol);
-    }
+fn list_podman_volumes(bin: &str) -> Option<String> {
     let out = Command::new(bin)
         .args(["volume", "ls", "--format", "{{.Name}}"])
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn resolve_existing_problems_volume(bin: &str) -> Option<String> {
+    let container_dest = std::env::var("TYYOJ_PROBLEMS_DIR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/var/problems".to_string());
+    if let Some(vol) = detect_inspected_mount_source(bin, &container_dest) {
+        return Some(vol);
     }
     let env_mode = std::env::var("TYYOJ_ENV").unwrap_or_default();
-    select_problems_volume(&String::from_utf8_lossy(&out.stdout), &env_mode)
+    if env_mode.eq_ignore_ascii_case("test") && !Path::new("/run/.containerenv").exists() {
+        return None;
+    }
+    list_podman_volumes(bin).and_then(|s| select_problems_volume(&s, &env_mode))
 }
 
 fn resolve_snippet_volume(bin: &str) -> String {
+    let env_mode = std::env::var("TYYOJ_ENV").unwrap_or_default();
+    if !Path::new("/run/.containerenv").exists()
+        && let Some(dir) = std::env::var("TYYOJ_PROBLEMS_DIR")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| {
+                !v.is_empty()
+                    && Path::new(v).is_dir()
+                    && (env_mode.eq_ignore_ascii_case("test") || !v.starts_with("/tmp/"))
+            })
+    {
+        return dir;
+    }
     resolve_existing_problems_volume(bin).unwrap_or_else(|| {
-        let env_mode = std::env::var("TYYOJ_ENV").unwrap_or_default();
-        if !Path::new("/run/.containerenv").exists() && !env_mode.eq_ignore_ascii_case("test")
-            && let Some(dir) = std::env::var("TYYOJ_PROBLEMS_DIR")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty() && !v.starts_with("/tmp/") && Path::new(v).is_dir())
-        {
-            return dir;
-        }
         if env_mode.trim().eq_ignore_ascii_case("production") {
             "tyyoj_problems_data".to_string()
+        } else if env_mode.trim().eq_ignore_ascii_case("test") {
+            "problems_test_data".to_string()
         } else {
             "problems_data".to_string()
         }
     })
+}
+
+/// Resolves the host volume name or directory passed to `podman run -v <src>:/etc/cloudflared:ro`.
+pub fn resolve_cloudflared_mount_source(bin: &str, configured_dir: &Path) -> String {
+    let dir_str = configured_dir.to_string_lossy();
+    if let Some(src) = detect_inspected_mount_source(bin, &dir_str) {
+        return src;
+    }
+    if Path::new("/run/.containerenv").exists() {
+        let env_mode = std::env::var("TYYOJ_ENV").unwrap_or_default();
+        if let Some(vol) = list_podman_volumes(bin).and_then(|s| select_cloudflared_volume(&s, &env_mode)) {
+            return vol;
+        }
+        return if env_mode.trim().eq_ignore_ascii_case("production") {
+            "tyyoj_cloudflared_data".to_string()
+        } else if env_mode.trim().eq_ignore_ascii_case("test") {
+            "cloudflared_test_data".to_string()
+        } else {
+            "cloudflared_data".to_string()
+        };
+    }
+    dir_str.to_string()
 }
 
 fn resolve_runtime_network_target(bin: &str) -> RuntimeNetworkTarget {
@@ -752,12 +846,20 @@ mod tests {
     }
 
     #[test]
-    fn test_select_problems_volume() {
-        let vols = "pg_data\ntyyoj_problems_data\nmedia_data\n";
+    fn test_select_problems_and_cloudflared_volumes() {
+        let vols = "pg_data\ntyyoj_problems_data\nmedia_data\ntyyoj_cloudflared_data\n";
         assert_eq!(
             select_problems_volume(vols, "production").as_deref(),
             Some("tyyoj_problems_data")
         );
+        // Test env must never fall back to production volume
+        assert_eq!(select_problems_volume(vols, "test"), None);
+        assert_eq!(
+            select_cloudflared_volume(vols, "production").as_deref(),
+            Some("tyyoj_cloudflared_data")
+        );
+        assert_eq!(select_cloudflared_volume(vols, "test"), None);
+
         let dev_vols = "podman_problems_data\nproblems_test_data\n";
         assert_eq!(
             select_problems_volume(dev_vols, "development").as_deref(),
@@ -799,6 +901,15 @@ mod tests {
         assert_eq!(
             select_nginx_container(with_canonical, None, true).as_deref(),
             Some("tyyoj-nginx-test")
+        );
+        // Test mode must never select production/live nginx containers
+        assert_eq!(
+            select_nginx_container("tyyoj-nginx\ntyyoj-nginx-prod\n", None, true),
+            None
+        );
+        assert_eq!(
+            select_nginx_container("tyyoj-nginx-prod\nprobe_tyyoj-nginx_42\n", None, true).as_deref(),
+            Some("probe_tyyoj-nginx_42")
         );
     }
 
