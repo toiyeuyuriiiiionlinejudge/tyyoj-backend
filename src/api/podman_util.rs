@@ -248,29 +248,29 @@ pub fn classify_cloudflared_network_from_nginx(
     }
 }
 
-/// Inspects active Nginx containers and resolves the Podman `--network` and `--add-host` strategy for `tyyoj-cloudflared`.
-pub fn resolve_cloudflared_network_target() -> CloudflaredNetworkTarget {
+/// Async socket-aware resolver for `tyyoj-cloudflared` network attachment.
+pub async fn resolve_cloudflared_network_target_async() -> CloudflaredNetworkTarget {
     let bin = podman_bin();
     let is_test_env = std::env::var("TYYOJ_ENV")
         .map(|v| v.trim().eq_ignore_ascii_case("test"))
         .unwrap_or(false);
     let nginx_override = std::env::var("TYYOJ_NGINX_CONTAINER").ok();
-    let net_override = std::env::var("TYYOJ_CLOUDFLARED_NETWORK").ok();
-
-    let ps_stdout = Command::new(&bin)
-        .args(["ps", "--format", "{{.Names}}"])
-        .output()
+    let net_override = std::env::var("CLOUDFLARED_NETWORK")
         .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("TYYOJ_CLOUDFLARED_NETWORK").ok());
 
+    let names = super::podman_socket::list_running_container_names(&bin).await;
+    let ps_stdout = names.join("\n");
     let nginx_container =
         select_nginx_container(&ps_stdout, nginx_override.as_deref(), is_test_env);
-    let nginx_networks = nginx_container
-        .as_deref()
-        .map(|c| inspect_container_networks(&bin, c))
-        .unwrap_or_default();
+    let nginx_networks = match nginx_container.as_deref() {
+        Some(cname) => match super::podman_socket::inspect_container(&bin, cname).await {
+            Ok(Some(insp)) => insp.networks,
+            _ => inspect_container_networks(&bin, cname),
+        },
+        None => Vec::new(),
+    };
 
     let fallback_bridge = resolve_fallback_podman_network(&bin, net_override.as_deref(), is_test_env);
     classify_cloudflared_network_from_nginx(

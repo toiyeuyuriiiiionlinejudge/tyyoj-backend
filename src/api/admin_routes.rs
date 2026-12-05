@@ -328,6 +328,11 @@ pub fn router(pool: PgPool) -> Router {
             "/cloudflared/logs",
             get(super::cloudflared::get_cloudflared_logs),
         )
+        // System Error Logs (strictly owner / super_admin)
+        .route("/logs", get(super::system_logs::list_admin_logs))
+        .route("/logs/prune", delete(super::system_logs::prune_admin_logs))
+        .route("/logs/{id}", get(super::system_logs::get_admin_log_detail))
+        .route("/logs/{id}/resolve", post(super::system_logs::resolve_admin_log))
         .with_state(pool)
 }
 
@@ -1800,8 +1805,13 @@ async fn provision_judge_container_handler(
         Ok(Some(r)) => r,
         Ok(None) => return crate::error::not_found("Judge not found"),
         Err(e) => {
-            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
-                .into_response()
+            return crate::error::AppError::internal(
+                "judge",
+                format!("Failed querying judge_judge id={}: {}", id, e),
+                Some("load_judge_for_provision"),
+                Some("Verify PostgreSQL connection and judge_judge schema."),
+            )
+            .into_response()
         }
     };
 
@@ -2615,13 +2625,14 @@ pub async fn rejudge(
             }))
             .into_response()
         }
-        Ok(_) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Submission not found" })),
+        Ok(_) => crate::error::not_found("Submission not found"),
+        Err(e) => crate::error::AppError::internal(
+            "submission",
+            format!("Failed queueing submission {} for rejudge: {}", id, e),
+            Some("queue_rejudge"),
+            Some("Check Redis streams and PostgreSQL submission tables."),
         )
-            .into_response(),
-        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
-            .into_response(),
+        .into_response(),
     }
 }
 
@@ -2786,13 +2797,14 @@ pub async fn abort(
             }))
             .into_response()
         }
-        Ok(_) => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": "Submission not found" })),
+        Ok(_) => crate::error::not_found("Submission not found"),
+        Err(e) => crate::error::AppError::internal(
+            "submission",
+            format!("Failed aborting submission {}: {}", id, e),
+            Some("abort_submission"),
+            Some("Check PostgreSQL submission row lock and status."),
         )
-            .into_response(),
-        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
-            .into_response(),
+        .into_response(),
     }
 }
 

@@ -263,11 +263,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Build Axum HTTP router with all endpoints mounted under /api + global sliding-window rate limiter
+    // Build Axum HTTP router with all endpoints mounted under /api + global rate limiter + error logging/shaping
     let app = api::create_api_router(pool.clone())
         .layer(axum::middleware::from_fn_with_state(
-            pool,
+            pool.clone(),
             middleware::rate_limit::rate_limit_middleware,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            pool,
+            middleware::error_logger::error_logger_middleware,
         ))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http());

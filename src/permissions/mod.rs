@@ -85,6 +85,11 @@ impl AuthUser {
         self.admin_tier == "owner"
     }
 
+    /// Returns `true` strictly for global privileged administrators (`owner`, `super_admin`, or `is_superuser`).
+    pub fn is_privileged_admin(&self) -> bool {
+        self.admin_tier == "owner" || self.admin_tier == "super_admin" || self.is_superuser
+    }
+
     pub fn can_access_media(&self) -> bool {
         matches!(
             self.admin_tier.as_str(),
@@ -161,6 +166,59 @@ pub struct RequireSuperuser(pub AuthUser);
 
 /// Extractor requiring the authenticated user to hold `admin_tier == "owner"`.
 pub struct RequireOwner(pub AuthUser);
+
+/// Extractor requiring `admin_tier` in `("owner", "super_admin")` or `is_superuser`.
+pub struct RequireGlobalAdmin(pub AuthUser);
+
+/// Verified lightweight caller identity resolved strictly from token + PostgreSQL lookup.
+#[derive(Debug, Clone)]
+pub struct VerifiedCallerSummary {
+    pub user_id: i32,
+    pub username: String,
+    pub is_privileged_admin: bool,
+}
+
+/// Resolves caller identity and privileged-admin status strictly from Bearer/Cookie token + PostgreSQL.
+/// Never reads client-supplied debug/role headers or query parameters.
+pub async fn resolve_caller_summary(
+    headers: &axum::http::HeaderMap,
+    pool: &PgPool,
+) -> Option<VerifiedCallerSummary> {
+    let token = extract_token_from_headers(headers)?;
+    if crate::utils::redis_cache::is_token_revoked(&token).await {
+        return None;
+    }
+    let row = sqlx::query(
+        r#"
+        SELECT u.id, u.username, u.is_superuser, u.is_active, u.is_banned,
+               COALESCE(u.admin_tier, 'none') AS admin_tier
+        FROM user_tokens ut
+        JOIN users u ON ut.user_id = u.id
+        WHERE ut.token = $1
+        "#,
+    )
+    .bind(&token)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()?;
+
+    let is_active: bool = row.get("is_active");
+    let is_banned: bool = row.get("is_banned");
+    if !is_active || is_banned {
+        return None;
+    }
+    let admin_tier: String = row.get("admin_tier");
+    let is_superuser: bool = row.get("is_superuser");
+    let is_privileged_admin =
+        admin_tier == "owner" || admin_tier == "super_admin" || is_superuser;
+
+    Some(VerifiedCallerSummary {
+        user_id: row.get("id"),
+        username: row.get("username"),
+        is_privileged_admin,
+    })
+}
 
 pub struct RequireActiveUser(pub AuthUser);
 
@@ -435,6 +493,27 @@ where
             Err(crate::error::sanitized_error(
                 StatusCode::FORBIDDEN,
                 "Non-owner user denied owner-only access",
+            )
+            .into_response())
+        }
+    }
+}
+
+impl<S> FromRequestParts<S> for RequireGlobalAdmin
+where
+    S: Send + Sync,
+    PgPool: axum::extract::FromRef<S>,
+{
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let user = AuthUser::from_request_parts(parts, state).await?;
+        if user.is_privileged_admin() {
+            Ok(RequireGlobalAdmin(user))
+        } else {
+            Err(crate::error::sanitized_error(
+                StatusCode::FORBIDDEN,
+                "Non-privileged user denied owner/super_admin access",
             )
             .into_response())
         }

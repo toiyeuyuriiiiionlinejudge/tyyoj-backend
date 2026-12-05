@@ -12,10 +12,12 @@ pub mod contests;
 pub mod ide_cloud;
 pub mod media;
 pub mod organizations;
+pub mod podman_socket;
 pub mod podman_util;
 pub mod polygon_routes;
 pub mod problem_data;
 pub mod problem_meta;
+pub mod system_logs;
 pub mod uploads;
 pub mod user_settings;
 pub mod v2_routes;
@@ -88,6 +90,14 @@ pub fn create_api_router(pool: PgPool) -> Router {
                 .delete(avatars::delete_avatar)
                 .layer(DefaultBodyLimit::max(9 * 1024 * 1024))
                 .with_state(pool.clone()),
+        )
+        .route(
+            "/api/v2/client-errors",
+            post(system_logs::record_client_error).with_state(pool.clone()),
+        )
+        .route(
+            "/api/client-errors",
+            post(system_logs::record_client_error).with_state(pool.clone()),
         )
         .nest("/api/v2/admin", admin_routes::router(pool.clone()))
         .nest("/api/admin", admin_routes::router(pool.clone()))

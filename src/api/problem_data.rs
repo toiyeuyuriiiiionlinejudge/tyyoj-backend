@@ -1,7 +1,7 @@
 //! Problem test-data administration handlers (ZIP inspection/extraction,
 //! `init.yml` synthesis, ordered testcases, custom checkers, and ZIP download).
 
-use crate::error::{deserialize_double_option, err_resp as sanitized_error};
+use crate::error::{deserialize_double_option, err_resp as sanitized_error, AppError, ErrorDiagnostics};
 use crate::permissions::AuthUser;
 use crate::problems::archive_parser::{
     build_zip_from_files, normalize_and_synthesize_yaml, parse_archive_structure, problem_dir_for,
@@ -671,7 +671,19 @@ pub async fn process_archive_and_checker_save(
         }
     };
     if let Err(e) = fs::create_dir_all(&dest_dir) {
-        return sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+        return AppError::with_diagnostics(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "problem",
+            "Failed preparing problem testdata storage directory.",
+            format!("fs::create_dir_all({}) failed: {}", dest_dir.display(), e),
+            ErrorDiagnostics {
+                step: Some("prepare_problem_dir".into()),
+                stderr: Some(e.to_string()),
+                hint: Some("Check volume permissions on TYYOJ_PROBLEMS_DIR (/var/problems).".into()),
+                ..Default::default()
+            },
+        )
+        .into_response();
     }
 
     let mut parsed_testcases: Option<Vec<ProblemTestcaseRow>> = None;
@@ -687,7 +699,18 @@ pub async fn process_archive_and_checker_save(
         let (files, _) = match safe_extract_zip(&prob.code, &bytes, &clean_name) {
             Ok(v) => v,
             Err(msg) => {
-                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response();
+                return AppError::with_diagnostics(
+                    StatusCode::BAD_REQUEST,
+                    "problem",
+                    msg.clone(),
+                    format!("safe_extract_zip({}) failed: {}", clean_name, msg),
+                    ErrorDiagnostics {
+                        step: Some("extract_problem_zip".into()),
+                        hint: Some("Ensure ZIP contains valid testcase pairs without path traversal or corrupted entries.".into()),
+                        ..Default::default()
+                    },
+                )
+                .into_response();
             }
         };
 
@@ -795,7 +818,19 @@ pub async fn process_archive_and_checker_save(
     };
 
     if let Err(e) = fs::write(dest_dir.join("init.yml"), &yaml) {
-        return sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+        return AppError::with_diagnostics(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "problem",
+            "Failed writing problem manifest (init.yml).",
+            format!("fs::write({}/init.yml) failed: {}", dest_dir.display(), e),
+            ErrorDiagnostics {
+                step: Some("write_init_yml".into()),
+                stderr: Some(e.to_string()),
+                hint: Some("Verify disk space and permissions on TYYOJ_PROBLEMS_DIR.".into()),
+                ..Default::default()
+            },
+        )
+        .into_response();
     }
 
     let mut tx = match pool.begin().await {
@@ -1161,7 +1196,19 @@ pub async fn save_problem_data(
         return sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
     if let Err(e) = fs::write(dest_dir.join("init.yml"), &yaml) {
-        return sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+        return AppError::with_diagnostics(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "problem",
+            "Failed writing problem manifest (init.yml).",
+            format!("fs::write({}/init.yml) failed: {}", dest_dir.display(), e),
+            ErrorDiagnostics {
+                step: Some("write_init_yml".into()),
+                stderr: Some(e.to_string()),
+                hint: Some("Verify disk space and permissions on TYYOJ_PROBLEMS_DIR.".into()),
+                ..Default::default()
+            },
+        )
+        .into_response();
     }
 
     let mut tx = match pool.begin().await {

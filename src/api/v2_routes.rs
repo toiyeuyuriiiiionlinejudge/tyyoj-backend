@@ -5707,7 +5707,7 @@ pub fn compute_job_case_total(testcases: &[tyyoj_shared::bridge::TestCaseJob]) -
 
 /// Recomputes a user's `profiles.points` (sum of best scaled scores on public problems)
 /// and `profiles.performance_points` (decayed harmonic weight `0.95^k`) after grading.
-pub async fn recalculate_user_points(pool: &PgPool, user_id: i32) {
+async fn recalculate_user_points_conn(conn: &mut sqlx::PgConnection, user_id: i32) {
     let rows = sqlx::query_scalar::<_, f64>(
         r#"
         SELECT MAX(LEAST(GREATEST(s.points, 0.0), p.points::double precision)) AS best_pts
@@ -5722,7 +5722,7 @@ pub async fn recalculate_user_points(pool: &PgPool, user_id: i32) {
         "#,
     )
     .bind(user_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     .unwrap_or_default();
 
@@ -5741,7 +5741,7 @@ pub async fn recalculate_user_points(pool: &PgPool, user_id: i32) {
     .bind(total_points)
     .bind(perf_points)
     .bind(user_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await;
 }
 
@@ -5878,22 +5878,25 @@ async fn persist_submission_internal_error(pool: &PgPool, sub_id: i32, err_msg: 
     let contest_key: Option<String> = meta.as_ref().and_then(|r| r.get("contest_key"));
     let msg = truncate_compile_error(err_msg);
 
-    let _ = sqlx::query(
-        r#"
-        UPDATE submissions
-        SET verdict = 'IE', points = 0.0, case_points = 0.0, passed_cases = 0,
-            max_points = $2, compile_error = $3
-        WHERE id = $1 AND verdict = 'QU'
-        "#,
-    )
-    .bind(sub_id)
-    .bind(prob_pts)
-    .bind(&msg)
-    .execute(pool)
-    .await;
+    if let Ok(mut tx) = pool.begin().await {
+        let _ = sqlx::query(
+            r#"
+            UPDATE submissions
+            SET verdict = 'IE', points = 0.0, case_points = 0.0, passed_cases = 0,
+                max_points = $2, compile_error = $3
+            WHERE id = $1 AND verdict = 'QU'
+            "#,
+        )
+        .bind(sub_id)
+        .bind(prob_pts)
+        .bind(&msg)
+        .execute(&mut *tx)
+        .await;
 
-    if let Some(uid) = user_id {
-        recalculate_user_points(pool, uid).await;
+        if let Some(uid) = user_id {
+            recalculate_user_points_conn(&mut tx, uid).await;
+        }
+        let _ = tx.commit().await;
     }
     if let Some(ref ckey) = contest_key {
         crate::utils::redis_cache::invalidate_scoreboard_cache(ckey).await;
@@ -6093,7 +6096,6 @@ async fn dispatch_and_persist_submission_inner(
                     crate::realtime::emit_submission_progress(&relay_pool, &live).await;
                 }
                 tyyoj_shared::bridge::BridgeMessage::GradingEnd {
-                    verdict,
                     points,
                     max_points,
                     case_total,
@@ -6104,8 +6106,8 @@ async fn dispatch_and_persist_submission_inner(
                     compile_error,
                     ..
                 } => {
-                    live.status = "done".to_string();
-                    live.result = crate::utils::redis_cache::map_db_verdict_to_result(&verdict);
+                    // Defer broadcasting terminal `status = "done"` until after the DB
+                    // transaction commits both testcase rows and recalculated user points.
                     let resolved_ct = if case_total > 0.0 {
                         case_total
                     } else if max_points > 0.0 {
@@ -6121,7 +6123,7 @@ async fn dispatch_and_persist_submission_inner(
                         live.case_total,
                         problem_points,
                         problem_partial,
-                        verdict == "AC",
+                        false,
                     );
                     live.time_ms = time_ms;
                     live.memory_kb = memory_kb;
@@ -6189,68 +6191,71 @@ async fn dispatch_and_persist_submission_inner(
                 compile_error: compile_err_db.clone(),
             };
 
-            let _ = sqlx::query(
-                r#"
-                UPDATE submissions
-                SET verdict = $1, points = $2, time_taken = $3, memory_taken = $4,
-                    total_cases = $5, passed_cases = $6, max_points = $7,
-                    case_points = $8, case_total = $9, compile_error = $10,
-                    judge_name = $11
-                WHERE id = $12
-                "#,
-            )
-            .bind(&res.verdict)
-            .bind(scaled_points)
-            .bind(final_time)
-            .bind(final_memory)
-            .bind(total_cases_db)
-            .bind(passed_cases_db)
-            .bind(problem_points)
-            .bind(raw_case_points)
-            .bind(final_case_total)
-            .bind(&compile_err_db)
-            .bind(&res.judge_name)
-            .bind(sub_id)
-            .execute(pool)
-            .await;
-
-            let _ = sqlx::query("DELETE FROM submission_testcases WHERE submission_id = $1")
-                .bind(sub_id)
-                .execute(pool)
-                .await;
-
-            for tc in res.testcases {
+            if let Ok(mut tx) = pool.begin().await {
                 let _ = sqlx::query(
                     r#"
-                    INSERT INTO submission_testcases (
-                        submission_id, testcase_id, case_number, batch_id, verdict,
-                        points, max_points, time_taken, memory_taken, stdout, stderr,
-                        checker_feedback, input_preview, expected_preview, output_preview
-                    )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                    UPDATE submissions
+                    SET verdict = $1, points = $2, time_taken = $3, memory_taken = $4,
+                        total_cases = $5, passed_cases = $6, max_points = $7,
+                        case_points = $8, case_total = $9, compile_error = $10,
+                        judge_name = $11
+                    WHERE id = $12
                     "#,
                 )
+                .bind(&res.verdict)
+                .bind(scaled_points)
+                .bind(final_time)
+                .bind(final_memory)
+                .bind(total_cases_db)
+                .bind(passed_cases_db)
+                .bind(problem_points)
+                .bind(raw_case_points)
+                .bind(final_case_total)
+                .bind(&compile_err_db)
+                .bind(&res.judge_name)
                 .bind(sub_id)
-                .bind(tc.testcase_id)
-                .bind(tc.case_number)
-                .bind(tc.batch_id)
-                .bind(&tc.verdict)
-                .bind(tc.points)
-                .bind(tc.max_points)
-                .bind(tc.time_taken_ms as f64 / 1000.0)
-                .bind(tc.memory_taken_kb as i32)
-                .bind(&tc.stdout)
-                .bind(&tc.stderr)
-                .bind(&tc.checker_feedback)
-                .bind(&tc.input_preview)
-                .bind(&tc.expected_preview)
-                .bind(&tc.output_preview)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await;
-            }
 
-            if let Some(uid) = sub_user_id {
-                recalculate_user_points(pool, uid).await;
+                let _ = sqlx::query("DELETE FROM submission_testcases WHERE submission_id = $1")
+                    .bind(sub_id)
+                    .execute(&mut *tx)
+                    .await;
+
+                for tc in res.testcases {
+                    let _ = sqlx::query(
+                        r#"
+                        INSERT INTO submission_testcases (
+                            submission_id, testcase_id, case_number, batch_id, verdict,
+                            points, max_points, time_taken, memory_taken, stdout, stderr,
+                            checker_feedback, input_preview, expected_preview, output_preview
+                        )
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                        "#,
+                    )
+                    .bind(sub_id)
+                    .bind(tc.testcase_id)
+                    .bind(tc.case_number)
+                    .bind(tc.batch_id)
+                    .bind(&tc.verdict)
+                    .bind(tc.points)
+                    .bind(tc.max_points)
+                    .bind(tc.time_taken_ms as f64 / 1000.0)
+                    .bind(tc.memory_taken_kb as i32)
+                    .bind(&tc.stdout)
+                    .bind(&tc.stderr)
+                    .bind(&tc.checker_feedback)
+                    .bind(&tc.input_preview)
+                    .bind(&tc.expected_preview)
+                    .bind(&tc.output_preview)
+                    .execute(&mut *tx)
+                    .await;
+                }
+
+                if let Some(uid) = sub_user_id {
+                    recalculate_user_points_conn(&mut tx, uid).await;
+                }
+                let _ = tx.commit().await;
             }
 
             let _ = sqlx::query(

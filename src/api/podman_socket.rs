@@ -1,0 +1,1130 @@
+//! Direct Podman Unix-socket HTTP/1.1 API client (Docker/Libpod compatible)
+//! with clean CLI fallback and structured failure diagnostics (`PodmanOpError`).
+
+use crate::error::{redact_secrets, ErrorDiagnostics};
+use axum::http::StatusCode;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::UnixStream;
+
+const MAX_SOCKET_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+const SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const SOCKET_OP_TIMEOUT: Duration = Duration::from_secs(15);
+const SOCKET_PULL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Structured diagnostic error captured at an exact Podman lifecycle step.
+#[derive(Debug, Clone)]
+pub struct PodmanOpError {
+    pub status: StatusCode,
+    pub step: String,
+    pub exit_code: Option<i64>,
+    pub stderr: String,
+    pub stdout: String,
+    pub admin_detail: String,
+    pub user_summary: String,
+    pub hint: String,
+}
+
+pub type PodmanOpResult<T> = Result<T, Box<PodmanOpError>>;
+
+impl PodmanOpError {
+    pub fn into_app_error(self, subsystem: &str) -> crate::error::AppError {
+        crate::error::AppError::with_diagnostics(
+            self.status,
+            subsystem,
+            self.user_summary,
+            self.admin_detail,
+            ErrorDiagnostics {
+                step: Some(self.step),
+                exit_code: self.exit_code,
+                stderr: if self.stderr.trim().is_empty() {
+                    None
+                } else {
+                    Some(redact_secrets(&self.stderr))
+                },
+                stdout: if self.stdout.trim().is_empty() {
+                    None
+                } else {
+                    Some(redact_secrets(&self.stdout))
+                },
+                hint: if self.hint.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.hint)
+                },
+                ..Default::default()
+            },
+        )
+    }
+}
+
+/// Container provisioning parameters sent to Podman socket API or CLI fallback.
+#[derive(Debug, Clone)]
+pub struct CloudflaredRunSpec {
+    pub container_name: String,
+    pub image: String,
+    pub network: String,
+    pub add_host: Option<String>,
+    pub volume_bind: String,
+    pub metrics_enabled: bool,
+    pub metrics_port: u16,
+    pub env_vars: Vec<String>,
+    pub cmd_args: Vec<String>,
+}
+
+/// Container status inspection snapshot returned cleanly from either socket or CLI.
+#[derive(Debug, Clone, Default)]
+pub struct InspectedContainer {
+    pub id: String,
+    pub status: String,
+    pub running: bool,
+    pub restart_count: i64,
+    pub started_at: String,
+    pub exit_code: Option<i64>,
+    pub health: String,
+    pub state_error: String,
+    pub networks: Vec<String>,
+    pub extra_hosts: Vec<String>,
+}
+
+/// Resolves the configured Podman Unix socket path if socket mode should be used.
+pub fn resolve_podman_socket_path() -> Option<PathBuf> {
+    if std::env::var("TYYOJ_PODMAN_FORCE_CLI")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+    {
+        return None;
+    }
+
+    // Respect explicit custom Podman CLI overrides (e.g., mock scripts in unit/e2e tests)
+    if let Ok(bin) = std::env::var("TYYOJ_PODMAN_BIN") {
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() && trimmed != "podman" && trimmed != "podman-remote" {
+            return None;
+        }
+    }
+
+    let in_container = Path::new("/run/.containerenv").exists();
+
+    for key in ["PODMAN_SOCKET_PATH", "CONTAINER_HOST", "TYYOJ_PODMAN_SOCK", "PODMAN_SOCK"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let normalized = trimmed.strip_prefix("unix://").unwrap_or(trimmed);
+            if !normalized.is_empty() && normalized.starts_with('/') {
+                let candidate = PathBuf::from(normalized);
+                if in_container || candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    let std_sock = PathBuf::from("/run/podman/podman.sock");
+    if std_sock.exists() {
+        return Some(std_sock);
+    }
+
+    if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            let user_sock = PathBuf::from(trimmed).join("podman/podman.sock");
+            if user_sock.exists() {
+                return Some(user_sock);
+            }
+        }
+    }
+
+    if in_container {
+        Some(std_sock)
+    } else {
+        None
+    }
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char);
+            }
+            _ => {
+                out.push_str(&format!("%{:02X}", b));
+            }
+        }
+    }
+    out
+}
+
+/// Decodes HTTP `Transfer-Encoding: chunked` framing safely.
+pub fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let rel_crlf = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "Malformed HTTP chunk header".to_string())?;
+        let size_line = String::from_utf8_lossy(&raw[pos..pos + rel_crlf]);
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_part, 16)
+            .map_err(|_| format!("Invalid HTTP chunk size '{}'", hex_part))?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len > raw.len() {
+            out.extend_from_slice(&raw[pos..]);
+            break;
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes Docker/Podman compat 8-byte multiplexed log frames (`[type,0,0,0,len_be,data...]`)
+/// with clean fallback to plain UTF-8 text when headers are absent.
+pub fn decode_docker_log_stream(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let looks_multiplexed = raw.len() >= 8
+        && matches!(raw[0], 1..=3)
+        && raw[1] == 0
+        && raw[2] == 0
+        && raw[3] == 0;
+    if !looks_multiplexed {
+        return String::from_utf8_lossy(raw).to_string();
+    }
+
+    let mut out = String::new();
+    let mut pos = 0;
+    while pos + 8 <= raw.len() {
+        let stream_type = raw[pos];
+        if !matches!(stream_type, 0..=3) || raw[pos + 1..pos + 4] != [0, 0, 0] {
+            out.push_str(&String::from_utf8_lossy(&raw[pos..]));
+            break;
+        }
+        let len = u32::from_be_bytes([raw[pos + 4], raw[pos + 5], raw[pos + 6], raw[pos + 7]])
+            as usize;
+        pos += 8;
+        if pos + len > raw.len() {
+            out.push_str(&String::from_utf8_lossy(&raw[pos..]));
+            break;
+        }
+        out.push_str(&String::from_utf8_lossy(&raw[pos..pos + len]));
+        pos += len;
+    }
+    out
+}
+
+struct SocketHttpResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+async fn socket_http_request(
+    sock_path: &Path,
+    method: &str,
+    path: &str,
+    json_body: Option<&Value>,
+    step: &str,
+    timeout: Duration,
+) -> PodmanOpResult<SocketHttpResponse> {
+    let sock_display = sock_path.display().to_string();
+    let mut stream = tokio::time::timeout(SOCKET_CONNECT_TIMEOUT, UnixStream::connect(sock_path))
+        .await
+        .map_err(|_| Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: "connect_podman_socket".to_string(),
+            exit_code: None,
+            stderr: format!("Timed out connecting to Podman Unix socket {}", sock_display),
+            stdout: String::new(),
+            admin_detail: format!("Timed out connecting to Podman Unix socket {}", sock_display),
+            user_summary: "Could not reach container runtime daemon.".to_string(),
+            hint: "Ensure podman.socket is running (`systemctl --user enable --now podman.socket`) and mounted `:rw` into tyyoj-backend.".to_string(),
+        }))?
+        .map_err(|e| {
+            let hint = match e.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                    "Enable rootless podman.socket on the host (`systemctl --user enable --now podman.socket`) and verify PODMAN_SOCK is mounted at /run/podman/podman.sock."
+                }
+                std::io::ErrorKind::PermissionDenied => {
+                    "Verify permissions/UID mapping on the mounted Podman socket (/run/podman/podman.sock)."
+                }
+                _ => "Verify Podman Unix socket health and mount configuration.",
+            };
+            PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: "connect_podman_socket".to_string(),
+                exit_code: e.raw_os_error().map(i64::from),
+                stderr: format!("{} ({})", e, sock_display),
+                stdout: String::new(),
+                admin_detail: format!("Podman Unix socket error at {}: {}", sock_display, e),
+                user_summary: "Could not connect to container runtime socket.".to_string(),
+                hint: hint.to_string(),
+            }
+        })?;
+
+    let body_bytes = json_body
+        .map(|v| serde_json::to_vec(v).unwrap_or_default())
+        .unwrap_or_default();
+
+    let mut req_head = format!(
+        "{} {} HTTP/1.1\r\nHost: d\r\nConnection: close\r\nAccept: application/json\r\n",
+        method, path
+    );
+    if json_body.is_some() {
+        req_head.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body_bytes.len()
+        ));
+    }
+    req_head.push_str("\r\n");
+
+    let write_res = tokio::time::timeout(timeout, async {
+        stream.write_all(req_head.as_bytes()).await?;
+        if !body_bytes.is_empty() {
+            stream.write_all(&body_bytes).await?;
+        }
+        stream.flush().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: step.to_string(),
+                exit_code: e.raw_os_error().map(i64::from),
+                stderr: e.to_string(),
+                stdout: String::new(),
+                admin_detail: format!("Failed writing HTTP request ({} {}): {}", method, path, e),
+                user_summary: "Container runtime socket communication failed.".to_string(),
+                hint: "Check Podman daemon logs (`journalctl --user -u podman`).".to_string(),
+            }));
+        }
+        Err(_) => {
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: step.to_string(),
+                exit_code: None,
+                stderr: "Timed out sending request over Podman Unix socket".to_string(),
+                stdout: String::new(),
+                admin_detail: format!("Write timeout on {} {}", method, path),
+                user_summary: "Container runtime request timed out.".to_string(),
+                hint: "Check host load and Podman socket responsiveness.".to_string(),
+            }));
+        }
+    }
+
+    let mut raw = Vec::new();
+    let read_res = tokio::time::timeout(timeout, async {
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            if raw.len() + n > MAX_SOCKET_RESPONSE_BYTES {
+                let take = MAX_SOCKET_RESPONSE_BYTES - raw.len();
+                raw.extend_from_slice(&buf[..take]);
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        Ok::<(), std::io::Error>(())
+    })
+    .await;
+
+    match read_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: step.to_string(),
+                exit_code: e.raw_os_error().map(i64::from),
+                stderr: e.to_string(),
+                stdout: String::new(),
+                admin_detail: format!("Failed reading Podman response ({} {}): {}", method, path, e),
+                user_summary: "Failed reading response from container runtime.".to_string(),
+                hint: "Check Podman socket health.".to_string(),
+            }));
+        }
+        Err(_) => {
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: step.to_string(),
+                exit_code: None,
+                stderr: "Timed out reading response from Podman Unix socket".to_string(),
+                stdout: String::new(),
+                admin_detail: format!("Read timeout on {} {}", method, path),
+                user_summary: "Container runtime operation timed out.".to_string(),
+                hint: "If pulling an image for the first time, check network/registry connectivity.".to_string(),
+            }));
+        }
+    }
+
+    let split_pos = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: step.to_string(),
+            exit_code: None,
+            stderr: String::from_utf8_lossy(&raw).chars().take(400).collect(),
+            stdout: String::new(),
+            admin_detail: format!("Malformed Podman HTTP reply via socket on {} {}", method, path),
+            user_summary: "Received invalid response from container runtime.".to_string(),
+            hint: "Verify Podman service version and socket endpoint.".to_string(),
+        }))?;
+
+    let head_str = String::from_utf8_lossy(&raw[..split_pos]);
+    let status_line = head_str.lines().next().unwrap_or("");
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(500);
+    let is_chunked = head_str.lines().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let raw_body = &raw[split_pos + 4..];
+    let body = if is_chunked {
+        decode_chunked_body(raw_body).unwrap_or_else(|_| raw_body.to_vec())
+    } else {
+        raw_body.to_vec()
+    };
+
+    Ok(SocketHttpResponse { status, body })
+}
+
+fn extract_podman_error_message(body: &[u8]) -> String {
+    if let Ok(val) = serde_json::from_slice::<Value>(body)
+        && let Some(msg) = val
+            .get("message")
+            .or_else(|| val.get("cause"))
+            .or_else(|| val.get("error"))
+            .and_then(|v| v.as_str())
+    {
+        return redact_secrets(msg);
+    }
+    redact_secrets(String::from_utf8_lossy(body).trim())
+}
+
+fn parse_inspected_json(val: &Value) -> InspectedContainer {
+    let id = val
+        .get("Id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let state = val.get("State").unwrap_or(&Value::Null);
+    let status = state
+        .get("Status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let running = state
+        .get("Running")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let restart_count = val
+        .get("RestartCount")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let started_at = state
+        .get("StartedAt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let exit_code = state.get("ExitCode").and_then(|v| v.as_i64());
+    let health = state
+        .get("Health")
+        .and_then(|h| h.get("Status"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("none")
+        .to_string();
+    let state_error = state
+        .get("Error")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    let networks: Vec<String> = val
+        .get("NetworkSettings")
+        .and_then(|ns| ns.get("Networks"))
+        .and_then(|m| m.as_object())
+        .map(|obj| obj.keys().cloned().collect())
+        .unwrap_or_default();
+    let extra_hosts: Vec<String> = val
+        .get("HostConfig")
+        .and_then(|hc| hc.get("ExtraHosts"))
+        .and_then(|arr| arr.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    InspectedContainer {
+        id,
+        status,
+        running,
+        restart_count,
+        started_at,
+        exit_code,
+        health,
+        state_error,
+        networks,
+        extra_hosts,
+    }
+}
+
+/// Checks Podman socket reachability (`GET /_ping`). Returns `Ok(())` on CLI mode if no socket configured.
+pub async fn verify_podman_runtime_available(cli_bin: &str) -> PodmanOpResult<Option<PathBuf>> {
+    if let Some(sock) = resolve_podman_socket_path() {
+        let resp =
+            socket_http_request(&sock, "GET", "/_ping", None, "connect_podman_socket", SOCKET_CONNECT_TIMEOUT)
+                .await?;
+        if resp.status >= 400 {
+            let err_txt = extract_podman_error_message(&resp.body);
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: "ping_podman_socket".to_string(),
+                exit_code: Some(i64::from(resp.status)),
+                stderr: err_txt.clone(),
+                stdout: String::new(),
+                admin_detail: format!("Podman /_ping returned HTTP {}: {}", resp.status, err_txt),
+                user_summary: "Container runtime socket check failed.".to_string(),
+                hint: "Restart user podman.socket (`systemctl --user restart podman.socket`).".to_string(),
+            }));
+        }
+        return Ok(Some(sock));
+    }
+
+    let bin = cli_bin.to_string();
+    let check = tokio::task::spawn_blocking(move || Command::new(&bin).args(["info", "--format", "{{.Host.Hostname}}"]).output())
+        .await
+        .map_err(|e| Box::new(PodmanOpError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            step: "verify_podman_cli".to_string(),
+            exit_code: None,
+            stderr: e.to_string(),
+            stdout: String::new(),
+            admin_detail: format!("Blocking CLI task panicked: {}", e),
+            user_summary: "Container runtime check failed.".to_string(),
+            hint: "Check container runtime availability.".to_string(),
+        }))?;
+
+    match check {
+        Ok(o) if o.status.success() => Ok(None),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: "verify_podman_cli".to_string(),
+                exit_code: o.status.code().map(i64::from),
+                stderr: stderr.clone(),
+                stdout: String::from_utf8_lossy(&o.stdout).trim().to_string(),
+                admin_detail: format!("Podman CLI unavailable: {}", stderr),
+                user_summary: "Container runtime CLI unavailable.".to_string(),
+                hint: "Ensure podman / podman.socket is enabled on host.".to_string(),
+            }))
+        }
+        Err(e) => Err(Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: "verify_podman_cli".to_string(),
+            exit_code: e.raw_os_error().map(i64::from),
+            stderr: e.to_string(),
+            stdout: String::new(),
+            admin_detail: format!("Podman CLI failed to execute: {}", e),
+            user_summary: "Container runtime binary missing.".to_string(),
+            hint: "Install podman-remote or mount /run/podman/podman.sock.".to_string(),
+        })),
+    }
+}
+
+/// Inspects a container cleanly via Unix socket API (with CLI fallback).
+pub async fn inspect_container(cli_bin: &str, cname: &str) -> PodmanOpResult<Option<InspectedContainer>> {
+    if let Some(sock) = resolve_podman_socket_path() {
+        let path = format!("/containers/{}/json", percent_encode_component(cname));
+        let resp = socket_http_request(&sock, "GET", &path, None, "inspect_container", SOCKET_OP_TIMEOUT).await?;
+        if resp.status == 404 {
+            return Ok(None);
+        }
+        if resp.status >= 400 {
+            let msg = extract_podman_error_message(&resp.body);
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: "inspect_container".to_string(),
+                exit_code: Some(i64::from(resp.status)),
+                stderr: msg.clone(),
+                stdout: String::new(),
+                admin_detail: format!("GET {} returned HTTP {}: {}", path, resp.status, msg),
+                user_summary: "Failed querying container state.".to_string(),
+                hint: "Check Podman socket health.".to_string(),
+            }));
+        }
+        let val: Value = serde_json::from_slice(&resp.body).map_err(|e| Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: "inspect_container".to_string(),
+            exit_code: None,
+            stderr: e.to_string(),
+            stdout: String::new(),
+            admin_detail: format!("Failed decoding container inspect JSON: {}", e),
+            user_summary: "Received invalid container metadata.".to_string(),
+            hint: "Verify Podman API compatibility.".to_string(),
+        }))?;
+        return Ok(Some(parse_inspected_json(&val)));
+    }
+
+    let bin = cli_bin.to_string();
+    let cname_owned = cname.to_string();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(&bin)
+            .args([
+                "inspect",
+                &cname_owned,
+                "--format",
+                "{{.Id}}|{{.State.Status}}|{{.State.Running}}|{{.RestartCount}}|{{.State.StartedAt}}|{{.State.ExitCode}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.Error}}|{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}|{{range .HostConfig.ExtraHosts}}{{.}} {{end}}",
+            ])
+            .output()
+    })
+    .await
+    .map_err(|e| Box::new(PodmanOpError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        step: "inspect_container".to_string(),
+        exit_code: None,
+        stderr: e.to_string(),
+        stdout: String::new(),
+        admin_detail: format!("Inspect task panicked: {}", e),
+        user_summary: "Failed checking container status.".to_string(),
+        hint: "Retry request.".to_string(),
+    }))?;
+
+    match out {
+        Ok(o) if o.status.success() => {
+            let line = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let parts: Vec<&str> = line.splitn(10, '|').collect();
+            let id = parts.first().copied().unwrap_or("").to_string();
+            let status = parts.get(1).copied().unwrap_or("unknown").to_string();
+            let running = parts.get(2).copied().unwrap_or("false") == "true";
+            let restart_count = parts.get(3).and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0);
+            let started_at = parts.get(4).copied().unwrap_or("").to_string();
+            let exit_code = parts.get(5).and_then(|s| s.trim().parse::<i64>().ok());
+            let health = parts.get(6).copied().unwrap_or("none").to_string();
+            let state_error = parts.get(7).copied().unwrap_or("").trim().to_string();
+            let networks = parts
+                .get(8)
+                .copied()
+                .unwrap_or("")
+                .split_whitespace()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            let extra_hosts = parts
+                .get(9)
+                .copied()
+                .unwrap_or("")
+                .split_whitespace()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            Ok(Some(InspectedContainer {
+                id,
+                status,
+                running,
+                restart_count,
+                started_at,
+                exit_code,
+                health,
+                state_error,
+                networks,
+                extra_hosts,
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Lists container names cleanly via socket or CLI.
+pub async fn list_running_container_names(cli_bin: &str) -> Vec<String> {
+    if let Some(sock) = resolve_podman_socket_path()
+        && let Ok(resp) =
+            socket_http_request(&sock, "GET", "/containers/json", None, "list_containers", SOCKET_OP_TIMEOUT)
+                .await
+        && resp.status < 400
+        && let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&resp.body)
+    {
+        let mut names = Vec::new();
+        for item in items {
+            if let Some(arr) = item.get("Names").and_then(|v| v.as_array()) {
+                for n in arr {
+                    if let Some(s) = n.as_str() {
+                        names.push(s.trim_start_matches('/').to_string());
+                    }
+                }
+            }
+        }
+        return names;
+    }
+
+    let bin = cli_bin.to_string();
+    tokio::task::spawn_blocking(move || {
+        Command::new(&bin)
+            .args(["ps", "--format", "{{.Names}}"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Fetches tail container logs via Unix socket API (multiplexed frame aware) or CLI fallback.
+pub async fn fetch_container_logs(cli_bin: &str, cname: &str, tail: usize) -> PodmanOpResult<Vec<String>> {
+    let text = if let Some(sock) = resolve_podman_socket_path() {
+        let path = format!(
+            "/containers/{}/logs?stdout=true&stderr=true&tail={}",
+            percent_encode_component(cname),
+            tail
+        );
+        let resp =
+            socket_http_request(&sock, "GET", &path, None, "fetch_container_logs", SOCKET_OP_TIMEOUT).await?;
+        if resp.status == 404 {
+            return Ok(Vec::new());
+        }
+        if resp.status >= 400 {
+            let msg = extract_podman_error_message(&resp.body);
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: "fetch_container_logs".to_string(),
+                exit_code: Some(i64::from(resp.status)),
+                stderr: msg.clone(),
+                stdout: String::new(),
+                admin_detail: format!("GET {} returned HTTP {}: {}", path, resp.status, msg),
+                user_summary: "Failed retrieving container logs.".to_string(),
+                hint: "Check container status and Podman socket permissions.".to_string(),
+            }));
+        }
+        decode_docker_log_stream(&resp.body)
+    } else {
+        let bin = cli_bin.to_string();
+        let cname_owned = cname.to_string();
+        let tail_str = tail.to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(&bin)
+                .args(["logs", "--tail", &tail_str, &cname_owned])
+                .output()
+        })
+        .await
+        .map_err(|e| Box::new(PodmanOpError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            step: "fetch_container_logs".to_string(),
+            exit_code: None,
+            stderr: e.to_string(),
+            stdout: String::new(),
+            admin_detail: format!("Log task panicked: {}", e),
+            user_summary: "Failed reading container logs.".to_string(),
+            hint: "Retry request.".to_string(),
+        }))?;
+        match out {
+            Ok(o) => {
+                let mut combined = String::from_utf8_lossy(&o.stdout).to_string();
+                let err_txt = String::from_utf8_lossy(&o.stderr);
+                if !err_txt.is_empty() {
+                    if !combined.is_empty() && !combined.ends_with('\n') {
+                        combined.push('\n');
+                    }
+                    combined.push_str(&err_txt);
+                }
+                combined
+            }
+            Err(_) => String::new(),
+        }
+    };
+
+    Ok(redact_secrets(&text)
+        .lines()
+        .take(tail)
+        .map(|l| l.to_string())
+        .collect())
+}
+
+async fn ensure_image_present(sock: &Path, image: &str) -> PodmanOpResult<()> {
+    let check_path = format!("/images/{}/json", percent_encode_component(image));
+    let check = socket_http_request(sock, "GET", &check_path, None, "verify_image", SOCKET_OP_TIMEOUT).await?;
+    if check.status == 200 {
+        return Ok(());
+    }
+    if check.status != 404 {
+        let err = extract_podman_error_message(&check.body);
+        return Err(Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: "verify_image".to_string(),
+            exit_code: Some(i64::from(check.status)),
+            stderr: err.clone(),
+            stdout: String::new(),
+            admin_detail: format!("Image inspect {} returned HTTP {}: {}", image, check.status, err),
+            user_summary: "Failed inspecting Cloudflared container image.".to_string(),
+            hint: "Verify Podman image store and socket health.".to_string(),
+        }));
+    }
+
+    let (repo, tag) = image.rsplit_once(':').unwrap_or((image, "latest"));
+    let pull_path = format!(
+        "/images/create?fromImage={}&tag={}",
+        percent_encode_component(repo),
+        percent_encode_component(tag)
+    );
+    let pull = socket_http_request(sock, "POST", &pull_path, None, "pull_image", SOCKET_PULL_TIMEOUT).await?;
+    let body_txt = redact_secrets(&String::from_utf8_lossy(&pull.body));
+    let has_pull_error = body_txt.lines().any(|line| {
+        serde_json::from_str::<Value>(line)
+            .ok()
+            .is_some_and(|v| v.get("error").is_some() || v.get("errorDetail").is_some())
+    });
+    if pull.status >= 400 || has_pull_error {
+        return Err(Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: "pull_image".to_string(),
+            exit_code: Some(i64::from(pull.status)),
+            stderr: body_txt.clone(),
+            stdout: String::new(),
+            admin_detail: format!("Failed pulling {}: HTTP {} {}", image, pull.status, body_txt),
+            user_summary: "Failed pulling Cloudflared container image.".to_string(),
+            hint: format!("Pre-pull `{}` on the host with `podman pull {}`.", image, image),
+        }));
+    }
+    Ok(())
+}
+
+async fn verify_network_exists(sock: &Path, network: &str) -> PodmanOpResult<()> {
+    let net_path = format!("/networks/{}", percent_encode_component(network));
+    let resp = socket_http_request(sock, "GET", &net_path, None, "verify_network", SOCKET_OP_TIMEOUT).await?;
+    if resp.status == 200 {
+        return Ok(());
+    }
+    if resp.status == 404 {
+        return Err(Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: "verify_network".to_string(),
+            exit_code: Some(404),
+            stderr: format!("Podman network '{}' not found", network),
+            stdout: String::new(),
+            admin_detail: format!("Target Podman network '{}' does not exist on host socket", network),
+            user_summary: "Target container network was not found.".to_string(),
+            hint: format!(
+                "Ensure CLOUDFLARED_NETWORK points to Nginx's active network or create '{}'.",
+                network
+            ),
+        }));
+    }
+    let msg = extract_podman_error_message(&resp.body);
+    Err(Box::new(PodmanOpError {
+        status: StatusCode::BAD_GATEWAY,
+        step: "verify_network".to_string(),
+        exit_code: Some(i64::from(resp.status)),
+        stderr: msg.clone(),
+        stdout: String::new(),
+        admin_detail: format!("Failed verifying network '{}': HTTP {} {}", network, resp.status, msg),
+        user_summary: "Failed verifying target container network.".to_string(),
+        hint: "Check Podman network configuration.".to_string(),
+    }))
+}
+
+async fn remove_existing_socket_container(sock: &Path, cname: &str) -> PodmanOpResult<()> {
+    let enc = percent_encode_component(cname);
+    let stop_path = format!("/containers/{}/stop?t=3", enc);
+    let _ = socket_http_request(sock, "POST", &stop_path, None, "stop_container", SOCKET_OP_TIMEOUT).await;
+    let rm_path = format!("/containers/{}?force=true", enc);
+    let rm = socket_http_request(sock, "DELETE", &rm_path, None, "remove_container", SOCKET_OP_TIMEOUT).await?;
+    if rm.status >= 400 && rm.status != 404 {
+        let err = extract_podman_error_message(&rm.body);
+        return Err(Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: "remove_container".to_string(),
+            exit_code: Some(i64::from(rm.status)),
+            stderr: err.clone(),
+            stdout: String::new(),
+            admin_detail: format!("Failed removing old container {}: HTTP {} {}", cname, rm.status, err),
+            user_summary: "Failed cleaning up previous Cloudflared container.".to_string(),
+            hint: format!("Remove stale container manually with `podman rm -f {}`.", cname),
+        }));
+    }
+    Ok(())
+}
+
+/// Stops and removes `cname` via Unix socket (with CLI fallback).
+pub async fn stop_and_remove_container(cli_bin: &str, cname: &str) -> PodmanOpResult<()> {
+    if let Some(sock) = verify_podman_runtime_available(cli_bin).await? {
+        return remove_existing_socket_container(&sock, cname).await;
+    }
+    let bin = cli_bin.to_string();
+    let cname_owned = cname.to_string();
+    let _ = tokio::task::spawn_blocking(move || Command::new(&bin).args(["rm", "-f", &cname_owned]).output())
+        .await;
+    Ok(())
+}
+
+/// Reconciles `tyyoj-cloudflared`: verifies runtime socket/image/network, recreates
+/// hardened container, starts it, and checks that it stays running (`!exited`).
+pub async fn provision_and_start_cloudflared(
+    cli_bin: &str,
+    spec: CloudflaredRunSpec,
+) -> PodmanOpResult<()> {
+    let maybe_sock = verify_podman_runtime_available(cli_bin).await?;
+
+    if let Some(sock) = maybe_sock {
+        ensure_image_present(&sock, &spec.image).await?;
+        verify_network_exists(&sock, &spec.network).await?;
+        remove_existing_socket_container(&sock, &spec.container_name).await?;
+
+        let mut exposed_ports = serde_json::Map::new();
+        if spec.metrics_enabled {
+            let port_proto = [spec.metrics_port.to_string(), "/tcp".to_string()].concat();
+            exposed_ports.insert(port_proto, json!({}));
+        }
+        let mut endpoints_config = serde_json::Map::new();
+        endpoints_config.insert(spec.network.clone(), json!({}));
+
+        let extra_hosts: Vec<String> = spec.add_host.iter().cloned().collect();
+        let create_body = json!({
+            "Image": spec.image,
+            "User": "0:0",
+            "Cmd": spec.cmd_args,
+            "Env": spec.env_vars,
+            "ExposedPorts": exposed_ports,
+            "HostConfig": {
+                "RestartPolicy": { "Name": "unless-stopped" },
+                "ReadonlyRootfs": true,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges"],
+                "Binds": [spec.volume_bind],
+                "ExtraHosts": extra_hosts,
+                "NetworkMode": spec.network,
+            },
+            "NetworkingConfig": {
+                "EndpointsConfig": endpoints_config
+            }
+        });
+
+        let create_path = format!("/containers/create?name={}", percent_encode_component(&spec.container_name));
+        let created = socket_http_request(
+            &sock,
+            "POST",
+            &create_path,
+            Some(&create_body),
+            "create_container",
+            SOCKET_OP_TIMEOUT,
+        )
+        .await?;
+        if created.status >= 400 {
+            let err = extract_podman_error_message(&created.body);
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: "create_container".to_string(),
+                exit_code: Some(i64::from(created.status)),
+                stderr: err.clone(),
+                stdout: String::new(),
+                admin_detail: format!("POST {} returned HTTP {}: {}", create_path, created.status, err),
+                user_summary: "Failed creating Cloudflared container.".to_string(),
+                hint: "Check volume bind mount, network name, and security options.".to_string(),
+            }));
+        }
+
+        let start_path = format!("/containers/{}/start", percent_encode_component(&spec.container_name));
+        let started =
+            socket_http_request(&sock, "POST", &start_path, None, "start_container", SOCKET_OP_TIMEOUT)
+                .await?;
+        if started.status >= 400 {
+            let err = extract_podman_error_message(&started.body);
+            let tail = fetch_container_logs(cli_bin, &spec.container_name, 30)
+                .await
+                .unwrap_or_default()
+                .join("\n");
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: "start_container".to_string(),
+                exit_code: Some(i64::from(started.status)),
+                stderr: if tail.is_empty() { err.clone() } else { format!("{}\n{}", err, tail) },
+                stdout: String::new(),
+                admin_detail: format!("POST {} failed (HTTP {}): {}", start_path, started.status, err),
+                user_summary: "Failed starting Cloudflared container.".to_string(),
+                hint: "Inspect container stderr logs and verify TUNNEL_TOKEN / credentials.".to_string(),
+            }));
+        }
+    } else {
+        // Host CLI fallback path
+        let bin = cli_bin.to_string();
+        let spec_clone = spec.clone();
+        let cli_out = tokio::task::spawn_blocking(move || {
+            let _ = Command::new(&bin)
+                .args(["rm", "-f", &spec_clone.container_name])
+                .output();
+            let mut args: Vec<String> = vec![
+                "run".into(),
+                "-d".into(),
+                "--name".into(),
+                spec_clone.container_name.clone(),
+                "--restart=unless-stopped".into(),
+                "--user".into(),
+                "0:0".into(),
+                "--cap-drop=ALL".into(),
+                "--security-opt=no-new-privileges".into(),
+                "--read-only".into(),
+                "--network".into(),
+                spec_clone.network.clone(),
+            ];
+            if let Some(ref host_map) = spec_clone.add_host {
+                args.push("--add-host".into());
+                args.push(host_map.clone());
+            }
+            args.push("-v".into());
+            args.push(spec_clone.volume_bind.clone());
+            if spec_clone.metrics_enabled {
+                args.push("--expose".into());
+                args.push(spec_clone.metrics_port.to_string());
+            }
+            for env_kv in &spec_clone.env_vars {
+                args.push("-e".into());
+                args.push(env_kv.clone());
+            }
+            args.push(spec_clone.image.clone());
+            args.extend(spec_clone.cmd_args.clone());
+            Command::new(&bin).args(&args).output()
+        })
+        .await
+        .map_err(|e| Box::new(PodmanOpError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            step: "run_podman_cli".to_string(),
+            exit_code: None,
+            stderr: e.to_string(),
+            stdout: String::new(),
+            admin_detail: format!("Podman CLI task panicked: {}", e),
+            user_summary: "Cloudflared container provisioning panicked.".to_string(),
+            hint: "Retry request.".to_string(),
+        }))?;
+
+        match cli_out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                let stderr = redact_secrets(String::from_utf8_lossy(&o.stderr).trim());
+                let stdout = redact_secrets(String::from_utf8_lossy(&o.stdout).trim());
+                return Err(Box::new(PodmanOpError {
+                    status: StatusCode::BAD_GATEWAY,
+                    step: "run_podman_cli".to_string(),
+                    exit_code: o.status.code().map(i64::from),
+                    stderr: stderr.clone(),
+                    stdout,
+                    admin_detail: format!("Podman CLI could not start {}: {}", spec.container_name, stderr),
+                    user_summary: "Failed to start Cloudflared container.".to_string(),
+                    hint: "Verify network, volume path, and image availability.".to_string(),
+                }));
+            }
+            Err(e) => {
+                return Err(Box::new(PodmanOpError {
+                    status: StatusCode::BAD_GATEWAY,
+                    step: "run_podman_cli".to_string(),
+                    exit_code: e.raw_os_error().map(i64::from),
+                    stderr: e.to_string(),
+                    stdout: String::new(),
+                    admin_detail: format!("Failed invoking Podman CLI: {}", e),
+                    user_summary: "Container runtime binary execution failed.".to_string(),
+                    hint: "Verify podman-remote or /run/podman/podman.sock mount.".to_string(),
+                }));
+            }
+        }
+    }
+
+    // Wait briefly and verify container did not crash or restart-loop immediately (e.g., invalid tunnel token)
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    if let Some(insp) = inspect_container(cli_bin, &spec.container_name).await? {
+        let logs = fetch_container_logs(cli_bin, &spec.container_name, 40)
+            .await
+            .unwrap_or_default();
+        let fatal_log = logs.iter().any(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("provided tunnel token is not valid")
+                || low.contains("tunnel run --help")
+                || low.contains("failed to load credentials")
+                || low.contains("unmarshal")
+                || low.contains("no such file or directory")
+        });
+        if !insp.running || insp.restart_count > 0 || fatal_log {
+            let tail = logs.join("\n");
+            let combined_err = if insp.state_error.is_empty() {
+                tail.clone()
+            } else if tail.is_empty() {
+                insp.state_error.clone()
+            } else {
+                format!("{}\n{}", insp.state_error, tail)
+            };
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: "verify_container_running".to_string(),
+                exit_code: insp.exit_code.filter(|&c| c != 0).or(Some(1)),
+                stderr: redact_secrets(&combined_err),
+                stdout: String::new(),
+                admin_detail: format!(
+                    "Container '{}' crashed or restart-looped on startup (status={}, restarts={}, exit_code={:?}): {}",
+                    spec.container_name,
+                    insp.status,
+                    insp.restart_count,
+                    insp.exit_code,
+                    redact_secrets(&combined_err)
+                ),
+                user_summary: "Cloudflare Tunnel container exited or failed startup validation.".to_string(),
+                hint: "Verify your Zero Trust TUNNEL_TOKEN or credentials.json is valid and tunnel ingress points to http://tyyoj-nginx:7729.".to_string(),
+            }));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_http_chunked_transfer_cleanly() {
+        let payload = b"10\r\n{\"status\":\"ok\"}\n\r\n0\r\n\r\n";
+        let decoded = decode_chunked_body(payload).unwrap();
+        assert_eq!(String::from_utf8(decoded).unwrap(), "{\"status\":\"ok\"}\n");
+    }
+
+    #[test]
+    fn decodes_multiplexed_docker_log_frames_and_plain_text() {
+        let msg = b"INF Tunnel started\n";
+        let mut framed = vec![2, 0, 0, 0];
+        framed.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+        framed.extend_from_slice(msg);
+        assert_eq!(decode_docker_log_stream(&framed), "INF Tunnel started\n");
+        assert_eq!(decode_docker_log_stream(b"plain line\n"), "plain line\n");
+    }
+}

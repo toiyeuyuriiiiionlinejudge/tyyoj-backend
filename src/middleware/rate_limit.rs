@@ -59,6 +59,7 @@ enum PolicyKind {
     Submit,
     Ide,
     Upload,
+    ClientError,
     ApiGeneral,
     None,
 }
@@ -325,6 +326,9 @@ fn classify_policy(method: &Method, path: &str) -> PolicyKind {
         if path == "/api/v2/uploads/init" || path == "/api/uploads/init" {
             return PolicyKind::Upload;
         }
+        if path == "/api/v2/client-errors" || path == "/api/client-errors" {
+            return PolicyKind::ClientError;
+        }
     }
 
     if *method == Method::PUT
@@ -403,6 +407,13 @@ pub async fn rate_limit_middleware(
                 (format!("tyyoj:rl:upload:u:{}", uid), 120u64, 60u64)
             } else {
                 (format!("tyyoj:rl:upload:ip:{}", ip), 30u64, 60u64)
+            }
+        }
+        PolicyKind::ClientError => {
+            if let Some(uid) = resolve_user_id(&pool, req.headers()).await {
+                (format!("tyyoj:rl:cerr:u:{}", uid), 20u64, 60u64)
+            } else {
+                (format!("tyyoj:rl:cerr:ip:{}", ip), 20u64, 60u64)
             }
         }
         PolicyKind::ApiGeneral => {
