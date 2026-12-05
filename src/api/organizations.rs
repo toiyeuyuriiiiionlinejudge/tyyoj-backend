@@ -1021,7 +1021,7 @@ pub async fn list_org_members(
     let rows = sqlx::query(
         r#"
         SELECT u.id, u.username,
-               COALESCE(p.rating, 1500) AS rating,
+               COALESCE(p.rating, 0) AS rating,
                COALESCE(p.points, 0.0) AS points,
                COALESCE(p.display_rank, 'user') AS display_rank,
                COALESCE(p.avatar_url, '') AS avatar_url,
@@ -1463,7 +1463,7 @@ pub async fn list_org_requests(
 
     let rows = sqlx::query(
         r#"
-        SELECT r.id, r.user_id, u.username, COALESCE(p.rating, 1500) AS rating,
+        SELECT r.id, r.user_id, u.username, COALESCE(p.rating, 0) AS rating,
                COALESCE(p.points, 0.0) AS points, r.message, r.status, r.created_at, r.reviewed_at
         FROM organization_join_requests r
         JOIN users u ON r.user_id = u.id

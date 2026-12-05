@@ -124,6 +124,7 @@ pub(crate) async fn login(
         r#"
         SELECT u.id, u.username, u.email, u.password_hash, u.is_active, u.is_banned, u.is_staff, u.is_superuser,
                COALESCE(u.admin_tier, 'none') AS admin_tier, u.media_quota_bytes,
+               COALESCE(p.rating, 0) AS rating,
                COALESCE(p.ip_allowlist, '') AS ip_allowlist
         FROM users u
         LEFT JOIN profiles p ON u.id = p.user_id
@@ -202,6 +203,7 @@ pub(crate) async fn login(
                         "is_superuser": u.get::<bool, _>("is_superuser"),
                         "admin_tier": u.get::<String, _>("admin_tier"),
                         "media_quota_bytes": u.get::<Option<i64>, _>("media_quota_bytes"),
+                        "rating": u.get::<i32, _>("rating"),
                     }
                 }))
                 .into_response();
@@ -349,7 +351,7 @@ pub(crate) async fn register(
     if let Err(e) = sqlx::query(
         r#"
         INSERT INTO profiles (user_id, display_rank, points, rating)
-        VALUES ($1, 'user', 0.0, 1500)
+        VALUES ($1, 'user', 0.0, 0)
         ON CONFLICT (user_id) DO NOTHING
         "#,
     )
@@ -395,7 +397,8 @@ pub(crate) async fn register(
             "is_active": true,
             "is_banned": false,
             "is_muted": false,
-            "admin_tier": "none"
+            "admin_tier": "none",
+            "rating": 0
         }
     }))
     .into_response();

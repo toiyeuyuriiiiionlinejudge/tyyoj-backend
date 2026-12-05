@@ -227,9 +227,9 @@ async fn bootstrap_initial_owner(
 
     let owner_id: i32 = row.get("id");
     let (pts, rating, about) = if is_prod {
-        (0.0_f64, 1500_i32, "")
+        (0.0_f64, 0_i32, "")
     } else {
-        (500.0_f64, 2400_i32, "TYYOJ Administrator & System Operator")
+        (500.0_f64, 0_i32, "TYYOJ Administrator & System Operator")
     };
 
     sqlx::query(
@@ -309,7 +309,7 @@ pub async fn seed_database(pool: &PgPool) -> Result<(), Box<dyn std::error::Erro
         let _ = sqlx::query(
             r#"
             INSERT INTO profiles (user_id, display_rank, points, rating, about)
-            VALUES ($1, 'candidate_master', 250.0, 1920, 'Competitive Programmer')
+            VALUES ($1, 'user', 250.0, 0, 'Competitive Programmer')
             ON CONFLICT (user_id) DO NOTHING
             "#,
         )

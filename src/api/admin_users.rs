@@ -53,6 +53,7 @@ pub struct AdminCreateUserPayload {
     pub badges: Option<Vec<String>>,
     pub display_badge: Option<String>,
     pub about: Option<String>,
+    pub rating: Option<i32>,
     pub timezone: Option<String>,
     pub language: Option<String>,
     pub default_language: Option<String>,
@@ -396,7 +397,7 @@ async fn load_user_detail_json(
                COALESCE(p.display_badge, '') AS display_badge,
                COALESCE(p.about, '') AS about,
                COALESCE(p.points, 0.0) AS points,
-               COALESCE(p.rating, 1500) AS rating,
+               COALESCE(p.rating, 0) AS rating,
                COALESCE(p.timezone, 'Asia/Ho_Chi_Minh') AS timezone,
                COALESCE(p.language, 'vi') AS language,
                COALESCE(p.default_language, 'CPP14') AS default_language,
@@ -877,14 +878,15 @@ pub async fn create_admin_user(
         .map(|b| b.trim().to_string())
         .filter(|b| !b.is_empty())
         .collect();
+    let initial_rating = payload.rating.unwrap_or(0).max(0);
     if let Err(e) = sqlx::query(
         r#"
         INSERT INTO profiles (
             user_id, display_rank, display_name_override, badges, display_badge,
-            about, timezone, language, default_language, ace_theme, math_engine,
+            about, rating, timezone, language, default_language, ace_theme, math_engine,
             comment_mute, is_unlisted, allow_tagging, internal_notes, ban_reason, ip_allowlist
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
         "#,
     )
     .bind(new_id)
@@ -893,6 +895,7 @@ pub async fn create_admin_user(
     .bind(&badges)
     .bind(&display_badge)
     .bind(&about)
+    .bind(initial_rating)
     .bind(payload.timezone.as_deref().unwrap_or("Asia/Ho_Chi_Minh").trim())
     .bind(payload.language.as_deref().unwrap_or("vi").trim())
     .bind(payload.default_language.as_deref().unwrap_or("CPP14").trim())

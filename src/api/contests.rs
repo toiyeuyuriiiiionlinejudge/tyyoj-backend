@@ -1125,7 +1125,7 @@ async fn compute_contest_scoreboard(
     // Load registered (non-spectator) participants
     let reg_rows = sqlx::query(
         r#"
-        SELECT cr.user_id, u.username, COALESCE(pr.rating, 1500) AS rating,
+        SELECT cr.user_id, u.username, COALESCE(pr.rating, 0) AS rating,
                COALESCE(pr.avatar_url, '') AS avatar_url,
                COALESCE(org_part.short_name, org_prof.short_name) AS org_short_name,
                cr.is_virtual, cr.is_disqualified, cr.rating_delta,
@@ -1178,7 +1178,7 @@ async fn compute_contest_scoreboard(
     // Also include anyone who submitted directly inside contest_id even if added directly
     let sub_rows = sqlx::query(
         r#"
-        SELECT s.user_id, u.username, COALESCE(pr.rating, 1500) AS rating,
+        SELECT s.user_id, u.username, COALESCE(pr.rating, 0) AS rating,
                COALESCE(pr.avatar_url, '') AS avatar_url,
                org.short_name AS org_short_name,
                s.problem_id, p.code AS problem_code, p.points::double precision AS problem_points,
@@ -1439,7 +1439,7 @@ async fn compute_contest_scoreboard(
                     solved_count: 0,
                     penalty: pen,
                     last_best_sec: pen * 60,
-                    rating: 1500,
+                    rating: 0,
                     rating_delta: None,
                     is_virtual: false,
                     is_disqualified: false,
@@ -1576,7 +1576,7 @@ async fn apply_rating_for_contest_id_inner(
 
     for ch in &changes {
         let new_r = ch.new_rating.round() as i32;
-        let old_r = old_ratings.get(&ch.user_id).copied().unwrap_or(1500);
+        let old_r = old_ratings.get(&ch.user_id).copied().unwrap_or(0);
         let delta = new_r - old_r;
 
         sqlx::query("UPDATE profiles SET rating = $1 WHERE user_id = $2")
@@ -2102,7 +2102,7 @@ pub async fn get_contest(
     let participants_list: Vec<serde_json::Value> = if allow_list_participants || can_edit {
         sqlx::query(
             r#"
-            SELECT u.username, COALESCE(pr.rating, 1500) AS rating, cr.is_virtual, cr.spectate, cr.is_disqualified
+            SELECT u.username, COALESCE(pr.rating, 0) AS rating, cr.is_virtual, cr.spectate, cr.is_disqualified
             FROM contest_registrations cr
             JOIN users u ON u.id = cr.user_id
             LEFT JOIN profiles pr ON pr.user_id = u.id

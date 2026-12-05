@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     display_rank VARCHAR(50) DEFAULT 'user' NOT NULL,
     points DOUBLE PRECISION DEFAULT 0.0 NOT NULL,
     performance_points DOUBLE PRECISION DEFAULT 0.0 NOT NULL,
-    rating INT DEFAULT 1500 NOT NULL,
+    rating INTEGER DEFAULT 0 NOT NULL,
     about TEXT DEFAULT '' NOT NULL,
     timezone VARCHAR(64) DEFAULT 'Asia/Ho_Chi_Minh' NOT NULL,
     language VARCHAR(10) DEFAULT 'vi' NOT NULL,
