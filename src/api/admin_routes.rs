@@ -4,7 +4,7 @@
 use super::problem_meta::{
     create_full_problem, fetch_problem_roles, update_full_problem, FullProblemPayload,
 };
-use crate::permissions::{AuthUser, RequireStaff};
+use crate::permissions::{AuthUser, RequireGlobalAdmin, RequireStaff};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
@@ -30,6 +30,8 @@ pub struct SiteConfig {
     pub max_submission_size_kb: i64,
     #[serde(default)]
     pub media_base_url: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
 }
 
 static SITE_CONFIG: LazyLock<Mutex<SiteConfig>> = LazyLock::new(|| {
@@ -43,8 +45,39 @@ static SITE_CONFIG: LazyLock<Mutex<SiteConfig>> = LazyLock::new(|| {
         theme_default: "system".to_string(),
         max_submission_size_kb: 64,
         media_base_url: Some(String::new()),
+        base_url: Some(String::new()),
     })
 });
+
+/// Resolves the dynamic system `BASE_URL` stored in `misc_config('base_url')`,
+/// falling back to `BASE_URL` / `TYYOJ_PUBLIC_URL` env or `http://localhost:7729`.
+pub async fn get_dynamic_base_url(pool: &PgPool) -> (String, String) {
+    let db_val: String = sqlx::query_scalar("SELECT value FROM misc_config WHERE key = 'base_url'")
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let trimmed_db = db_val.trim().trim_end_matches('/').to_string();
+    if !trimmed_db.is_empty() {
+        return (trimmed_db.clone(), trimmed_db);
+    }
+    let fallback = std::env::var("BASE_URL")
+        .or_else(|_| std::env::var("TYYOJ_PUBLIC_URL"))
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://localhost:7729".to_string());
+    (String::new(), fallback)
+}
+
+fn validate_system_base_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    crate::utils::sanitize::reject_script_injection(trimmed)
+        .map_err(|e| e.message.to_string())?;
+    tyyoj_shared::safety::validate_http_base_url(trimmed)
+        .map_err(|msg| msg.replace("Media Base URL", "Base URL"))
+}
 
 #[derive(Debug, Deserialize)]
 pub struct ImpersonatePayload {
@@ -315,6 +348,7 @@ pub fn router(pool: PgPool) -> Router {
         .route("/tickets/{id}/reply", post(reply_admin_ticket))
         .route("/ticket/{id}/close", post(close_admin_ticket))
         .route("/config", get(get_admin_config).put(update_admin_config))
+        .route("/settings", get(get_admin_settings).put(update_admin_settings))
         .route(
             "/cloudflared",
             get(super::cloudflared::get_cloudflared_config)
@@ -2161,6 +2195,8 @@ async fn get_admin_config(
     let mut cfg = SITE_CONFIG.lock().unwrap().clone();
     cfg.registration_open = is_registration_open(&pool).await;
     cfg.media_base_url = Some(super::media::get_media_base_url(&pool).await);
+    let (_configured_base, effective_base) = get_dynamic_base_url(&pool).await;
+    cfg.base_url = Some(effective_base);
     Json(serde_json::json!({
         "status": "success",
         "data": cfg
@@ -2221,6 +2257,34 @@ async fn update_admin_config(
         payload.media_base_url = Some(current_db_url);
     }
 
+    if let Some(ref req_base) = payload.base_url {
+        let validated_base = match validate_system_base_url(req_base) {
+            Ok(v) => v,
+            Err(msg) => {
+                return crate::error::AppError::bad_request("admin", &msg, &msg).into_response();
+            }
+        };
+        if let Err(e) = sqlx::query(
+            r#"
+            INSERT INTO misc_config (key, value, updated_at)
+            VALUES ('base_url', $1, NOW())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+            "#,
+        )
+        .bind(&validated_base)
+        .execute(&pool)
+        .await
+        {
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+                .into_response();
+        }
+        let (_cfg_b, effective_b) = get_dynamic_base_url(&pool).await;
+        payload.base_url = Some(effective_b);
+    } else {
+        let (_cfg_b, effective_b) = get_dynamic_base_url(&pool).await;
+        payload.base_url = Some(effective_b);
+    }
+
     let allow_reg_val = if payload.registration_open {
         "true"
     } else {
@@ -2247,6 +2311,158 @@ async fn update_admin_config(
         "status": "success",
         "message": "Configuration updated successfully",
         "data": payload
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AdminSettingsUpdatePayload {
+    pub base_url: Option<String>,
+    pub site_name: Option<String>,
+    pub site_code: Option<String>,
+    pub default_time_limit: Option<f64>,
+    pub default_memory_limit: Option<i64>,
+    pub registration_open: Option<bool>,
+    pub submissions_open: Option<bool>,
+    pub theme_default: Option<String>,
+    pub max_submission_size_kb: Option<i64>,
+}
+
+/// `GET /api/v2/admin/settings`: Returns site-wide settings including dynamic `BASE_URL`.
+async fn get_admin_settings(
+    _admin: RequireGlobalAdmin,
+    State(pool): State<PgPool>,
+) -> impl IntoResponse {
+    let mut cfg = SITE_CONFIG.lock().unwrap().clone();
+    cfg.registration_open = is_registration_open(&pool).await;
+    cfg.media_base_url = Some(super::media::get_media_base_url(&pool).await);
+    let (configured_base_url, base_url) = get_dynamic_base_url(&pool).await;
+    Json(serde_json::json!({
+        "status": "success",
+        "data": {
+            "base_url": base_url,
+            "configured_base_url": configured_base_url,
+            "site_name": cfg.site_name,
+            "site_code": cfg.site_code,
+            "default_time_limit": cfg.default_time_limit,
+            "default_memory_limit": cfg.default_memory_limit,
+            "registration_open": cfg.registration_open,
+            "submissions_open": cfg.submissions_open,
+            "theme_default": cfg.theme_default,
+            "max_submission_size_kb": cfg.max_submission_size_kb,
+            "media_base_url": cfg.media_base_url,
+        }
+    }))
+    .into_response()
+}
+
+/// `PUT /api/v2/admin/settings`: Validates & persists global settings (`base_url`, limits, flags).
+async fn update_admin_settings(
+    RequireGlobalAdmin(_admin): RequireGlobalAdmin,
+    State(pool): State<PgPool>,
+    crate::error::AppJson(payload): crate::error::AppJson<AdminSettingsUpdatePayload>,
+) -> impl IntoResponse {
+    if let Some(ref raw_base) = payload.base_url {
+        let validated = match validate_system_base_url(raw_base) {
+            Ok(v) => v,
+            Err(msg) => {
+                return crate::error::AppError::bad_request("admin", &msg, &msg).into_response();
+            }
+        };
+        if let Err(e) = sqlx::query(
+            r#"
+            INSERT INTO misc_config (key, value, updated_at)
+            VALUES ('base_url', $1, NOW())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+            "#,
+        )
+        .bind(&validated)
+        .execute(&pool)
+        .await
+        {
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+                .into_response();
+        }
+    }
+
+    if let Some(reg_open) = payload.registration_open
+        && let Err(e) = sqlx::query(
+            r#"
+            INSERT INTO misc_config (key, value, updated_at)
+            VALUES ('allow_registration', $1, NOW())
+            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+            "#,
+        )
+        .bind(if reg_open { "true" } else { "false" })
+        .execute(&pool)
+        .await
+    {
+        return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+            .into_response();
+    }
+
+    {
+        let mut cfg = SITE_CONFIG.lock().unwrap();
+        if let Some(name) = payload.site_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.site_name = name.to_string();
+        }
+        if let Some(code) = payload.site_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.site_code = code.to_string();
+        }
+        if let Some(tl) = payload.default_time_limit
+            && tl.is_finite()
+            && tl > 0.0
+        {
+            cfg.default_time_limit = tl;
+        }
+        if let Some(ml) = payload.default_memory_limit
+            && ml > 0
+        {
+            cfg.default_memory_limit = ml;
+        }
+        if let Some(reg) = payload.registration_open {
+            cfg.registration_open = reg;
+        }
+        if let Some(sub) = payload.submissions_open {
+            cfg.submissions_open = sub;
+        }
+        if let Some(theme) = payload.theme_default.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            cfg.theme_default = theme.to_string();
+        }
+        if let Some(sz) = payload.max_submission_size_kb
+            && sz > 0
+        {
+            cfg.max_submission_size_kb = sz;
+        }
+    }
+
+    let (configured_base_url, base_url) = get_dynamic_base_url(&pool).await;
+    let reg_open = is_registration_open(&pool).await;
+    let media_base = super::media::get_media_base_url(&pool).await;
+    let snapshot = {
+        let mut cfg = SITE_CONFIG.lock().unwrap();
+        cfg.base_url = Some(base_url.clone());
+        cfg.registration_open = reg_open;
+        cfg.media_base_url = Some(media_base);
+        cfg.clone()
+    };
+
+    Json(serde_json::json!({
+        "status": "success",
+        "message": "System settings updated successfully",
+        "data": {
+            "base_url": base_url,
+            "configured_base_url": configured_base_url,
+            "site_name": snapshot.site_name,
+            "site_code": snapshot.site_code,
+            "default_time_limit": snapshot.default_time_limit,
+            "default_memory_limit": snapshot.default_memory_limit,
+            "registration_open": snapshot.registration_open,
+            "submissions_open": snapshot.submissions_open,
+            "theme_default": snapshot.theme_default,
+            "max_submission_size_kb": snapshot.max_submission_size_kb,
+            "media_base_url": snapshot.media_base_url,
+        }
     }))
     .into_response()
 }

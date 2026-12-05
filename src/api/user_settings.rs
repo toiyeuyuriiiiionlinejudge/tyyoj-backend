@@ -31,13 +31,112 @@ pub const VALID_ACE_THEMES: &[&str] = &[
     "solarized-dark",
 ];
 
-/// Default compiler/runtime language options assignable per user profile.
-pub const VALID_DEFAULT_LANGS: &[&str] = &["CPP14", "C11", "PAS", "PP", "PY3", "JAVA"];
+/// Validates a canonical IANA timezone string using `/usr/share/zoneinfo` when
+/// installed, with canonical zone fallback for minimal builds.
+pub fn is_valid_iana_timezone(tz: &str) -> bool {
+    let clean = tz.trim();
+    if clean.is_empty()
+        || clean.len() > 64
+        || clean.starts_with('/')
+        || clean.ends_with('/')
+        || clean.contains("..")
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '+' | '-'))
+    {
+        return false;
+    }
+
+    let zone_dir = std::path::Path::new("/usr/share/zoneinfo");
+    if zone_dir.is_dir() {
+        let candidate = zone_dir.join(clean);
+        if let (Ok(base_canon), Ok(target_canon)) =
+            (zone_dir.canonicalize(), candidate.canonicalize())
+        {
+            return target_canon.starts_with(&base_canon) && target_canon.is_file();
+        }
+        return false;
+    }
+
+    matches!(
+        clean,
+        "UTC"
+            | "Etc/UTC"
+            | "Asia/Ho_Chi_Minh"
+            | "Asia/Bangkok"
+            | "Asia/Tokyo"
+            | "Asia/Seoul"
+            | "Asia/Singapore"
+            | "Asia/Shanghai"
+            | "Asia/Hong_Kong"
+            | "Asia/Taipei"
+            | "Asia/Kolkata"
+            | "Europe/London"
+            | "Europe/Paris"
+            | "Europe/Berlin"
+            | "America/New_York"
+            | "America/Chicago"
+            | "America/Denver"
+            | "America/Los_Angeles"
+            | "Australia/Sydney"
+            | "Pacific/Auckland"
+    )
+}
+
+/// Normalizes default programming language identifiers to canonical uppercase codes.
+pub fn normalize_default_programming_language(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "CPP14" | "C++14" | "CPP" | "C++" => Some("CPP14"),
+        "CPP17" | "C++17" => Some("CPP17"),
+        "CPP20" | "C++20" => Some("CPP20"),
+        "C11" | "C" => Some("C11"),
+        "PAS" | "PASCAL" | "FPC" => Some("PAS"),
+        "PP" => Some("PP"),
+        "PY3" | "PYTHON3" | "PYTHON" | "PY" => Some("PY3"),
+        "JAVA" => Some("JAVA"),
+        "JAVA21" => Some("JAVA21"),
+        _ => None,
+    }
+}
+
+fn sanitize_single_line_field(
+    raw: &str,
+    field_name: &str,
+    max_chars: usize,
+) -> Result<String, Box<Response>> {
+    let trimmed = raw.trim();
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(Box::new(bad_req(&format!(
+            "{} cannot contain control characters or newlines.",
+            field_name
+        ))));
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(Box::new(bad_req(&format!(
+            "{} must not exceed {} characters.",
+            field_name, max_chars
+        ))));
+    }
+    crate::utils::sanitize::reject_script_injection(trimmed)
+        .map_err(|e| Box::new(axum::response::IntoResponse::into_response(e)))?;
+    let cleaned = crate::utils::sanitize::sanitize_plain_title(trimmed)
+        .trim()
+        .to_string();
+    Ok(cleaned)
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct UserSettingsPayload {
+    #[serde(default, alias = "bio")]
     pub about: Option<String>,
+    #[serde(default, alias = "ui_language")]
     pub language: Option<String>,
+    #[serde(default, alias = "display_name")]
+    pub display_name_override: Option<String>,
+    pub first_name: Option<String>,
+    pub last_name: Option<String>,
+    pub school: Option<String>,
+    pub website_url: Option<String>,
     pub site_theme: Option<String>,
     pub ace_theme: Option<String>,
     pub math_engine: Option<String>,
@@ -51,6 +150,11 @@ pub struct UserSettingsPayload {
 
 #[derive(Debug, Clone)]
 pub struct OwnerSettingsData {
+    pub first_name: String,
+    pub last_name: String,
+    pub display_name_override: String,
+    pub school: String,
+    pub website_url: String,
     pub language: String,
     pub site_theme: String,
     pub ace_theme: String,
@@ -70,6 +174,11 @@ pub struct OwnerSettingsData {
 impl Default for OwnerSettingsData {
     fn default() -> Self {
         Self {
+            first_name: String::new(),
+            last_name: String::new(),
+            display_name_override: String::new(),
+            school: String::new(),
+            website_url: String::new(),
             language: "vi".into(),
             site_theme: "system".into(),
             ace_theme: "github-light".into(),
@@ -105,15 +214,21 @@ pub async fn fetch_owner_settings_data(pool: &PgPool, user_id: i32) -> OwnerSett
     ensure_profile_row(pool, user_id).await;
     let row = sqlx::query(
         r#"
-        SELECT language, site_theme, ace_theme, math_engine, timezone,
-               default_language, about, custom_script, custom_script_enabled,
-               COALESCE(avatar_url, '') AS avatar_url,
-               COALESCE(background_url, '') AS background_url,
-               background_opacity,
-               background_blur,
-               current_organization_id
-        FROM profiles
-        WHERE user_id = $1
+        SELECT COALESCE(u.first_name, '') AS first_name,
+               COALESCE(u.last_name, '') AS last_name,
+               COALESCE(p.display_name_override, '') AS display_name_override,
+               COALESCE(p.school, '') AS school,
+               COALESCE(p.website_url, '') AS website_url,
+               p.language, p.site_theme, p.ace_theme, p.math_engine, p.timezone,
+               p.default_language, p.about, p.custom_script, p.custom_script_enabled,
+               COALESCE(p.avatar_url, '') AS avatar_url,
+               COALESCE(p.background_url, '') AS background_url,
+               p.background_opacity,
+               p.background_blur,
+               p.current_organization_id
+        FROM profiles p
+        JOIN users u ON u.id = p.user_id
+        WHERE p.user_id = $1
         "#,
     )
     .bind(user_id)
@@ -124,6 +239,11 @@ pub async fn fetch_owner_settings_data(pool: &PgPool, user_id: i32) -> OwnerSett
 
     match row {
         Some(r) => OwnerSettingsData {
+            first_name: r.get::<String, _>("first_name"),
+            last_name: r.get::<String, _>("last_name"),
+            display_name_override: r.get::<String, _>("display_name_override"),
+            school: r.get::<String, _>("school"),
+            website_url: r.get::<String, _>("website_url"),
             language: r.get::<String, _>("language"),
             site_theme: r.get::<String, _>("site_theme"),
             ace_theme: r.get::<String, _>("ace_theme"),
@@ -184,27 +304,58 @@ pub async fn apply_user_settings_update(
         math_engine = Some(me);
     }
 
+    let mut first_name: Option<String> = None;
+    if let Some(ref raw) = payload.first_name {
+        first_name = Some(sanitize_single_line_field(raw, "first_name", 150)?);
+    }
+
+    let mut last_name: Option<String> = None;
+    if let Some(ref raw) = payload.last_name {
+        last_name = Some(sanitize_single_line_field(raw, "last_name", 150)?);
+    }
+
+    let mut display_name_override: Option<String> = None;
+    if let Some(ref raw) = payload.display_name_override {
+        display_name_override = Some(sanitize_single_line_field(raw, "display_name", 150)?);
+    }
+
+    let mut school: Option<String> = None;
+    if let Some(ref raw) = payload.school {
+        school = Some(sanitize_single_line_field(raw, "school", 160)?);
+    }
+
+    let mut website_url: Option<String> = None;
+    if let Some(ref raw) = payload.website_url {
+        let trimmed = raw.trim();
+        if trimmed.len() > 512 {
+            return Err(Box::new(bad_req("Website URL must not exceed 512 characters.")));
+        }
+        if trimmed.is_empty() {
+            website_url = Some(String::new());
+        } else {
+            let (clean, _) = tyyoj_shared::safety::validate_safe_http_url_syntax(trimmed, None)
+                .map_err(|msg| Box::new(bad_req(msg)))?;
+            website_url = Some(clean);
+        }
+    }
+
     let mut timezone: Option<String> = None;
     if let Some(ref tz) = payload.timezone {
         let clean = tz.trim().to_string();
-        if clean.is_empty()
-            || clean.len() > 64
-            || clean.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(Box::new(bad_req("Invalid timezone identifier.")));
+        if !is_valid_iana_timezone(&clean) {
+            return Err(Box::new(bad_req("Invalid IANA timezone identifier.")));
         }
         timezone = Some(clean);
     }
 
     let mut default_language: Option<String> = None;
     if let Some(ref def_lang) = payload.default_language {
-        let dl = def_lang.trim().to_uppercase();
-        if !VALID_DEFAULT_LANGS.contains(&dl.as_str()) {
+        let Some(dl) = normalize_default_programming_language(def_lang) else {
             return Err(Box::new(bad_req(
-                "Invalid default language. Allowed: CPP14, C11, PAS, PP, PY3, JAVA.",
+                "Invalid default language. Allowed: CPP14, CPP17, CPP20, C11, PAS, PP, PY3, JAVA, JAVA21.",
             )));
-        }
-        default_language = Some(dl);
+        };
+        default_language = Some(dl.to_string());
     }
 
     if let Some(ref about) = payload.about {
@@ -261,6 +412,25 @@ pub async fn apply_user_settings_update(
 
     ensure_profile_row(pool, user_id).await;
 
+    if first_name.is_some() || last_name.is_some() {
+        let ures = sqlx::query(
+            r#"
+            UPDATE users
+            SET first_name = COALESCE($2, first_name),
+                last_name = COALESCE($3, last_name)
+            WHERE id = $1
+            "#,
+        )
+        .bind(user_id)
+        .bind(first_name)
+        .bind(last_name)
+        .execute(pool)
+        .await;
+        if let Err(e) = ures {
+            return Err(Box::new(err_resp(StatusCode::INTERNAL_SERVER_ERROR, e)));
+        }
+    }
+
     let res = sqlx::query(
         r#"
         UPDATE profiles
@@ -273,7 +443,10 @@ pub async fn apply_user_settings_update(
             about = COALESCE($8, about),
             custom_script = COALESCE($9, custom_script),
             custom_script_enabled = COALESCE($10, custom_script_enabled),
-            current_organization_id = CASE WHEN $11 THEN $12 ELSE current_organization_id END
+            current_organization_id = CASE WHEN $11 THEN $12 ELSE current_organization_id END,
+            display_name_override = COALESCE($13, display_name_override),
+            school = COALESCE($14, school),
+            website_url = COALESCE($15, website_url)
         WHERE user_id = $1
         "#,
     )
@@ -289,6 +462,9 @@ pub async fn apply_user_settings_update(
     .bind(payload.custom_script_enabled)
     .bind(update_org)
     .bind(new_org_id)
+    .bind(display_name_override)
+    .bind(school)
+    .bind(website_url)
     .execute(pool)
     .await;
 
@@ -399,13 +575,21 @@ async fn build_full_settings_response(pool: &PgPool, user: &AuthUser) -> Respons
         "data": {
             "username": user.username,
             "email": user.email,
+            "first_name": settings.first_name,
+            "last_name": settings.last_name,
+            "display_name": settings.display_name_override,
+            "display_name_override": settings.display_name_override,
+            "school": settings.school,
+            "website_url": settings.website_url,
             "language": settings.language,
+            "ui_language": settings.language,
             "site_theme": settings.site_theme,
             "ace_theme": settings.ace_theme,
             "math_engine": settings.math_engine,
             "timezone": settings.timezone,
             "default_language": settings.default_language,
             "about": settings.about,
+            "bio": settings.about,
             "avatar_url": settings.avatar_url,
             "background_url": settings.background_url,
             "background_opacity": settings.background_opacity,

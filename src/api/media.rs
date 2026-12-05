@@ -194,6 +194,68 @@ fn is_safe_inline_media(content_type: &str, filename: &str) -> bool {
     )
 }
 
+/// Validates magic-byte headers whenever a claimed filename or MIME type denotes
+/// a raster image (`png`, `jpg`/`jpeg`, `webp`, `gif`) or `pdf`, blocking spoofed payloads.
+pub fn validate_claimed_media_magic(
+    content_type: &str,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(), &'static str> {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let lower = filename.to_ascii_lowercase();
+
+    let is_png = mime == "image/png" || lower.ends_with(".png");
+    let is_jpeg = mime == "image/jpeg" || mime == "image/jpg" || lower.ends_with(".jpg") || lower.ends_with(".jpeg");
+    let is_webp = mime == "image/webp" || lower.ends_with(".webp");
+    let is_gif = mime == "image/gif" || lower.ends_with(".gif");
+    let is_pdf = mime == "application/pdf" || lower.ends_with(".pdf");
+
+    if is_png {
+        return if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Ok(())
+        } else {
+            Err("Invalid PNG file signature (magic bytes mismatch).")
+        };
+    }
+    if is_jpeg {
+        return if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
+            Ok(())
+        } else {
+            Err("Invalid JPEG file signature (magic bytes mismatch).")
+        };
+    }
+    if is_webp {
+        return if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+            Ok(())
+        } else {
+            Err("Invalid WEBP file signature (magic bytes mismatch).")
+        };
+    }
+    if is_gif {
+        return if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            Ok(())
+        } else {
+            Err("Invalid GIF file signature (magic bytes mismatch).")
+        };
+    }
+    if is_pdf {
+        return if bytes.starts_with(b"%PDF-") {
+            Ok(())
+        } else {
+            Err("Invalid PDF file signature (expected %PDF- header).")
+        };
+    }
+    if mime.starts_with("image/") && mime != "image/svg+xml" {
+        return Err("Unsupported image format. Allowed raster formats: PNG, JPEG, WEBP, GIF.");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct UpdateBaseUrlPayload {
     pub media_base_url: String,
@@ -454,6 +516,10 @@ pub async fn store_media_bytes(
 
     let original_filename = sanitize_filename(raw_filename);
     let content_type = infer_content_type(provided_mime, &original_filename);
+    if let Err(reason) = validate_claimed_media_magic(&content_type, &original_filename, &file_bytes)
+    {
+        return crate::error::AppError::bad_request("media", reason, reason).into_response();
+    }
     let id = generate_hex64_id();
 
     let mut hasher = Sha256::new();

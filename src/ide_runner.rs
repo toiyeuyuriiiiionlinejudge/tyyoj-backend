@@ -1,49 +1,64 @@
-//! Live IDE code runner endpoint (`/api/v2/ide/run`) executing single snippets or
-//! up to 10-testcase batches inside isolated `--network=none` Podman containers.
+//! Live IDE Execution Runner Proxy (`POST /api/v2/ide/run`).
+//!
+//! Forwards authenticated Live IDE single runs and up-to-10 testcase batch runs
+//! over an internal-only HTTP boundary (`tyyoj-ide-net`) to the dedicated
+//! `tyyoj-ide-runner` service (`port 8090`), enforcing user bans, problem visibility,
+//! and DB problem limits. Runner connectivity errors, missing compilers, or `IE`
+//! verdicts are mapped strictly to `AppError` (`subsystem = "ide"`) so
+//! `error_logger_middleware` persists diagnostics into `system_error_logs` while
+//! returning only safe `error_id` references to regular users.
 
 use axum::{
-    extract::State,
+    extract::{Json, State},
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
-use std::os::unix::fs::PermissionsExt;
+use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::process::Command;
-use uuid::Uuid;
 
-use crate::permissions::AuthUser;
+use crate::error::{AppError, ErrorDiagnostics};
+use crate::permissions::{AuthUser, OptionalAuthUser};
 
-const MAX_IDE_CODE_BYTES: usize = 128 * 1024;
-const MAX_IDE_INPUT_BYTES: usize = 1024 * 1024;
-const MAX_BATCH_TESTCASES: usize = 10;
-const MAX_STDOUT_BYTES: usize = 64 * 1024;
+const MAX_CODE_BYTES: usize = 128 * 1024;
+const MAX_INPUT_BYTES: usize = 1024 * 1024;
+const MAX_BATCH_CASES: usize = 10;
 
+/// Single custom testcase entry accepted by `POST /api/v2/ide/run`.
 #[derive(Debug, Deserialize)]
 pub struct IdeTestcaseInput {
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
     pub input: String,
-    #[serde(default)]
+    #[serde(default, alias = "expected_output")]
     pub expected: Option<String>,
 }
 
+/// Request payload for `POST /api/v2/ide/run`.
 #[derive(Debug, Deserialize)]
 pub struct IdeRunRequest {
     pub language: String,
-    pub code: String,
-    pub input: Option<String>,
-    pub problem_code: Option<String>,
-    pub time_limit: Option<f64>,
-    pub memory_limit: Option<i64>, // MB
+    #[serde(alias = "code")]
+    pub source_code: String,
+    #[serde(default, alias = "input")]
+    pub stdin: String,
     #[serde(default)]
-    pub tests: Option<Vec<IdeTestcaseInput>>,
+    pub problem_code: Option<String>,
+    #[serde(default)]
+    pub contest_key: Option<String>,
+    #[serde(default)]
+    pub time_limit: Option<f64>,
+    #[serde(default)]
+    pub memory_limit: Option<u64>,
+    #[serde(default, alias = "tests")]
+    pub testcases: Option<Vec<IdeTestcaseInput>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Per-testcase result entry returned to the frontend and E2E clients.
+#[derive(Debug, Serialize)]
 pub struct IdeTestcaseResult {
     pub id: String,
     pub status: String,
@@ -51,57 +66,228 @@ pub struct IdeTestcaseResult {
     pub stderr: String,
     pub compile_output: String,
     pub time_used: f64,
-    pub memory_used: i64,
-    pub time_ms: i64,
-    pub memory_kb: i64,
+    pub memory_used: u64,
+    pub time_ms: u64,
+    pub memory_kb: u64,
     pub exit_code: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_output: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub matched: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed: Option<bool>,
 }
 
+/// Public JSON response shape for `POST /api/v2/ide/run`.
 #[derive(Debug, Serialize)]
 pub struct IdeRunResponse {
-    pub status: String, // "OK", "CE", "TLE", "MLE", "RTE", "OLE"
+    pub status: String,
     pub stdout: String,
     pub stderr: String,
     pub compile_output: String,
-    pub time_used: f64, // seconds
-    pub memory_used: i64, // KB
-    pub time_ms: i64,
-    pub memory_kb: i64,
+    pub time_used: f64,
+    pub memory_used: u64,
+    pub time_ms: u64,
+    pub memory_kb: u64,
     pub exit_code: i32,
     pub applied_time_limit: f64,
-    pub applied_memory_limit: i64, // MB
+    pub applied_memory_limit: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub results: Option<Vec<IdeTestcaseResult>>,
 }
 
-fn normalize_output_compare(text: &str) -> String {
-    let normalized = text.replace("\r\n", "\n");
-    let lines: Vec<&str> = normalized.split('\n').map(str::trim_end).collect();
-    let mut end = lines.len();
-    while end > 0 && lines[end - 1].is_empty() {
-        end -= 1;
+#[derive(Debug, Serialize)]
+struct ProxyRunnerTestInput<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: &'a Option<String>,
+    input: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct ProxyRunnerRequest<'a> {
+    language: &'a str,
+    code: &'a str,
+    time_limit_ms: u64,
+    memory_limit_mb: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tests: Option<Vec<ProxyRunnerTestInput<'a>>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProxyRunnerCaseResponse {
+    id: Option<String>,
+    status: String,
+    #[serde(default)]
+    stdout: String,
+    #[serde(default)]
+    stderr: String,
+    #[serde(default)]
+    compile_output: String,
+    #[serde(default)]
+    time_ms: u64,
+    #[serde(default)]
+    memory_kb: u64,
+    #[serde(default)]
+    exit_code: i32,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProxyRunnerResponse {
+    status: String,
+    #[serde(default)]
+    stdout: String,
+    #[serde(default)]
+    stderr: String,
+    #[serde(default)]
+    compile_output: String,
+    #[serde(default)]
+    time_ms: u64,
+    #[serde(default)]
+    memory_kb: u64,
+    #[serde(default)]
+    exit_code: i32,
+    #[serde(default)]
+    results: Option<Vec<ProxyRunnerCaseResponse>>,
+}
+
+fn shared_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(45))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn resolve_runner_base_url() -> String {
+    let raw = std::env::var("IDE_RUNNER_URL")
+        .or_else(|_| std::env::var("TYYOJ_IDE_RUNNER_URL"))
+        .unwrap_or_else(|_| "http://127.0.0.1:8090".to_string());
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        "http://127.0.0.1:8090".to_string()
+    } else {
+        trimmed.to_string()
     }
-    lines[..end].join("\n")
+}
+
+fn is_production_env() -> bool {
+    std::env::var("TYYOJ_ENV")
+        .or_else(|_| std::env::var("APP_ENV"))
+        .map(|v| {
+            let l = v.trim().to_ascii_lowercase();
+            l == "production" || l == "prod"
+        })
+        .unwrap_or(false)
+}
+
+fn resolve_runner_secret() -> Result<String, &'static str> {
+    if let Ok(s) = std::env::var("IDE_RUNNER_SECRET").or_else(|_| std::env::var("TYYOJ_IDE_RUNNER_SECRET"))
+    {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    if is_production_env() {
+        Err("IDE_RUNNER_SECRET is not configured in production environment")
+    } else {
+        Ok("tyyoj-dev-ide-runner-secret".to_string())
+    }
+}
+
+/// Probes the dedicated `tyyoj-ide-runner` health endpoint for `/api/health`.
+pub async fn ping_ide_runner() -> bool {
+    let url = format!("{}/health", resolve_runner_base_url());
+    let Ok(resp) = tokio::time::timeout(
+        Duration::from_secs(2),
+        shared_http_client().get(&url).send(),
+    )
+    .await
+    else {
+        return false;
+    };
+    let Ok(resp) = resp else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
+    }
+    let Ok(bytes) = resp.bytes().await else {
+        return false;
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "ok"))
+        .unwrap_or(false)
+}
+
+/// Normalizes language identifiers to canonical keys supported by `tyyoj-ide-runner`.
+pub fn canonical_ide_language(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cpp14" | "c++14" | "cpp" | "c++" => Some("CPP14"),
+        "cpp17" | "c++17" => Some("CPP17"),
+        "cpp20" | "c++20" => Some("CPP20"),
+        "c11" | "c" => Some("C11"),
+        "python3" | "python" | "py3" | "py" => Some("PY3"),
+        "java" | "java21" => Some("JAVA21"),
+        "pascal" | "fpc" | "pas" | "pp" => Some("PAS"),
+        _ => None,
+    }
+}
+
+/// Maps `tyyoj-ide-runner` internal verdicts (`RE`) to API-compatible labels (`RTE`).
+pub fn map_runner_status_to_api(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "OK" => "OK",
+        "CE" => "CE",
+        "RE" | "RTE" | "WA" | "SIG" => "RTE",
+        "TLE" => "TLE",
+        "MLE" => "MLE",
+        "OLE" => "OLE",
+        _ => "IE",
+    }
+}
+
+/// Trims trailing horizontal whitespace per line and trailing empty lines, matching
+/// standard judge whitespace-tolerant output comparison.
+pub fn normalize_output_compare(actual: &str, expected: &str) -> bool {
+    fn norm(s: &str) -> Vec<String> {
+        let mut lines: Vec<String> = s
+            .replace("\r\n", "\n")
+            .lines()
+            .map(|l| l.trim_end().to_string())
+            .collect();
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines
+    }
+    norm(actual) == norm(expected)
 }
 
 async fn resolve_ide_limits(
     pool: &PgPool,
     user: &AuthUser,
-    req: &IdeRunRequest,
-) -> Result<(f64, i64), Box<Response>> {
-    if let Some(ref code) = req.problem_code {
+    problem_code: Option<&str>,
+    client_time_limit: Option<f64>,
+    client_memory_limit_mb: Option<u64>,
+) -> Result<(u64, u64), Box<Response>> {
+    if let Some(code) = problem_code.map(str::trim).filter(|c| !c.is_empty()) {
         let p_res = sqlx::query(
-            "SELECT id, time_limit, memory_limit, is_public, author_id, is_organization_private, organization_id::bigint AS organization_id FROM problems WHERE code = $1",
+            "SELECT id, time_limit::double precision AS time_limit, memory_limit, is_public, author_id, is_organization_private, organization_id::bigint AS organization_id FROM problems WHERE code = $1",
         )
         .bind(code)
         .fetch_optional(pool)
         .await;
 
-        match p_res {
+        return match p_res {
             Ok(Some(p)) => {
                 let prob_id: i32 = p.get("id");
                 let is_public: bool = p.get("is_public");
@@ -115,7 +301,7 @@ async fn resolve_ide_limits(
                     return Err(Box::new(
                         crate::error::sanitized_error(
                             StatusCode::FORBIDDEN,
-                            "User banned from this problem attempted Live IDE run",
+                            "User banned on target problem attempted Live IDE run",
                         )
                         .into_response(),
                     ));
@@ -143,8 +329,9 @@ async fn resolve_ide_limits(
 
                 let tl: f64 = p.get("time_limit");
                 let ml_kb: i32 = p.get("memory_limit");
-                let ml_mb = ((ml_kb as f64) / 1024.0).ceil() as i64;
-                Ok((tl.clamp(0.5, 10.0), ml_mb.clamp(16, 512)))
+                let time_ms = ((tl * 1000.0).round() as u64).clamp(250, 10_000);
+                let mem_mb = ((ml_kb as f64 / 1024.0).ceil() as u64).clamp(16, 512);
+                Ok((time_ms, mem_mb))
             }
             Ok(None) => Err(Box::new(
                 crate::error::sanitized_error(
@@ -156,527 +343,382 @@ async fn resolve_ide_limits(
             Err(e) => Err(Box::new(
                 crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
             )),
-        }
-    } else {
-        let tl = req.time_limit.unwrap_or(2.0).clamp(0.5, 5.0);
-        let ml = req.memory_limit.unwrap_or(256).clamp(16, 512);
-        Ok((tl, ml))
+        };
     }
-}
 
-async fn prepare_language_workspace(
-    temp_dir: &str,
-    lang_upper: &str,
-    raw_language: &str,
-    code: &str,
-    applied_memory_limit: i64,
-) -> Result<(Option<String>, String), Box<Response>> {
-    let (filename, compile_cmd, run_cmd) = match lang_upper {
-        "CPP" | "CPP14" | "CPP20" | "CPP23" => (
-            "code.cpp",
-            Some("g++ -O3 -std=c++14 code.cpp -o prog".to_string()),
-            "./prog < input.txt".to_string(),
-        ),
-        "C" | "C11" => (
-            "code.c",
-            Some("gcc -O3 -std=c11 code.c -o prog".to_string()),
-            "./prog < input.txt".to_string(),
-        ),
-        "PAS" | "PP" | "PASCAL" => (
-            "code.pas",
-            Some("fpc -O2 code.pas -oprog".to_string()),
-            "./prog < input.txt".to_string(),
-        ),
-        "JAVA" => (
-            "Main.java",
-            Some("javac Main.java".to_string()),
-            format!("java -Xmx{}m Main < input.txt", applied_memory_limit),
-        ),
-        "PY3" | "PYTHON" | "PY" | "PYTHON3" => (
-            "code.py",
-            None,
-            "python3 code.py < input.txt".to_string(),
-        ),
-        _ => {
-            return Err(Box::new(
-                (
-                    StatusCode::BAD_REQUEST,
-                    Json(serde_json::json!({
-                        "error": format!("Unsupported language: {}", raw_language)
-                    })),
-                )
-                    .into_response(),
-            ));
-        }
-    };
-
-    let src_path = format!("{}/{}", temp_dir, filename);
-    tokio::fs::write(&src_path, code).await.map_err(|e| {
-        Box::new(crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response())
-    })?;
-    let _ = std::fs::set_permissions(&src_path, std::fs::Permissions::from_mode(0o666));
-    Ok((compile_cmd, run_cmd))
-}
-
-async fn compile_in_sandbox(
-    temp_dir: &str,
-    compile_cmd: &str,
-) -> Result<(), (String, String, i32)> {
-    let compile_container = format!("tyyoj_ide_compile_{}", Uuid::new_v4());
-    let compile_fut = Command::new("podman")
-        .current_dir(temp_dir)
-        .args([
-            "run",
-            "--rm",
-            "--name",
-            &compile_container,
-            "--network=none",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--pids-limit=32",
-            "--memory=512m",
-            "--memory-swap=512m",
-            "--user",
-            "65534:65534",
-            "-v",
-            "/usr:/usr:ro",
-            "-v",
-            "/lib:/lib:ro",
-            "-v",
-            "/lib64:/lib64:ro",
-            "-v",
-            "/bin:/bin:ro",
-            "-v",
-            "/etc:/etc:ro",
-            "-v",
-            &format!("{}:/work:rw", temp_dir),
-            "-w",
-            "/work",
-            "tyyoj-runner:latest",
-            "sh",
-            "-c",
-            compile_cmd,
-        ])
-        .output();
-
-    match tokio::time::timeout(Duration::from_secs(15), compile_fut).await {
-        Ok(Ok(out)) => {
-            if out.status.success() {
-                Ok(())
-            } else {
-                let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-                let combined = match (stdout.trim().is_empty(), stderr.trim().is_empty()) {
-                    (false, false) => format!("{}\n{}", stdout.trim_end(), stderr.trim_end()),
-                    (false, true) => stdout.clone(),
-                    (true, _) => stderr.clone(),
-                };
-                let code = out.status.code().unwrap_or(1);
-                Err((stderr, combined, code))
-            }
-        }
-        Ok(Err(e)) => {
-            tracing::error!("IDE compilation execution failure: {}", e);
-            Err((
-                "IDE compilation service unavailable".to_string(),
-                "IDE compilation service unavailable".to_string(),
-                -1,
-            ))
-        }
-        Err(_) => {
-            let _ = Command::new("podman")
-                .args(["kill", &compile_container])
-                .output()
-                .await;
-            let msg = "Compilation timed out (15s limit)".to_string();
-            Err((msg.clone(), msg, 124))
-        }
-    }
-}
-
-struct SandboxExecCtx<'a> {
-    temp_dir: &'a str,
-    run_cmd: &'a str,
-    problem_code: Option<&'a str>,
-    lang_upper: &'a str,
-    applied_time_limit: f64,
-    applied_memory_limit: i64,
-}
-
-async fn run_single_case_in_sandbox(
-    ctx: &SandboxExecCtx<'_>,
-    input_content: &str,
-    tc_id: String,
-    expected: Option<String>,
-) -> Result<IdeTestcaseResult, Box<Response>> {
-    let input_path = format!("{}/input.txt", ctx.temp_dir);
-    tokio::fs::write(&input_path, input_content)
-        .await
-        .map_err(|e| {
-            Box::new(crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response())
-        })?;
-    let _ = std::fs::set_permissions(&input_path, std::fs::Permissions::from_mode(0o666));
-
-    let container_name = format!("tyyoj-ide-{}", Uuid::new_v4());
-    let timed_run_cmd = format!("/usr/bin/time -f \"RESOURCE: %e %M\" sh -c \"{}\"", ctx.run_cmd);
-    let memory_str = format!("{}m", ctx.applied_memory_limit);
-
-    let child = match Command::new("podman")
-        .current_dir(ctx.temp_dir)
-        .args([
-            "run",
-            "--rm",
-            "--name",
-            &container_name,
-            "--network=none",
-            "--read-only",
-            "--cap-drop=ALL",
-            "--security-opt=no-new-privileges",
-            "--pids-limit=32",
-            "--memory",
-            &memory_str,
-            "--memory-swap",
-            &memory_str,
-            "--cpus=1.0",
-            "--user",
-            "65534:65534",
-            "-v",
-            "/usr:/usr:ro",
-            "-v",
-            "/lib:/lib:ro",
-            "-v",
-            "/lib64:/lib64:ro",
-            "-v",
-            "/bin:/bin:ro",
-            "-v",
-            "/etc:/etc:ro",
-            "-v",
-            &format!("{}:/work:rw", ctx.temp_dir),
-            "-w",
-            "/work",
-            "tyyoj-runner:latest",
-            "sh",
-            "-c",
-            &timed_run_cmd,
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::error!("IDE runner spawn failure: {}", e);
-            return Err(Box::new(
-                crate::error::sanitized_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "IDE sandbox runner unavailable",
-                )
-                .into_response(),
-            ));
-        }
-    };
-
-    let timeout_duration = Duration::from_secs_f64(ctx.applied_time_limit + 1.2);
-    let stream_entry = crate::utils::redis_cache::xadd_priority_job(
-        "p0",
-        0,
-        ctx.problem_code.unwrap_or("live-ide"),
-        ctx.lang_upper,
+    let mut default_time_s = 2.0_f64;
+    let mut default_mem_kb = 262144_i64;
+    if let Ok(rows) = sqlx::query(
+        "SELECT key, value FROM misc_config WHERE key IN ('default_time_limit', 'default_memory_limit')",
     )
-    .await;
-    let res = tokio::time::timeout(timeout_duration, child.wait_with_output()).await;
-    if let Some(ref entry_id) = stream_entry {
-        crate::utils::redis_cache::xack_priority_job("p0", entry_id).await;
-    }
-
-    if res.is_err() {
-        let _ = Command::new("podman")
-            .args(["kill", &container_name])
-            .output()
-            .await;
-        let tle_msg = format!("Time limit exceeded ({}s)", ctx.applied_time_limit);
-        let time_ms = (ctx.applied_time_limit * 1000.0).round() as i64;
-        return Ok(IdeTestcaseResult {
-            id: tc_id,
-            status: "TLE".to_string(),
-            stdout: String::new(),
-            stderr: tle_msg,
-            compile_output: String::new(),
-            time_used: ctx.applied_time_limit,
-            memory_used: 0,
-            time_ms,
-            memory_kb: 0,
-            exit_code: 124,
-            matched: expected.as_ref().map(|_| false),
-            expected,
-        });
-    }
-
-    match res {
-        Ok(Ok(output)) => {
-            let exit_code = output.status.code().unwrap_or(-1);
-            let mut raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let raw_stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-            let mut parsed_time = 0.0;
-            let mut parsed_mem = 0i64;
-            let mut clean_stderr_lines = Vec::new();
-
-            for line in raw_stderr.lines() {
-                if line.starts_with("RESOURCE:") {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 3 {
-                        if let Ok(t) = parts[1].parse::<f64>() {
-                            parsed_time = t;
-                        }
-                        if let Ok(m) = parts[2].parse::<i64>() {
-                            parsed_mem = m;
-                        }
-                    }
-                } else {
-                    clean_stderr_lines.push(line);
-                }
+    .fetch_all(pool)
+    .await
+    {
+        for r in rows {
+            let key: String = r.get("key");
+            let val: String = r.get("value");
+            if key == "default_time_limit"
+                && let Ok(parsed) = val.trim().parse::<f64>()
+                && parsed.is_finite()
+                && parsed > 0.0
+            {
+                default_time_s = parsed;
+            } else if key == "default_memory_limit"
+                && let Ok(parsed) = val.trim().parse::<i64>()
+                && parsed > 0
+            {
+                default_mem_kb = parsed;
             }
-
-            let cleaned_stderr = clean_stderr_lines.join("\n");
-            let status = if raw_stdout.len() > MAX_IDE_INPUT_BYTES {
-                raw_stdout.truncate(MAX_STDOUT_BYTES);
-                "OLE"
-            } else if exit_code == 137 {
-                "MLE"
-            } else if exit_code == 0 {
-                if raw_stdout.len() > MAX_STDOUT_BYTES {
-                    raw_stdout.truncate(MAX_STDOUT_BYTES);
-                    "OLE"
-                } else {
-                    "OK"
-                }
-            } else {
-                "RTE"
-            };
-
-            let matched = expected.as_ref().map(|exp| {
-                status == "OK" && normalize_output_compare(&raw_stdout) == normalize_output_compare(exp)
-            });
-
-            Ok(IdeTestcaseResult {
-                id: tc_id,
-                status: status.to_string(),
-                stdout: raw_stdout,
-                stderr: cleaned_stderr,
-                compile_output: String::new(),
-                time_used: parsed_time,
-                memory_used: parsed_mem,
-                time_ms: (parsed_time * 1000.0).round() as i64,
-                memory_kb: parsed_mem,
-                exit_code,
-                expected,
-                matched,
-            })
         }
-        Ok(Err(e)) => Err(Box::new(
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("Execution failed: {}", e) })),
-            )
-                .into_response(),
-        )),
-        Err(_) => unreachable!(),
     }
+
+    let max_mem_mb = ((default_mem_kb as f64 / 1024.0).ceil() as u64).clamp(16, 512);
+    let eff_time_s = client_time_limit
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| t.clamp(0.25, 10.0))
+        .unwrap_or(default_time_s);
+    let eff_mem_mb = client_memory_limit_mb
+        .map(|m| m.clamp(16, 512))
+        .unwrap_or(max_mem_mb);
+    let time_ms = ((eff_time_s * 1000.0).round() as u64).clamp(250, 10_000);
+    Ok((time_ms, eff_mem_mb))
 }
 
+fn ide_service_error(
+    step: &str,
+    admin_detail: String,
+    stderr: Option<String>,
+    extra: Value,
+) -> AppError {
+    AppError::with_diagnostics(
+        StatusCode::BAD_GATEWAY,
+        "ide",
+        "Live IDE execution service is temporarily unavailable.",
+        admin_detail,
+        ErrorDiagnostics {
+            step: Some(step.to_string()),
+            stderr,
+            hint: Some(
+                "Verify tyyoj-ide-runner container health, IDE_RUNNER_URL, and IDE_RUNNER_SECRET."
+                    .to_string(),
+            ),
+            extra: Some(extra),
+            ..Default::default()
+        },
+    )
+}
+
+/// Handles `POST /api/v2/ide/run`: validates permissions, code/inputs, applies problem limits,
+/// delegates execution to `tyyoj-ide-runner`, and reports runner IE failures via `AppError`.
 pub async fn run_live_ide(
-    user: AuthUser,
+    OptionalAuthUser(auth): OptionalAuthUser,
     State(pool): State<PgPool>,
-    crate::error::AppJson(req): crate::error::AppJson<IdeRunRequest>,
+    crate::error::AppJson(payload): crate::error::AppJson<IdeRunRequest>,
 ) -> impl IntoResponse {
+    let Some(user) = auth else {
+        return AppError::with_diagnostics(
+            StatusCode::UNAUTHORIZED,
+            "ide",
+            "Please sign in to use the Live IDE.",
+            "Unauthenticated request to POST /api/v2/ide/run",
+            ErrorDiagnostics::default(),
+        )
+        .into_response();
+    };
+
     if user.is_banned {
         return crate::error::sanitized_error(StatusCode::FORBIDDEN, "Banned user denied IDE run")
             .into_response();
     }
 
-    if req.code.len() > MAX_IDE_CODE_BYTES {
-        return crate::error::bad_req("Source code exceeds 128 KiB limit.");
+    let Some(lang) = canonical_ide_language(&payload.language) else {
+        return AppError::bad_request(
+            "ide",
+            "Unsupported programming language for Live IDE.",
+            format!("Unsupported Live IDE language: {}", payload.language),
+        )
+        .into_response();
+    };
+
+    if payload.source_code.trim().is_empty() {
+        return AppError::bad_request("ide", "Source code cannot be empty.", "Empty source code")
+            .into_response();
+    }
+    if payload.source_code.len() > MAX_CODE_BYTES {
+        return AppError::bad_request(
+            "ide",
+            "Source code exceeds the 128 KiB Live IDE limit.",
+            format!("Source size {} bytes > {}", payload.source_code.len(), MAX_CODE_BYTES),
+        )
+        .into_response();
+    }
+    if payload.stdin.len() > MAX_INPUT_BYTES {
+        return AppError::bad_request(
+            "ide",
+            "Standard input exceeds the 1 MiB limit.",
+            format!("Stdin size {} bytes > {}", payload.stdin.len(), MAX_INPUT_BYTES),
+        )
+        .into_response();
     }
 
-    if let Some(ref tests) = req.tests {
-        if tests.len() > MAX_BATCH_TESTCASES {
-            return crate::error::bad_req("Batch execution supports at most 10 testcases per run.");
+    if let Some(ref cases) = payload.testcases {
+        if cases.len() > MAX_BATCH_CASES {
+            return AppError::bad_request(
+                "ide",
+                "At most 10 testcases can be executed in a single Live IDE batch run.",
+                format!("Batch testcase count {} > {}", cases.len(), MAX_BATCH_CASES),
+            )
+            .into_response();
         }
-        for tc in tests {
-            if tc.input.len() > MAX_IDE_INPUT_BYTES {
-                return crate::error::bad_req("Testcase input exceeds 1 MiB limit.");
+        for (idx, tc) in cases.iter().enumerate() {
+            if tc.input.len() > MAX_INPUT_BYTES {
+                return AppError::bad_request(
+                    "ide",
+                    format!("Testcase #{} input exceeds the 1 MiB limit.", idx + 1),
+                    format!("Testcase {} input size {} > {}", idx + 1, tc.input.len(), MAX_INPUT_BYTES),
+                )
+                .into_response();
             }
         }
-    } else if req.input.as_ref().is_some_and(|inp| inp.len() > MAX_IDE_INPUT_BYTES) {
-        return crate::error::bad_req("Input exceeds 1 MiB limit.");
     }
 
-    let (applied_time_limit, applied_memory_limit) = match resolve_ide_limits(&pool, &user, &req).await {
+    let (time_limit_ms, memory_limit_mb) = match resolve_ide_limits(
+        &pool,
+        &user,
+        payload.problem_code.as_deref(),
+        payload.time_limit,
+        payload.memory_limit,
+    )
+    .await
+    {
         Ok(limits) => limits,
         Err(resp) => return *resp,
     };
 
-    let run_id = Uuid::new_v4().to_string();
-    let temp_dir = format!("/tmp/tyyoj_ide_{}", run_id);
-    if let Err(e) = tokio::fs::create_dir_all(&temp_dir).await {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("Failed to create workspace: {}", e) })),
-        )
-            .into_response();
-    }
-    let _ = std::fs::set_permissions(&temp_dir, std::fs::Permissions::from_mode(0o777));
-
-    let lang_upper = req.language.to_uppercase();
-    let (compile_cmd, run_cmd) = match prepare_language_workspace(
-        &temp_dir,
-        &lang_upper,
-        &req.language,
-        &req.code,
-        applied_memory_limit,
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(resp) => {
-            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-            return *resp;
-        }
-    };
-
-    let is_batch = req.tests.as_ref().is_some_and(|t| !t.is_empty());
-
-    if let Some(ref c_cmd) = compile_cmd
-        && let Err((stderr, compile_output, exit_code)) = compile_in_sandbox(&temp_dir, c_cmd).await
-    {
-        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-        if exit_code == -1 {
-            return crate::error::sanitized_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "IDE compilation service unavailable",
+    let secret = match resolve_runner_secret() {
+        Ok(s) => s,
+        Err(msg) => {
+            return ide_service_error(
+                "ide_runner_config",
+                msg.to_string(),
+                None,
+                json!({ "language": lang }),
             )
             .into_response();
         }
-        let batch_results = if is_batch {
-            req.tests.as_ref().map(|tests| {
-                tests
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, tc)| IdeTestcaseResult {
-                        id: tc.id.clone().unwrap_or_else(|| format!("test-{}", idx + 1)),
-                        status: "CE".to_string(),
-                        stdout: String::new(),
-                        stderr: stderr.clone(),
-                        compile_output: compile_output.clone(),
-                        time_used: 0.0,
-                        memory_used: 0,
-                        time_ms: 0,
-                        memory_kb: 0,
-                        exit_code,
-                        matched: tc.expected.as_ref().map(|_| false),
-                        expected: tc.expected.clone(),
-                    })
-                    .collect()
-            })
-        } else {
-            None
-        };
-        return Json(IdeRunResponse {
-            status: "CE".to_string(),
-            stdout: String::new(),
-            stderr,
-            compile_output,
-            time_used: 0.0,
-            memory_used: 0,
-            time_ms: 0,
-            memory_kb: 0,
-            exit_code,
-            applied_time_limit,
-            applied_memory_limit,
-            results: batch_results,
-        })
-        .into_response();
-    }
-
-    let exec_ctx = SandboxExecCtx {
-        temp_dir: &temp_dir,
-        run_cmd: &run_cmd,
-        problem_code: req.problem_code.as_deref(),
-        lang_upper: &lang_upper,
-        applied_time_limit,
-        applied_memory_limit,
     };
 
-    if let Some(tests) = req.tests.filter(|t| !t.is_empty()) {
-        let mut results = Vec::with_capacity(tests.len());
-        let mut overall_status = "OK".to_string();
-        let mut max_time = 0.0f64;
-        let mut max_mem = 0i64;
+    let tests_proxy = payload.testcases.as_ref().map(|cases| {
+        cases
+            .iter()
+            .map(|c| ProxyRunnerTestInput {
+                id: &c.id,
+                input: c.input.as_str(),
+            })
+            .collect::<Vec<_>>()
+    });
+    let stdin_proxy = if tests_proxy.is_some() {
+        None
+    } else {
+        Some(payload.stdin.as_str())
+    };
 
-        for (idx, tc) in tests.into_iter().enumerate() {
-            let tc_id = tc.id.unwrap_or_else(|| format!("test-{}", idx + 1));
-            match run_single_case_in_sandbox(&exec_ctx, &tc.input, tc_id, tc.expected).await {
-                Ok(res) => {
-                    if res.time_used > max_time {
-                        max_time = res.time_used;
-                    }
-                    if res.memory_used > max_mem {
-                        max_mem = res.memory_used;
-                    }
-                    if overall_status == "OK" && res.status != "OK" {
-                        overall_status = res.status.clone();
-                    }
-                    results.push(res);
-                }
-                Err(resp) => {
-                    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-                    return *resp;
-                }
-            }
+    let runner_req = ProxyRunnerRequest {
+        language: lang,
+        code: payload.source_code.as_str(),
+        time_limit_ms,
+        memory_limit_mb,
+        input: stdin_proxy,
+        tests: tests_proxy,
+    };
+
+    let body_bytes = match serde_json::to_vec(&runner_req) {
+        Ok(b) => b,
+        Err(err) => {
+            return ide_service_error(
+                "ide_runner_serialize",
+                format!("Failed serializing Live IDE payload: {}", err),
+                None,
+                json!({ "language": lang }),
+            )
+            .into_response();
         }
+    };
 
-        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-        let first = &results[0];
-        return Json(IdeRunResponse {
-            status: overall_status,
-            stdout: first.stdout.clone(),
-            stderr: first.stderr.clone(),
-            compile_output: String::new(),
-            time_used: max_time,
-            memory_used: max_mem,
-            time_ms: (max_time * 1000.0).round() as i64,
-            memory_kb: max_mem,
-            exit_code: first.exit_code,
-            applied_time_limit,
-            applied_memory_limit,
-            results: Some(results),
-        })
+    let base_url = resolve_runner_base_url();
+    let run_url = format!("{}/run", base_url);
+    let resp = match shared_http_client()
+        .post(&run_url)
+        .header("Content-Type", "application/json")
+        .header("X-IDE-Runner-Secret", &secret)
+        .body(body_bytes)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return ide_service_error(
+                "ide_runner_http_connect",
+                format!("Failed calling tyyoj-ide-runner at {}: {}", run_url, err),
+                Some(err.to_string()),
+                json!({ "runner_url": base_url, "language": lang, "problem_code": payload.problem_code }),
+            )
+            .into_response();
+        }
+    };
+
+    let http_status = resp.status();
+    let raw_bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(err) => {
+            return ide_service_error(
+                "ide_runner_http_read",
+                format!("Failed reading HTTP response body ({}): {}", run_url, err),
+                Some(err.to_string()),
+                json!({ "runner_url": base_url, "language": lang }),
+            )
+            .into_response();
+        }
+    };
+    if !http_status.is_success() {
+        let body_text = String::from_utf8_lossy(&raw_bytes);
+        return ide_service_error(
+            "ide_runner_http_status",
+            format!(
+                "tyyoj-ide-runner returned unexpected HTTP {} ({})",
+                http_status.as_u16(),
+                run_url
+            ),
+            Some(body_text.chars().take(1024).collect()),
+            json!({ "http_status": http_status.as_u16(), "runner_url": base_url, "language": lang }),
+        )
         .into_response();
     }
 
-    let input_content = req.input.unwrap_or_default();
-    let single = run_single_case_in_sandbox(&exec_ctx, &input_content, "test-1".to_string(), None).await;
+    let runner_res: ProxyRunnerResponse = match serde_json::from_slice(&raw_bytes) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return ide_service_error(
+                "ide_runner_decode",
+                format!("Invalid JSON payload received ({}): {}", run_url, err),
+                Some(err.to_string()),
+                json!({ "runner_url": base_url, "language": lang }),
+            )
+            .into_response();
+        }
+    };
 
-    let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+    let mapped_status = map_runner_status_to_api(&runner_res.status);
+    if mapped_status == "IE" {
+        return ide_service_error(
+            "ide_runner_internal_error",
+            format!(
+                "tyyoj-ide-runner reported IE (exit_code={}): {}",
+                runner_res.exit_code,
+                runner_res.stderr.chars().take(512).collect::<String>()
+            ),
+            if runner_res.stderr.trim().is_empty() {
+                None
+            } else {
+                Some(runner_res.stderr.clone())
+            },
+            json!({
+                "runner_url": base_url,
+                "language": lang,
+                "problem_code": payload.problem_code,
+                "contest_key": payload.contest_key,
+                "exit_code": runner_res.exit_code,
+            }),
+        )
+        .into_response();
+    }
 
-    match single {
-        Ok(res) => Json(IdeRunResponse {
-            status: res.status,
-            stdout: res.stdout,
-            stderr: res.stderr,
-            compile_output: String::new(),
-            time_used: res.time_used,
-            memory_used: res.memory_used,
-            time_ms: res.time_ms,
-            memory_kb: res.memory_kb,
-            exit_code: res.exit_code,
-            applied_time_limit,
-            applied_memory_limit,
-            results: None,
-        })
-        .into_response(),
-        Err(resp) => *resp,
+    let expected_list: Vec<Option<String>> = payload
+        .testcases
+        .as_ref()
+        .map(|cases| cases.iter().map(|c| c.expected.clone()).collect())
+        .unwrap_or_default();
+
+    let mut mapped_results: Option<Vec<IdeTestcaseResult>> = None;
+    if let Some(raw_cases) = runner_res.results {
+        let mut out_cases = Vec::with_capacity(raw_cases.len());
+        for (idx, tc) in raw_cases.into_iter().enumerate() {
+            let st = map_runner_status_to_api(&tc.status);
+            if st == "IE" {
+                return ide_service_error(
+                    "ide_runner_case_internal_error",
+                    format!(
+                        "tyyoj-ide-runner testcase #{} reported IE: {}",
+                        idx + 1,
+                        tc.stderr.chars().take(512).collect::<String>()
+                    ),
+                    if tc.stderr.trim().is_empty() {
+                        None
+                    } else {
+                        Some(tc.stderr)
+                    },
+                    json!({ "case_index": idx, "language": lang }),
+                )
+                .into_response();
+            }
+            let expected = expected_list.get(idx).cloned().flatten();
+            let is_match = expected
+                .as_deref()
+                .map(|exp| st == "OK" && normalize_output_compare(&tc.stdout, exp));
+            let case_time_s = (tc.time_ms as f64 / 1000.0 * 1000.0).round() / 1000.0;
+            out_cases.push(IdeTestcaseResult {
+                id: tc.id.unwrap_or_else(|| format!("test-{}", idx + 1)),
+                status: st.to_string(),
+                stdout: tc.stdout,
+                stderr: tc.stderr,
+                compile_output: tc.compile_output,
+                time_used: case_time_s,
+                memory_used: tc.memory_kb,
+                time_ms: tc.time_ms,
+                memory_kb: tc.memory_kb,
+                exit_code: tc.exit_code,
+                expected: expected.clone(),
+                expected_output: expected,
+                matched: is_match,
+                passed: is_match,
+            });
+        }
+        mapped_results = Some(out_cases);
+    }
+
+    let time_s = (runner_res.time_ms as f64 / 1000.0 * 1000.0).round() / 1000.0;
+    let applied_time_s = (time_limit_ms as f64 / 1000.0 * 1000.0).round() / 1000.0;
+
+    (
+        StatusCode::OK,
+        Json(IdeRunResponse {
+            status: mapped_status.to_string(),
+            stdout: runner_res.stdout,
+            stderr: runner_res.stderr,
+            compile_output: runner_res.compile_output,
+            time_used: time_s,
+            memory_used: runner_res.memory_kb,
+            time_ms: runner_res.time_ms,
+            memory_kb: runner_res.memory_kb,
+            exit_code: runner_res.exit_code,
+            applied_time_limit: applied_time_s,
+            applied_memory_limit: memory_limit_mb,
+            results: mapped_results,
+        }),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_re_to_rte_and_normalizes_whitespace() {
+        assert_eq!(map_runner_status_to_api("RE"), "RTE");
+        assert_eq!(map_runner_status_to_api("OK"), "OK");
+        assert_eq!(map_runner_status_to_api("IE"), "IE");
+        assert!(normalize_output_compare("42   \r\n\r\n", "42\n"));
+        assert!(!normalize_output_compare("41\n", "42\n"));
     }
 }

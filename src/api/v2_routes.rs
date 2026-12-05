@@ -360,11 +360,12 @@ pub fn current_tyyoj_env() -> &'static str {
 /// Public platform health check (`GET /api/health` and `GET /api/v2/health`)
 /// probing PostgreSQL, Redis, active online judge counts, and runtime environment.
 async fn health_check(State(pool): State<PgPool>) -> impl IntoResponse {
-    let db_ok = sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&pool)
-        .await
-        .is_ok();
-    let redis_ok = crate::utils::redis_cache::ping_redis().await;
+    let (db_res, redis_ok, ide_ok) = tokio::join!(
+        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&pool),
+        crate::utils::redis_cache::ping_redis(),
+        crate::ide_runner::ping_ide_runner(),
+    );
+    let db_ok = db_res.is_ok();
     let online_judges: i64 = if db_ok {
         sqlx::query_scalar(
             "SELECT COUNT(*)::bigint FROM judge_judge WHERE online = TRUE AND is_blocked = FALSE",
@@ -396,6 +397,7 @@ async fn health_check(State(pool): State<PgPool>) -> impl IntoResponse {
             "environment": current_tyyoj_env(),
             "database": if db_ok { "up" } else { "down" },
             "redis": if redis_ok { "up" } else { "down" },
+            "ide_runner": if ide_ok { "up" } else { "down" },
             "online_judges": online_judges,
         })),
     )
@@ -492,12 +494,14 @@ pub fn router(pool: PgPool) -> Router {
     Router::new()
         .route("/login", post(super::auth_routes::login))
         .route("/register", post(super::auth_routes::register))
-        .route("/me", get(get_current_user).patch(update_current_user))
-        .route("/auth/me", get(get_current_user).patch(update_current_user))
+        .route("/me", get(get_current_user).patch(update_current_user).put(update_current_user))
+        .route("/me/profile", get(get_current_user).put(update_current_user).patch(update_current_user))
+        .route("/auth/me", get(get_current_user).patch(update_current_user).put(update_current_user))
         .route(
             "/user/settings",
             get(super::user_settings::get_user_settings)
-                .patch(super::user_settings::update_user_settings),
+                .patch(super::user_settings::update_user_settings)
+                .put(super::user_settings::update_user_settings),
         )
         .route(
             "/user/settings/password",
@@ -786,6 +790,12 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
             "id": user.id,
             "username": user.username,
             "email": user.email,
+            "first_name": settings.first_name,
+            "last_name": settings.last_name,
+            "display_name": settings.display_name_override,
+            "display_name_override": settings.display_name_override,
+            "school": settings.school,
+            "website_url": settings.website_url,
             "is_staff": user.is_staff,
             "is_superuser": user.is_superuser,
             "is_active": user.is_active,
@@ -796,11 +806,13 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
             "media_used_bytes": media_used_bytes,
             "site_theme": settings.site_theme,
             "language": settings.language,
+            "ui_language": settings.language,
             "ace_theme": settings.ace_theme,
             "math_engine": settings.math_engine,
             "timezone": settings.timezone,
             "default_language": settings.default_language,
             "about": settings.about,
+            "bio": settings.about,
             "avatar_url": settings.avatar_url,
             "background_url": settings.background_url,
             "background_opacity": settings.background_opacity,
@@ -1019,6 +1031,9 @@ async fn get_user(
                u.is_active, u.is_banned, u.date_joined,
                p.display_rank, p.display_name_override, p.badges, p.display_badge,
                p.points, p.performance_points, p.rating, p.about, p.site_theme, p.language,
+               COALESCE(p.timezone, 'Asia/Ho_Chi_Minh') AS timezone,
+               COALESCE(p.school, '') AS school,
+               COALESCE(p.website_url, '') AS website_url,
                COALESCE(p.avatar_url, '') AS avatar_url,
                COALESCE(p.is_unlisted, FALSE) AS is_unlisted
         FROM users u
@@ -1270,16 +1285,22 @@ async fn get_user(
             "first_name": u.get::<Option<String>, _>("first_name").unwrap_or_default(),
             "last_name": u.get::<Option<String>, _>("last_name").unwrap_or_default(),
             "display_rank": u.get::<Option<String>, _>("display_rank").unwrap_or_else(|| "user".into()),
+            "display_name": u.get::<Option<String>, _>("display_name_override").unwrap_or_default(),
             "display_name_override": u.get::<Option<String>, _>("display_name_override").unwrap_or_default(),
             "display_badge": u.get::<Option<String>, _>("display_badge").unwrap_or_default(),
+            "school": u.get::<Option<String>, _>("school").unwrap_or_default(),
+            "website_url": u.get::<Option<String>, _>("website_url").unwrap_or_default(),
+            "timezone": u.get::<Option<String>, _>("timezone").unwrap_or_else(|| "Asia/Ho_Chi_Minh".into()),
             "points": points,
             "performance_points": perf_points,
             "rating": u.get::<Option<i32>, _>("rating").unwrap_or(1500),
             "problem_count": problem_count,
             "about": u.get::<Option<String>, _>("about").unwrap_or_default(),
+            "bio": u.get::<Option<String>, _>("about").unwrap_or_default(),
             "avatar_url": u.get::<Option<String>, _>("avatar_url").unwrap_or_default(),
             "site_theme": u.get::<Option<String>, _>("site_theme").unwrap_or_else(|| "system".into()),
             "language": u.get::<Option<String>, _>("language").unwrap_or_else(|| "vi".into()),
+            "ui_language": u.get::<Option<String>, _>("language").unwrap_or_else(|| "vi".into()),
             "date_joined": u.get::<chrono::DateTime<chrono::Utc>, _>("date_joined"),
             "organizations": organizations,
             "badges": u.get::<Option<Vec<String>>, _>("badges").unwrap_or_default(),
@@ -4406,6 +4427,8 @@ async fn get_submission(
             };
             let compile_error: String = if frozen_masked || !show_feedback {
                 String::new()
+            } else if verdict == "IE" && !is_admin_view {
+                "Internal judge error occurred while grading this submission. Please contact an administrator.".to_string()
             } else if let Some(ref live) = live_opt {
                 live.compile_error.clone()
             } else {
@@ -5901,6 +5924,27 @@ async fn persist_submission_internal_error(pool: &PgPool, sub_id: i32, err_msg: 
     if let Some(ref ckey) = contest_key {
         crate::utils::redis_cache::invalidate_scoreboard_cache(ckey).await;
     }
+    crate::middleware::error_logger::persist_error_log(
+        pool,
+        &crate::error::generate_error_id(),
+        "critical",
+        "judge",
+        "BG",
+        &format!("/bridge/submission/{}", sub_id),
+        500,
+        user_id.map(i64::from),
+        "",
+        "127.0.0.1",
+        "The judge encountered an internal error while grading this submission.",
+        &msg,
+        &serde_json::json!({
+            "submission_id": sub_id,
+            "contest_key": contest_key,
+            "verdict": "IE",
+            "stage": "dispatch_exhausted",
+        }),
+    )
+    .await;
     crate::realtime::emit_submission_by_id(pool, sub_id).await;
 
     DispatchOutcome {
@@ -6270,9 +6314,53 @@ async fn dispatch_and_persist_submission_inner(
             if let Some(ckey) = resolved_contest_key {
                 crate::utils::redis_cache::invalidate_scoreboard_cache(ckey).await;
             }
+            if res.verdict == "IE" {
+                crate::middleware::error_logger::persist_error_log(
+                    pool,
+                    &crate::error::generate_error_id(),
+                    "critical",
+                    "judge",
+                    "BG",
+                    &format!("/bridge/submission/{}", sub_id),
+                    500,
+                    sub_user_id.map(i64::from),
+                    "",
+                    "127.0.0.1",
+                    "The judge encountered an internal error while grading this submission.",
+                    &format!("Judge '{}' returned IE: {}", res.judge_name, compile_err_db),
+                    &serde_json::json!({
+                        "submission_id": sub_id,
+                        "judge_name": res.judge_name,
+                        "contest_key": resolved_contest_key,
+                        "verdict": "IE",
+                        "compile_error": compile_err_db,
+                    }),
+                )
+                .await;
+            }
             crate::realtime::emit_submission_by_id(pool, sub_id).await;
         }
         Err(err) => {
+            crate::middleware::error_logger::persist_error_log(
+                pool,
+                &crate::error::generate_error_id(),
+                "error",
+                "judge",
+                "BG",
+                &format!("/bridge/submission/{}", sub_id),
+                502,
+                sub_user_id.map(i64::from),
+                "",
+                "127.0.0.1",
+                "The judge bridge failed while dispatching this submission.",
+                &err,
+                &serde_json::json!({
+                    "submission_id": sub_id,
+                    "contest_key": resolved_contest_key,
+                    "stage": "dispatch_with_progress",
+                }),
+            )
+            .await;
             outcome.compile_error = err;
             let _ = sqlx::query("UPDATE judge_judge SET load = 0.0 WHERE online = TRUE")
                 .execute(pool)
