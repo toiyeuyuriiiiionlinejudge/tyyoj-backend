@@ -297,7 +297,11 @@ fn is_url_scheme_start(s: &str, idx: usize) -> Option<&'static str> {
         "http://",
         "https://",
     ] {
-        if rest.len() >= scheme.len() && rest[..scheme.len()].eq_ignore_ascii_case(scheme) {
+        if rest
+            .as_bytes()
+            .get(..scheme.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(scheme.as_bytes()))
+        {
             return Some(scheme);
         }
     }
@@ -399,12 +403,16 @@ fn scrub_sensitive_kv_and_headers(input: &str) -> String {
         // Check Authorization: Bearer/Token <secret>
         if input.is_char_boundary(i) {
             let slice = &input[i..];
-            let matched_auth_hdr = if slice.len() >= 21
-                && slice[..21].eq_ignore_ascii_case("authorization: bearer")
+            let matched_auth_hdr = if slice
+                .as_bytes()
+                .get(..21)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"authorization: bearer"))
             {
                 Some(21)
-            } else if slice.len() >= 20
-                && slice[..20].eq_ignore_ascii_case("authorization: token")
+            } else if slice
+                .as_bytes()
+                .get(..20)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"authorization: token"))
             {
                 Some(20)
             } else {
@@ -427,9 +435,17 @@ fn scrub_sensitive_kv_and_headers(input: &str) -> String {
             }
 
             // Check Cookie: ... / Set-Cookie: ...
-            let matched_cookie = if slice.len() >= 11 && slice[..11].eq_ignore_ascii_case("set-cookie:") {
+            let matched_cookie = if slice
+                .as_bytes()
+                .get(..11)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"set-cookie:"))
+            {
                 Some(11)
-            } else if slice.len() >= 7 && slice[..7].eq_ignore_ascii_case("cookie:") {
+            } else if slice
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|b| b.eq_ignore_ascii_case(b"cookie:"))
+            {
                 Some(7)
             } else {
                 None
@@ -451,7 +467,14 @@ fn scrub_sensitive_kv_and_headers(input: &str) -> String {
             let trimmed_out = out.trim_end_matches([' ', '\t']);
             let key_token_start = trimmed_out
                 .rfind(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '"' | '\''))
-                .map(|p| p + 1)
+                .map(|p| {
+                    let ch_len = trimmed_out[p..]
+                        .chars()
+                        .next()
+                        .map(|c| c.len_utf8())
+                        .unwrap_or(1);
+                    p + ch_len
+                })
                 .unwrap_or(0);
             let candidate_key = &trimmed_out[key_token_start..];
             if is_sensitive_key_name(candidate_key) {
@@ -767,6 +790,14 @@ mod tests {
     fn redact_secrets_preserves_harmless_paths_and_error_ids() {
         let raw = "ERR-20261204-8F3A1C failed at /var/problems/aplusb: exit code 1";
         assert_eq!(redact_secrets(raw), raw);
+    }
+
+    #[test]
+    fn redact_secrets_handles_multibyte_utf8_diagnostics_without_panicking() {
+        let gcc_diag = "check.cpp: In function ‘int main()’:\ncheck.cpp:2:14: error: ‘broken_token’ was not declared; Lỗi=thử\n";
+        let scrubbed = redact_secrets(gcc_diag);
+        assert!(scrubbed.contains("‘broken_token’"));
+        assert!(scrubbed.contains("Lỗi=thử"));
     }
 
     #[test]

@@ -102,7 +102,7 @@ pub fn validate_checker(val: &str) -> Result<String, &'static str> {
     let v = val.trim().to_lowercase();
     match v.as_str() {
         "standard" | "floats" | "floatsabs" | "floatsrel" | "identical" | "bridged"
-        | "themis" => Ok(v),
+        | "themis" | "custom" => Ok(v),
         _ => Err("Invalid checker option."),
     }
 }
@@ -744,21 +744,24 @@ fn parse_polygon_xml(
 
     if let Some(checker_node) = doc.descendants().find(|n| n.has_tag_name("checker")) {
         let cname = checker_node.attribute("name").unwrap_or("");
+        let mut mapped_builtin = false;
         if cname.contains("fcmp") || cname.contains("rcmp") {
             suggested_checker = Some("floats".to_string());
+            mapped_builtin = cname.starts_with("std::");
         } else if cname.contains("ncmp") || cname.contains("wcmp") || cname.contains("yesno") {
             suggested_checker = Some("standard".to_string());
+            mapped_builtin = cname.starts_with("std::");
         } else if !cname.is_empty() && !cname.starts_with("std::") {
-            suggested_checker = Some("bridged".to_string());
+            suggested_checker = Some("custom".to_string());
         }
         if let Some(src_node) = checker_node.children().find(|n| n.has_tag_name("source"))
             && let Some(rel_src) = src_node.attribute("path")
-                && let Some(resolved) = resolve_archive_path(files, prefix, rel_src) {
-                    suggested_custom_checker_file = Some(resolved);
-                    if !cname.starts_with("std::") {
-                        suggested_checker = Some("bridged".to_string());
-                    }
-                }
+            && let Some(resolved) = resolve_archive_path(files, prefix, rel_src)
+            && !mapped_builtin
+        {
+            suggested_custom_checker_file = Some(resolved);
+            suggested_checker = Some("custom".to_string());
+        }
     }
 
     let testset_node = doc

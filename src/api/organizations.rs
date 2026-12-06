@@ -667,13 +667,14 @@ pub async fn get_organization(
         recent_prob_rows
             .into_iter()
             .map(|p| {
-                let difficulty_rating: i32 = p.get("difficulty_rating");
+                let difficulty_rating =
+                    super::problem_meta::normalize_db_difficulty_rating(p.get("difficulty_rating"));
                 serde_json::json!({
                     "code": p.get::<String, _>("code"),
                     "name": p.get::<String, _>("name"),
                     "points": p.get::<i32, _>("points"),
                     "difficulty_rating": difficulty_rating,
-                    "difficulty_tier": tyyoj_shared::difficulty::difficulty_tier(difficulty_rating),
+                    "difficulty_tier": tyyoj_shared::difficulty::difficulty_tier_opt(difficulty_rating),
                     "is_public": p.get::<bool, _>("is_public"),
                     "is_organization_private": p.get::<bool, _>("is_organization_private"),
                     "created_at": p.get::<chrono::DateTime<chrono::Utc>, _>("created_at"),
@@ -1202,14 +1203,15 @@ pub async fn list_org_problems(
             let data: Vec<_> = probs
                 .into_iter()
                 .map(|p| {
-                    let difficulty_rating: i32 = p.get("difficulty_rating");
+                    let difficulty_rating =
+                        super::problem_meta::normalize_db_difficulty_rating(p.get("difficulty_rating"));
                     serde_json::json!({
                         "id": p.get::<i32, _>("id"),
                         "code": p.get::<String, _>("code"),
                         "name": p.get::<String, _>("name"),
                         "points": p.get::<i32, _>("points"),
                         "difficulty_rating": difficulty_rating,
-                        "difficulty_tier": tyyoj_shared::difficulty::difficulty_tier(difficulty_rating),
+                        "difficulty_tier": tyyoj_shared::difficulty::difficulty_tier_opt(difficulty_rating),
                         "time_limit": p.get::<f64, _>("time_limit"),
                         "memory_limit": p.get::<i32, _>("memory_limit"),
                         "is_public": p.get::<bool, _>("is_public"),
@@ -1306,7 +1308,7 @@ pub async fn list_org_submissions(
 
     let rows = sqlx::query(
         r#"
-        SELECT s.id, s.user_id, u.username, p.code AS problem_code, p.name AS problem_name,
+        SELECT s.id, s.public_id, s.user_id, u.username, p.code AS problem_code, p.name AS problem_name,
                s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at,
                (c.id IS NOT NULL AND (
                    c.is_frozen = TRUE
@@ -1336,10 +1338,15 @@ pub async fn list_org_submissions(
                     let is_frozen: bool = s.get("contest_currently_frozen");
                     let row_uid: i32 = s.get("user_id");
                     let mask = is_frozen && !can_manage && row_uid != user.id;
+                    let public_id: String = s.get("public_id");
+                    let short_id = public_id.get(..7).unwrap_or(public_id.as_str()).to_string();
                     serde_json::json!({
                         "id": s.get::<i32, _>("id"),
+                        "public_id": public_id,
+                        "short_id": short_id,
                         "user": s.get::<String, _>("username"),
                         "problem": s.get::<String, _>("problem_code"),
+                        "problem_code": s.get::<String, _>("problem_code"),
                         "problem_name": s.get::<String, _>("problem_name"),
                         "language": s.get::<String, _>("language"),
                         "verdict": if mask { "?".to_string() } else { s.get::<String, _>("verdict") },

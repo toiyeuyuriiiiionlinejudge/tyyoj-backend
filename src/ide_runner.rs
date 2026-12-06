@@ -709,6 +709,133 @@ pub async fn run_live_ide(
         .into_response()
 }
 
+/// Compiled custom checker validation outcome returned by `tyyoj-ide-runner`.
+#[derive(Debug, Clone)]
+pub struct CheckerCompileOutcome {
+    pub valid: bool,
+    pub status: String,
+    pub compile_time_ms: u64,
+    pub compiler_output: String,
+    pub binary_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RunnerCompileCheckerResponse {
+    valid: bool,
+    status: String,
+    #[serde(default)]
+    compile_time_ms: u64,
+    #[serde(default)]
+    compiler_output: String,
+    #[serde(default)]
+    binary_hex: Option<String>,
+}
+
+/// Delegates immediate compilation of a custom C++/C/Pascal checker source file
+/// to the isolated `tyyoj-ide-runner` service (`POST /compile-checker`).
+pub async fn compile_checker_code(
+    filename: &str,
+    source_code: &str,
+) -> Result<CheckerCompileOutcome, Box<AppError>> {
+    let secret = resolve_runner_secret().map_err(|msg| {
+        Box::new(AppError::with_diagnostics(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "problem",
+            "Checker compilation runner secret is not configured.",
+            msg.to_string(),
+            ErrorDiagnostics {
+                step: Some("checker_runner_secret".into()),
+                ..Default::default()
+            },
+        ))
+    })?;
+
+    let url = format!("{}/compile-checker", resolve_runner_base_url());
+    let req_bytes = serde_json::to_vec(&json!({
+        "filename": filename,
+        "source_code": source_code,
+    }))
+    .unwrap_or_default();
+
+    let resp = tokio::time::timeout(
+        Duration::from_secs(30),
+        shared_http_client()
+            .post(&url)
+            .header("x-ide-runner-secret", &secret)
+            .header("content-type", "application/json")
+            .body(req_bytes)
+            .send(),
+    )
+    .await
+    .map_err(|_| {
+        Box::new(ide_service_error(
+            "checker_runner_timeout",
+            format!("Timed out contacting {} for checker compilation", url),
+            None,
+            json!({ "filename": filename }),
+        ))
+    })?
+    .map_err(|e| {
+        Box::new(ide_service_error(
+            "checker_runner_unreachable",
+            format!("Failed contacting {} for checker compilation: {}", url, e),
+            Some(e.to_string()),
+            json!({ "filename": filename }),
+        ))
+    })?;
+
+    let status = resp.status();
+    let bytes = resp.bytes().await.map_err(|e| {
+        Box::new(ide_service_error(
+            "checker_runner_read",
+            format!("Failed reading checker compile response ({url}): {e}"),
+            Some(e.to_string()),
+            json!({ "filename": filename, "http_status": status.as_u16() }),
+        ))
+    })?;
+
+    if !status.is_success() {
+        let preview = String::from_utf8_lossy(&bytes).chars().take(512).collect::<String>();
+        return Err(Box::new(ide_service_error(
+            "checker_runner_http_error",
+            format!("Runner returned HTTP {} during checker compilation: {}", status, preview),
+            Some(preview),
+            json!({ "filename": filename, "http_status": status.as_u16() }),
+        )));
+    }
+
+    let parsed: RunnerCompileCheckerResponse = serde_json::from_slice(&bytes).map_err(|e| {
+        Box::new(ide_service_error(
+            "checker_runner_json",
+            format!("Invalid JSON returned by checker compiler ({url}): {e}"),
+            Some(e.to_string()),
+            json!({ "filename": filename }),
+        ))
+    })?;
+
+    let binary_bytes = match parsed.binary_hex {
+        Some(ref hex_str) if parsed.valid => {
+            Some(tyyoj_shared::safety::decode_hex(hex_str).map_err(|e| {
+                Box::new(AppError::internal(
+                    "problem",
+                    format!("Failed decoding compiled checker binary: {}", e),
+                    Some("decode_checker_binary"),
+                    None,
+                ))
+            })?)
+        }
+        _ => None,
+    };
+
+    Ok(CheckerCompileOutcome {
+        valid: parsed.valid,
+        status: parsed.status,
+        compile_time_ms: parsed.compile_time_ms,
+        compiler_output: parsed.compiler_output,
+        binary_bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

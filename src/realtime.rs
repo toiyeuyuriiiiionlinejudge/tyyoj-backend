@@ -130,6 +130,7 @@ pub async fn emit_judge_status_snapshot(
 
 struct SubmissionRealtimeMeta {
     submission_id: i32,
+    public_id: String,
     user_id: i32,
     username: String,
     avatar_url: String,
@@ -156,10 +157,13 @@ struct SubmissionRealtimeMeta {
 
 impl SubmissionRealtimeMeta {
     fn build_payload(&self, progress: &crate::utils::redis_cache::SubmissionLiveProgress, masked: bool, include_compile_error: bool) -> serde_json::Value {
+        let short_id = self.public_id.get(..7).unwrap_or(self.public_id.as_str());
         if masked {
             return serde_json::json!({
                 "id": self.submission_id,
                 "submission_id": self.submission_id as i64,
+                "public_id": self.public_id,
+                "short_id": short_id,
                 "problem": self.problem_code,
                 "problem_code": self.problem_code,
                 "user": self.username,
@@ -195,6 +199,8 @@ impl SubmissionRealtimeMeta {
         serde_json::json!({
             "id": self.submission_id,
             "submission_id": progress.submission_id,
+            "public_id": self.public_id,
+            "short_id": short_id,
             "problem": self.problem_code,
             "problem_code": self.problem_code,
             "user": self.username,
@@ -242,7 +248,10 @@ impl SubmissionRealtimeMeta {
             )
             .await;
 
-            let mut public_rooms = vec![format!("submission:{}", self.submission_id)];
+            let mut public_rooms = vec![
+                format!("submission:{}", self.submission_id),
+                format!("submission:{}", self.public_id),
+            ];
             if is_terminal_or_queue {
                 public_rooms.push("submissions_feed".to_string());
                 if let Some(ref ck) = self.contest_key {
@@ -254,7 +263,10 @@ impl SubmissionRealtimeMeta {
             && self.is_contest_public
         {
             let contest_payload = self.build_payload(progress, self.is_frozen, false);
-            let mut rooms = vec![format!("submission:{}", self.submission_id)];
+            let mut rooms = vec![
+                format!("submission:{}", self.submission_id),
+                format!("submission:{}", self.public_id),
+            ];
             if is_terminal_or_queue {
                 rooms.push(format!("contest:{}", ck));
             }
@@ -276,7 +288,7 @@ async fn load_submission_realtime_meta(
 ) -> Option<SubmissionRealtimeMeta> {
     let row = sqlx::query(
         r#"
-        SELECT s.id, s.user_id, u.username, COALESCE(p.avatar_url, '') AS avatar_url, pr.code AS problem_code,
+        SELECT s.id, s.public_id, s.user_id, u.username, COALESCE(p.avatar_url, '') AS avatar_url, pr.code AS problem_code,
                pr.is_public, pr.is_organization_private, pr.publish_date, pr.allow_view_feedback,
                pr.points::double precision AS problem_points,
                s.language, s.verdict, s.points, s.time_taken, s.memory_taken,
@@ -349,6 +361,7 @@ async fn load_submission_realtime_meta(
 
     Some(SubmissionRealtimeMeta {
         submission_id,
+        public_id: row.get("public_id"),
         user_id: row.get("user_id"),
         username: row.get("username"),
         avatar_url: row.get("avatar_url"),

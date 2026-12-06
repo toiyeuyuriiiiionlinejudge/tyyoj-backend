@@ -11,7 +11,7 @@ use crate::problems::archive_parser::{
 };
 use axum::{
     body::Body,
-    extract::{Multipart, Path, State},
+    extract::{FromRequest, Multipart, Path, Request, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -19,9 +19,10 @@ use axum::{
 use serde::Deserialize;
 use sqlx::{PgPool, Row};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path as StdPath, PathBuf};
 
 pub const DEFAULT_OUTPUT_LIMIT_MAX_BYTES: i64 = 512 * 1024 * 1024; // 512 MB cap
+const MAX_CHECKER_UPLOAD_BYTES: usize = 2 * 1024 * 1024; // 2 MB cap
 
 pub struct AuthorizedProblem {
     pub id: i32,
@@ -41,6 +42,7 @@ pub struct SaveProblemDataPayload {
     pub checker: Option<String>,
     pub checker_args: Option<String>,
     pub custom_checker_file: Option<String>,
+    pub checker_source_code: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub output_limit_length: Option<Option<i64>>,
     pub clear_zip: Option<bool>,
@@ -48,6 +50,169 @@ pub struct SaveProblemDataPayload {
     pub partial_points: Option<bool>,
     pub testcase_visibility: Option<String>,
     pub testcases: Option<Vec<ProblemTestcaseRow>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CheckerUploadJsonPayload {
+    #[serde(default)]
+    filename: Option<String>,
+    source_code: String,
+    #[serde(default)]
+    checker: Option<String>,
+}
+
+fn is_supported_checker_filename(filename: &str) -> bool {
+    let lower = filename.trim().to_ascii_lowercase();
+    lower.ends_with(".cpp")
+        || lower.ends_with(".cc")
+        || lower.ends_with(".cxx")
+        || lower.ends_with(".c")
+        || lower.ends_with(".pas")
+        || lower.ends_with(".pp")
+}
+
+struct CompiledCheckerSummary {
+    valid: bool,
+    status: String,
+    compile_time_ms: u64,
+    compiler_output: String,
+    checker_file: String,
+}
+
+async fn compile_and_store_problem_checker(
+    pool: &PgPool,
+    prob: &AuthorizedProblem,
+    dest_dir: &StdPath,
+    checker_filename: &str,
+    source_bytes: &[u8],
+) -> Result<CompiledCheckerSummary, Box<Response>> {
+    let base_chk = StdPath::new(checker_filename)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "check.cpp".to_string());
+
+    if let Err(msg) = validate_io_filename(&base_chk) {
+        return Err(Box::new(
+            (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response(),
+        ));
+    }
+    if !is_supported_checker_filename(&base_chk) {
+        return Err(Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Unsupported custom checker extension. Allowed: .cpp, .cc, .cxx, .c, .pas, .pp"
+                })),
+            )
+                .into_response(),
+        ));
+    }
+    if source_bytes.len() > MAX_CHECKER_UPLOAD_BYTES {
+        return Err(Box::new(
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "Custom checker file exceeds 2 MB limit." })),
+            )
+                .into_response(),
+        ));
+    }
+
+    if let Err(e) = fs::write(dest_dir.join(&base_chk), source_bytes) {
+        return Err(Box::new(sanitized_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed writing custom checker file: {}", e),
+        )));
+    }
+
+    // Never leave a stale compiled binary behind when source code changes.
+    let bin_path = dest_dir.join("checker_bin");
+    let _ = fs::remove_file(&bin_path);
+
+    let source_text = String::from_utf8_lossy(source_bytes).to_string();
+    let compile_res = crate::ide_runner::compile_checker_code(&base_chk, &source_text).await;
+    match compile_res {
+        Ok(out) => {
+            if out.valid {
+                if let Some(ref bin_bytes) = out.binary_bytes {
+                    if let Err(e) = fs::write(&bin_path, bin_bytes) {
+                        return Err(Box::new(sanitized_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            format!("Failed writing compiled checker binary: {}", e),
+                        )));
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755));
+                    }
+                }
+            } else {
+                crate::middleware::error_logger::persist_error_log(
+                    pool,
+                    &crate::error::generate_error_id(),
+                    "warning",
+                    "problem",
+                    "POST",
+                    &format!("/api/v2/admin/problems/{}/checker", prob.code),
+                    422,
+                    None,
+                    "",
+                    "127.0.0.1",
+                    "Custom checker compilation failed on upload.",
+                    &out.compiler_output,
+                    &serde_json::json!({
+                        "problem_code": prob.code,
+                        "checker_file": base_chk,
+                        "compile_time_ms": out.compile_time_ms,
+                    }),
+                )
+                .await;
+            }
+
+            let status_str = if out.valid { "compiled" } else { "error" };
+            let _ = sqlx::query(
+                r#"
+                UPDATE problem_data
+                SET checker_status = $2,
+                    checker_compile_log = $3,
+                    checker_updated_at = NOW(),
+                    updated_at = NOW()
+                WHERE problem_id = $1
+                "#,
+            )
+            .bind(prob.id as i64)
+            .bind(status_str)
+            .bind(&out.compiler_output)
+            .execute(pool)
+            .await;
+
+            Ok(CompiledCheckerSummary {
+                valid: out.valid,
+                status: status_str.to_string(),
+                compile_time_ms: out.compile_time_ms,
+                compiler_output: out.compiler_output,
+                checker_file: base_chk,
+            })
+        }
+        Err(app_err) => {
+            let _ = sqlx::query(
+                r#"
+                UPDATE problem_data
+                SET checker_status = 'error',
+                    checker_compile_log = $2,
+                    checker_updated_at = NOW(),
+                    updated_at = NOW()
+                WHERE problem_id = $1
+                "#,
+            )
+            .bind(prob.id as i64)
+            .bind("Checker compilation service error.")
+            .execute(pool)
+            .await;
+            Err(Box::new((*app_err).into_response()))
+        }
+    }
 }
 
 pub async fn require_data_editor(
@@ -114,8 +279,8 @@ async fn load_problem_data_response(
         r#"
         SELECT zip_filename, zip_size, archive_format, grader, io_method,
                io_input_file, io_output_file, checker, checker_args,
-               custom_checker_file, output_limit_length, archive_files,
-               generated_yaml, updated_at
+               custom_checker_file, checker_status, checker_compile_log, checker_updated_at,
+               output_limit_length, archive_files, generated_yaml, updated_at
         FROM problem_data
         WHERE problem_id = $1
         "#,
@@ -159,6 +324,16 @@ async fn load_problem_data_response(
         } else {
             String::new()
         };
+        let custom_checker_file: String = d.get("custom_checker_file");
+        let checker_source = if !custom_checker_file.trim().is_empty()
+            && let Ok(prob_dir) = problem_dir_for(&prob.code)
+            && let Ok(raw) = fs::read(prob_dir.join(custom_checker_file.trim()))
+            && raw.len() <= MAX_CHECKER_UPLOAD_BYTES
+        {
+            String::from_utf8_lossy(&raw).to_string()
+        } else {
+            String::new()
+        };
         Ok(serde_json::json!({
             "status": "success",
             "data": {
@@ -175,7 +350,11 @@ async fn load_problem_data_response(
                 "io_output_file": d.get::<String, _>("io_output_file"),
                 "checker": d.get::<String, _>("checker"),
                 "checker_args": d.get::<String, _>("checker_args"),
-                "custom_checker_file": d.get::<String, _>("custom_checker_file"),
+                "custom_checker_file": custom_checker_file,
+                "checker_status": d.get::<String, _>("checker_status"),
+                "checker_compile_log": d.get::<String, _>("checker_compile_log"),
+                "checker_updated_at": d.get::<Option<chrono::DateTime<chrono::Utc>>, _>("checker_updated_at"),
+                "checker_source": checker_source,
                 "output_limit_length": d.get::<Option<i64>, _>("output_limit_length"),
                 "archive_files": d.get::<Vec<String>, _>("archive_files"),
                 "generated_yaml": d.get::<String, _>("generated_yaml"),
@@ -222,6 +401,10 @@ async fn load_problem_data_response(
                 "checker": "standard",
                 "checker_args": "",
                 "custom_checker_file": "",
+                "checker_status": "none",
+                "checker_compile_log": "",
+                "checker_updated_at": serde_json::Value::Null,
+                "checker_source": "",
                 "output_limit_length": null,
                 "archive_files": [],
                 "generated_yaml": default_yaml,
@@ -743,25 +926,43 @@ pub async fn process_archive_and_checker_save(
         }
     }
 
+    let mut compiled_checker_payload: Option<(String, Vec<u8>)> = None;
     if let Some((raw_chk_name, chk_bytes)) = custom_checker {
-        let base_chk = std::path::Path::new(&raw_chk_name)
+        let base_chk = StdPath::new(&raw_chk_name)
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "check.cpp".to_string());
         if let Err(msg) = validate_io_filename(&base_chk) {
             return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
+        if !is_supported_checker_filename(&base_chk) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Unsupported custom checker extension. Allowed: .cpp, .cc, .cxx, .c, .pas, .pp"
+                })),
+            )
+                .into_response();
         }
         if fs::write(dest_dir.join(&base_chk), &chk_bytes).is_err() {
             return sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, "Failed writing custom checker");
         }
         cur_custom_checker = base_chk.clone();
         if !cur_archive_files.contains(&base_chk) {
-            cur_archive_files.push(base_chk);
+            cur_archive_files.push(base_chk.clone());
             cur_archive_files.sort();
         }
-        if cur_checker != "themis" {
+        if cur_checker != "themis" && cur_checker != "custom" {
             cur_checker = "bridged".to_string();
         }
+        compiled_checker_payload = Some((base_chk, chk_bytes));
+    } else if !cur_custom_checker.trim().is_empty()
+        && let Ok(chk_bytes) = fs::read(dest_dir.join(cur_custom_checker.trim()))
+        && !chk_bytes.is_empty()
+        && chk_bytes.len() <= MAX_CHECKER_UPLOAD_BYTES
+    {
+        compiled_checker_payload = Some((cur_custom_checker.clone(), chk_bytes));
     }
 
     // Load testcases if we did not overwrite them
@@ -919,13 +1120,30 @@ pub async fn process_archive_and_checker_save(
         return sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
 
+    let mut compile_summary: Option<CompiledCheckerSummary> = None;
+    if let Some((chk_name, chk_bytes)) = compiled_checker_payload {
+        match compile_and_store_problem_checker(pool, prob, &dest_dir, &chk_name, &chk_bytes).await {
+            Ok(summary) => compile_summary = Some(summary),
+            Err(resp) => return *resp,
+        }
+    }
+
     if let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
         dispatcher.notify_problem_updated(&prob.code);
     }
     crate::utils::redis_cache::invalidate_problem_cache(&prob.code).await;
 
     match load_problem_data_response(pool, prob).await {
-        Ok(json) => Json(json).into_response(),
+        Ok(mut json) => {
+            if let (Some(obj), Some(ref sum)) = (json.as_object_mut(), compile_summary) {
+                obj.insert("valid".to_string(), serde_json::json!(sum.valid));
+                obj.insert("checker_status".to_string(), serde_json::json!(sum.status));
+                obj.insert("compile_time_ms".to_string(), serde_json::json!(sum.compile_time_ms));
+                obj.insert("compiler_output".to_string(), serde_json::json!(sum.compiler_output));
+                obj.insert("checker_file".to_string(), serde_json::json!(sum.checker_file));
+            }
+            Json(json).into_response()
+        }
         Err(resp) => *resp,
     }
 }
@@ -1070,12 +1288,20 @@ pub async fn save_problem_data(
             .into_response();
     }
 
-    let checker_raw = payload.checker.unwrap_or_else(|| {
+    let mut checker_raw = payload.checker.unwrap_or_else(|| {
         existing
             .as_ref()
             .map(|r| r.get::<String, _>("checker"))
             .unwrap_or_else(|| "standard".to_string())
     });
+    if payload.checker_source_code.as_ref().is_some_and(|s| !s.trim().is_empty())
+        && !matches!(
+            checker_raw.trim().to_ascii_lowercase().as_str(),
+            "custom" | "bridged" | "themis"
+        )
+    {
+        checker_raw = "custom".to_string();
+    }
     let checker = match validate_checker(&checker_raw) {
         Ok(v) => v,
         Err(msg) => {
@@ -1090,7 +1316,7 @@ pub async fn save_problem_data(
             .unwrap_or_default()
     });
 
-    let custom_checker_raw = payload.custom_checker_file.unwrap_or_else(|| {
+    let mut custom_checker_raw = payload.custom_checker_file.unwrap_or_else(|| {
         if clear_zip {
             String::new()
         } else {
@@ -1100,6 +1326,11 @@ pub async fn save_problem_data(
                 .unwrap_or_default()
         }
     });
+    if custom_checker_raw.trim().is_empty()
+        && payload.checker_source_code.as_ref().is_some_and(|s| !s.trim().is_empty())
+    {
+        custom_checker_raw = "check.cpp".to_string();
+    }
     let custom_checker_file = if custom_checker_raw.trim().is_empty() {
         String::new()
     } else {
@@ -1110,6 +1341,11 @@ pub async fn save_problem_data(
             }
         }
     };
+    let mut archive_files = archive_files;
+    if !custom_checker_file.is_empty() && !archive_files.contains(&custom_checker_file) {
+        archive_files.push(custom_checker_file.clone());
+        archive_files.sort();
+    }
 
     let output_limit_length = match payload.output_limit_length {
         Some(Some(val)) => {
@@ -1317,13 +1553,353 @@ pub async fn save_problem_data(
         return sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
 
+    if clear_zip || custom_checker_file.is_empty() {
+        let _ = fs::remove_file(dest_dir.join("checker_bin"));
+        let _ = sqlx::query(
+            "UPDATE problem_data SET checker_status = 'none', checker_compile_log = '', checker_updated_at = NULL WHERE problem_id = $1",
+        )
+        .bind(prob.id as i64)
+        .execute(&pool)
+        .await;
+    }
+
+    let mut compile_summary: Option<CompiledCheckerSummary> = None;
+    if let Some(ref src) = payload.checker_source_code
+        && !custom_checker_file.is_empty()
+    {
+        match compile_and_store_problem_checker(
+            &pool,
+            &prob,
+            &dest_dir,
+            &custom_checker_file,
+            src.as_bytes(),
+        )
+        .await
+        {
+            Ok(sum) => compile_summary = Some(sum),
+            Err(resp) => return *resp,
+        }
+    }
+
     if let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
         dispatcher.notify_problem_updated(&prob.code);
     }
     crate::utils::redis_cache::invalidate_problem_cache(&prob.code).await;
 
     match load_problem_data_response(&pool, &prob).await {
-        Ok(json) => Json(json).into_response(),
+        Ok(mut json) => {
+            if let (Some(obj), Some(ref sum)) = (json.as_object_mut(), compile_summary) {
+                obj.insert("valid".to_string(), serde_json::json!(sum.valid));
+                obj.insert("checker_status".to_string(), serde_json::json!(sum.status));
+                obj.insert("compile_time_ms".to_string(), serde_json::json!(sum.compile_time_ms));
+                obj.insert("compiler_output".to_string(), serde_json::json!(sum.compiler_output));
+                obj.insert("checker_file".to_string(), serde_json::json!(sum.checker_file));
+            }
+            Json(json).into_response()
+        }
         Err(resp) => *resp,
     }
+}
+
+/// Immediately uploads (via multipart file or JSON `{ filename, source_code }`), compiles
+/// against bundled `testlib.h`, persists diagnostics, and validates a custom checker.
+pub async fn upload_problem_checker(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(code): Path<String>,
+    req: Request,
+) -> impl IntoResponse {
+    let prob = match require_data_editor(&pool, &user, &code).await {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
+
+    let is_multipart = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().starts_with("multipart/form-data"))
+        .unwrap_or(false);
+
+    let mut filename = "check.cpp".to_string();
+    let mut source_bytes: Option<Vec<u8>> = None;
+    let mut requested_checker: Option<String> = None;
+
+    if is_multipart {
+        let mut multipart = match Multipart::from_request(req, &pool).await {
+            Ok(m) => m,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Invalid multipart upload payload." })),
+                )
+                    .into_response();
+            }
+        };
+        while let Ok(Some(field)) = multipart.next_field().await {
+            let name = field.name().unwrap_or_default().to_string();
+            let has_file_name = field.file_name().is_some_and(|s| !s.is_empty());
+            match name.as_str() {
+                "checker" if !has_file_name => {
+                    if let Ok(raw) = field.text().await {
+                        requested_checker = Some(raw);
+                    }
+                }
+                "filename" => {
+                    if let Ok(raw) = field.text().await
+                        && !raw.trim().is_empty()
+                    {
+                        filename = raw.trim().to_string();
+                    }
+                }
+                "source_code" | "code" => {
+                    if let Ok(raw) = field.text().await {
+                        source_bytes = Some(raw.into_bytes());
+                    }
+                }
+                "checker" | "custom_checker" | "checker_file" | "file" => {
+                    if let Some(fname) = field.file_name().filter(|s| !s.is_empty()) {
+                        filename = fname.to_string();
+                    }
+                    match field.bytes().await {
+                        Ok(b) => {
+                            if b.len() > MAX_CHECKER_UPLOAD_BYTES {
+                                return (
+                                    StatusCode::BAD_REQUEST,
+                                    Json(serde_json::json!({ "error": "Custom checker file exceeds 2 MB limit." })),
+                                )
+                                    .into_response();
+                            }
+                            source_bytes = Some(b.to_vec());
+                        }
+                        Err(_) => {
+                            return (
+                                StatusCode::BAD_REQUEST,
+                                Json(serde_json::json!({ "error": "Failed reading uploaded checker file." })),
+                            )
+                                .into_response();
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let bytes = match axum::body::to_bytes(req.into_body(), MAX_CHECKER_UPLOAD_BYTES + 65536).await {
+            Ok(b) => b,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Checker payload exceeds size limit." })),
+                )
+                    .into_response();
+            }
+        };
+        let parsed: CheckerUploadJsonPayload = match serde_json::from_slice(&bytes) {
+            Ok(p) => p,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "Invalid JSON checker upload payload." })),
+                )
+                    .into_response();
+            }
+        };
+        if let Some(fname) = parsed.filename.filter(|s| !s.trim().is_empty()) {
+            filename = fname.trim().to_string();
+        }
+        requested_checker = parsed.checker;
+        source_bytes = Some(parsed.source_code.into_bytes());
+    }
+
+    let Some(bytes) = source_bytes.filter(|b| !b.is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Custom checker source code cannot be empty." })),
+        )
+            .into_response();
+    };
+
+    let dest_dir = match problem_dir_for(&prob.code) {
+        Ok(d) => d,
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
+    };
+    if let Err(e) = fs::create_dir_all(&dest_dir) {
+        return sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+
+    let existing = sqlx::query(
+        r#"
+        SELECT zip_filename, grader, io_method, io_input_file, io_output_file,
+               checker, checker_args, output_limit_length, archive_files
+        FROM problem_data
+        WHERE problem_id = $1
+        "#,
+    )
+    .bind(prob.id as i64)
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten();
+
+    let zip_filename = existing
+        .as_ref()
+        .map(|r| r.get::<String, _>("zip_filename"))
+        .unwrap_or_default();
+    let grader = existing
+        .as_ref()
+        .map(|r| r.get::<String, _>("grader"))
+        .unwrap_or_else(|| "standard".to_string());
+    let io_method = existing
+        .as_ref()
+        .map(|r| r.get::<String, _>("io_method"))
+        .unwrap_or_else(|| "standard".to_string());
+    let io_input_file = existing
+        .as_ref()
+        .map(|r| r.get::<String, _>("io_input_file"))
+        .unwrap_or_default();
+    let io_output_file = existing
+        .as_ref()
+        .map(|r| r.get::<String, _>("io_output_file"))
+        .unwrap_or_default();
+    let checker_raw = requested_checker.unwrap_or_else(|| {
+        existing
+            .as_ref()
+            .map(|r| r.get::<String, _>("checker"))
+            .filter(|c| matches!(c.as_str(), "custom" | "bridged" | "themis"))
+            .unwrap_or_else(|| "custom".to_string())
+    });
+    let checker = match validate_checker(&checker_raw) {
+        Ok(v) if matches!(v.as_str(), "custom" | "bridged" | "themis") => v,
+        Ok(_) => "custom".to_string(),
+        Err(msg) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
+    };
+    let checker_args = existing
+        .as_ref()
+        .map(|r| r.get::<String, _>("checker_args"))
+        .unwrap_or_default();
+    let output_limit_length = existing
+        .as_ref()
+        .and_then(|r| r.get::<Option<i64>, _>("output_limit_length"));
+    let mut archive_files = existing
+        .as_ref()
+        .map(|r| r.get::<Vec<String>, _>("archive_files"))
+        .unwrap_or_default();
+
+    let summary = match compile_and_store_problem_checker(
+        &pool,
+        &prob,
+        &dest_dir,
+        &filename,
+        &bytes,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+
+    if !archive_files.contains(&summary.checker_file) {
+        archive_files.push(summary.checker_file.clone());
+        archive_files.sort();
+    }
+
+    let tcs_rows = sqlx::query(
+        r#"
+        SELECT id, order_index, case_type, input_file, output_file, points, is_pretest, batch_number
+        FROM problem_testcases
+        WHERE problem_id = $1
+        ORDER BY order_index ASC, id ASC
+        "#,
+    )
+    .bind(prob.id as i64)
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default()
+    .into_iter()
+    .map(|r| ProblemTestcaseRow {
+        id: r.get("id"),
+        order_index: r.get("order_index"),
+        case_type: r.get("case_type"),
+        input_file: r.get("input_file"),
+        output_file: r.get("output_file"),
+        points: r.get("points"),
+        is_pretest: r.get("is_pretest"),
+        batch_number: r.get("batch_number"),
+    })
+    .collect();
+
+    if let Ok((_, yaml)) = normalize_and_synthesize_yaml(
+        SynthesizeManifestConfig {
+            zip_filename: &zip_filename,
+            grader: &grader,
+            io_method: &io_method,
+            io_input_file: &io_input_file,
+            io_output_file: &io_output_file,
+            checker: &checker,
+            checker_args: &checker_args,
+            custom_checker_file: &summary.checker_file,
+            output_limit_length,
+            short_circuit: prob.short_circuit,
+            partial_points: prob.partial_points,
+        },
+        tcs_rows,
+    ) {
+        let _ = fs::write(dest_dir.join("init.yml"), &yaml);
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO problem_data (
+                problem_id, checker, custom_checker_file, checker_status,
+                checker_compile_log, checker_updated_at, archive_files, generated_yaml, updated_at
+            )
+            VALUES ($1, $2, $3, $4, $5, NOW(), $6, $7, NOW())
+            ON CONFLICT (problem_id) DO UPDATE SET
+                checker = EXCLUDED.checker,
+                custom_checker_file = EXCLUDED.custom_checker_file,
+                checker_status = EXCLUDED.checker_status,
+                checker_compile_log = EXCLUDED.checker_compile_log,
+                checker_updated_at = NOW(),
+                archive_files = EXCLUDED.archive_files,
+                generated_yaml = EXCLUDED.generated_yaml,
+                updated_at = NOW()
+            "#,
+        )
+        .bind(prob.id as i64)
+        .bind(&checker)
+        .bind(&summary.checker_file)
+        .bind(&summary.status)
+        .bind(&summary.compiler_output)
+        .bind(&archive_files)
+        .bind(&yaml)
+        .execute(&pool)
+        .await;
+    }
+
+    if let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
+        dispatcher.notify_problem_updated(&prob.code);
+    }
+    crate::utils::redis_cache::invalidate_problem_cache(&prob.code).await;
+
+    let full_data = load_problem_data_response(&pool, &prob)
+        .await
+        .ok()
+        .and_then(|v| v.get("data").cloned());
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "valid": summary.valid,
+            "status": summary.status,
+            "compile_time_ms": summary.compile_time_ms,
+            "compiler_output": summary.compiler_output,
+            "checker_file": summary.checker_file,
+            "error": if summary.valid { serde_json::Value::Null } else { serde_json::json!("Custom checker compilation failed.") },
+            "data": full_data,
+        })),
+    )
+        .into_response()
 }

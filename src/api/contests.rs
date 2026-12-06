@@ -2038,7 +2038,8 @@ pub async fn get_contest(
                 .unwrap_or_default()
             };
 
-            let difficulty_rating: i32 = p.get("difficulty_rating");
+            let difficulty_rating =
+                super::problem_meta::normalize_db_difficulty_rating(p.get("difficulty_rating"));
             problems_json.push(serde_json::json!({
                 "problem_id": pid,
                 "code": p.get::<String, _>("code"),
@@ -2053,7 +2054,7 @@ pub async fn get_contest(
                 "time_limit": p.get::<f64, _>("time_limit"),
                 "memory_limit": p.get::<i32, _>("memory_limit"),
                 "difficulty_rating": difficulty_rating,
-                "difficulty_tier": tyyoj_shared::difficulty::difficulty_tier(difficulty_rating),
+                "difficulty_tier": tyyoj_shared::difficulty::difficulty_tier_opt(difficulty_rating),
                 "tags": p_tags,
                 "authors": p_authors,
                 "my_best_score": my_best_score,
@@ -3307,7 +3308,7 @@ pub async fn list_contest_submissions(
 
     let rows = sqlx::query(
         r#"
-        SELECT s.id, s.user_id, u.username, p.code AS problem_code, p.points::double precision AS problem_points,
+        SELECT s.id, s.public_id, s.user_id, u.username, p.code AS problem_code, p.points::double precision AS problem_points,
                s.language, s.verdict, s.points, s.max_points, s.case_points, s.case_total,
                s.total_cases, s.passed_cases, s.time_taken, s.memory_taken, s.submitted_at
         FROM submissions s
@@ -3354,10 +3355,15 @@ pub async fn list_contest_submissions(
             } else {
                 100.0
             };
+            let public_id: String = s.get("public_id");
+            let short_id = public_id.get(..7).unwrap_or(public_id.as_str()).to_string();
             serde_json::json!({
                 "id": s.get::<i32, _>("id"),
+                "public_id": public_id,
+                "short_id": short_id,
                 "username": s.get::<String, _>("username"),
                 "problem": s.get::<String, _>("problem_code"),
+                "problem_code": s.get::<String, _>("problem_code"),
                 "language": s.get::<String, _>("language"),
                 "verdict": if masked { "?".to_string() } else { s.get::<String, _>("verdict") },
                 "points": if masked { 0.0 } else { s.get::<f64, _>("points") },

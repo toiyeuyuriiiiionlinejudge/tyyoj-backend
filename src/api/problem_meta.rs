@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use std::collections::HashSet;
 use tyyoj_shared::difficulty::{
-    difficulty_tier, legacy_stars_to_rating, validate_difficulty_rating, DEFAULT_DIFFICULTY_RATING,
+    difficulty_tier_opt, legacy_stars_to_rating, normalize_optional_difficulty_rating,
 };
 
 pub const DEFAULT_ALLOWED_LANGUAGES: &[&str] = &["CPP14", "C11", "PAS", "PP", "PY3", "JAVA"];
@@ -34,8 +34,8 @@ pub struct FullProblemPayload {
     pub memory_limit: Option<i32>,
     pub points: Option<i32>,
     pub is_public: Option<bool>,
-    #[serde(default)]
-    pub difficulty_rating: Option<i32>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub difficulty_rating: Option<Option<i32>>,
     #[serde(default)]
     pub difficulty: Option<i16>,
     pub is_manually_managed: Option<bool>,
@@ -85,30 +85,43 @@ pub fn validate_code(code: &str) -> Result<String, &'static str> {
     Ok(trimmed.to_string())
 }
 
+/// Normalizes raw database `difficulty_rating` values (`Some(<= 0)` or `None` -> `None`).
+pub fn normalize_db_difficulty_rating(raw: Option<i32>) -> Option<i32> {
+    match raw {
+        Some(r) if r > 0 => Some(r),
+        _ => None,
+    }
+}
+
 /// Metadata returned after persisting a problem record.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProblemSaveResult {
     pub id: i32,
     pub code: String,
-    pub difficulty_rating: i32,
+    pub difficulty_rating: Option<i32>,
     pub difficulty_tier: &'static str,
 }
 
-/// Resolves a problem's numeric difficulty rating (`0..=4000`) from a payload.
+/// Resolves whether the payload specifies a rating update and what value to store.
 ///
-/// Prefers `difficulty_rating` when present and falls back to the deprecated
-/// `difficulty` (`1..=5` stars -> `800..=2400`) when omitted.
+/// * `Ok(None)` — neither `difficulty_rating` nor deprecated `difficulty` was provided (omitted).
+/// * `Ok(Some(None))` — caller explicitly cleared rating to Unrated (`null` or `0`).
+/// * `Ok(Some(Some(r)))` — caller supplied valid rating `1..=4000` (or legacy `1..=5` star).
 pub fn resolve_payload_difficulty_rating(
     payload: &FullProblemPayload,
-) -> Result<Option<i32>, &'static str> {
-    if let Some(rating) = payload.difficulty_rating {
-        validate_difficulty_rating(rating).map(Some)
-    } else if let Some(stars) = payload.difficulty {
-        legacy_stars_to_rating(stars)
-            .map(Some)
-            .ok_or("Difficulty must be between 1 and 5 stars.")
-    } else {
-        Ok(None)
+) -> Result<Option<Option<i32>>, &'static str> {
+    match payload.difficulty_rating {
+        Some(None) => Ok(Some(None)),
+        Some(Some(rating)) => normalize_optional_difficulty_rating(rating).map(Some),
+        None => {
+            if let Some(stars) = payload.difficulty {
+                legacy_stars_to_rating(stars)
+                    .map(|r| Some(Some(r)))
+                    .ok_or("Difficulty must be between 1 and 5 stars.")
+            } else {
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -544,7 +557,7 @@ pub async fn create_full_problem(
     validate_payload_fields(&payload).map_err(|m| (StatusCode::BAD_REQUEST, m))?;
     let difficulty_rating = resolve_payload_difficulty_rating(&payload)
         .map_err(|m| (StatusCode::BAD_REQUEST, m))?
-        .unwrap_or(DEFAULT_DIFFICULTY_RATING);
+        .flatten();
 
     let raw_desc = payload.description.as_deref().unwrap_or("");
     if crate::utils::sanitize::reject_script_injection(&name).is_err()
@@ -559,7 +572,7 @@ pub async fn create_full_problem(
     let time_limit = payload.time_limit.unwrap_or(1.0);
     let memory_limit = payload.memory_limit.unwrap_or(65536);
     let points = payload.points.unwrap_or(100);
-    let is_public = payload.is_public.unwrap_or(true);
+    let is_public = payload.is_public.unwrap_or(false);
     let is_manually_managed = payload.is_manually_managed.unwrap_or(false);
     let publish_date = match payload.publish_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(pd) => parse_publish_date(pd).map_err(|m| (StatusCode::BAD_REQUEST, m))?,
@@ -661,7 +674,7 @@ pub async fn create_full_problem(
     match res {
         Ok(r) => {
             let prob_id: i32 = r.get("id");
-            let saved_rating: i32 = r.get("difficulty_rating");
+            let saved_rating = normalize_db_difficulty_rating(r.get("difficulty_rating"));
             sync_problem_relations(
                 pool,
                 prob_id,
@@ -677,7 +690,7 @@ pub async fn create_full_problem(
                 id: prob_id,
                 code,
                 difficulty_rating: saved_rating,
-                difficulty_tier: difficulty_tier(saved_rating),
+                difficulty_tier: difficulty_tier_opt(saved_rating),
             })
         }
         Err(e) => {
@@ -696,8 +709,10 @@ pub async fn update_full_problem(
     payload: FullProblemPayload,
 ) -> Result<ProblemSaveResult, (StatusCode, &'static str)> {
     validate_payload_fields(&payload).map_err(|m| (StatusCode::BAD_REQUEST, m))?;
-    let difficulty_rating =
+    let difficulty_action =
         resolve_payload_difficulty_rating(&payload).map_err(|m| (StatusCode::BAD_REQUEST, m))?;
+    let difficulty_set = difficulty_action.is_some();
+    let difficulty_val = difficulty_action.flatten();
 
     let publish_date = match payload.publish_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(pd) => Some(parse_publish_date(pd).map_err(|m| (StatusCode::BAD_REQUEST, m))?),
@@ -766,26 +781,26 @@ pub async fn update_full_problem(
             memory_limit = COALESCE($5, memory_limit),
             points = COALESCE($6, points),
             is_public = COALESCE($7, is_public),
-            difficulty_rating = COALESCE($8, difficulty_rating),
-            is_manually_managed = COALESCE($9, is_manually_managed),
-            publish_date = COALESCE($10, publish_date),
-            is_organization_private = COALESCE($11, is_organization_private),
-            organization_id = CASE WHEN $12 THEN $13 ELSE organization_id END,
-            submission_source_visibility = COALESCE($14, submission_source_visibility),
-            testcase_visibility = COALESCE($15, testcase_visibility),
-            testcase_result_visibility = COALESCE($16, testcase_result_visibility),
-            allow_view_feedback = COALESCE($17, allow_view_feedback),
-            allow_full_markdown = COALESCE($18, allow_full_markdown),
-            allow_source_access = COALESCE($19, allow_source_access),
-            pdf_url = COALESCE($20, pdf_url),
-            source = COALESCE($21, source),
-            license = COALESCE($22, license),
-            partial_points = COALESCE($23, partial_points),
-            short_circuit = COALESCE($24, short_circuit),
-            problem_group = COALESCE($25, problem_group),
-            problem_types = COALESCE($26, problem_types),
-            problem_tags = COALESCE($27, problem_tags),
-            allowed_languages = COALESCE($28, allowed_languages)
+            difficulty_rating = CASE WHEN $8 THEN $9 ELSE difficulty_rating END,
+            is_manually_managed = COALESCE($10, is_manually_managed),
+            publish_date = COALESCE($11, publish_date),
+            is_organization_private = COALESCE($12, is_organization_private),
+            organization_id = CASE WHEN $13 THEN $14 ELSE organization_id END,
+            submission_source_visibility = COALESCE($15, submission_source_visibility),
+            testcase_visibility = COALESCE($16, testcase_visibility),
+            testcase_result_visibility = COALESCE($17, testcase_result_visibility),
+            allow_view_feedback = COALESCE($18, allow_view_feedback),
+            allow_full_markdown = COALESCE($19, allow_full_markdown),
+            allow_source_access = COALESCE($20, allow_source_access),
+            pdf_url = COALESCE($21, pdf_url),
+            source = COALESCE($22, source),
+            license = COALESCE($23, license),
+            partial_points = COALESCE($24, partial_points),
+            short_circuit = COALESCE($25, short_circuit),
+            problem_group = COALESCE($26, problem_group),
+            problem_types = COALESCE($27, problem_types),
+            problem_tags = COALESCE($28, problem_tags),
+            allowed_languages = COALESCE($29, allowed_languages)
         WHERE code = $1
         RETURNING id, difficulty_rating
         "#,
@@ -797,7 +812,8 @@ pub async fn update_full_problem(
     .bind(payload.memory_limit)
     .bind(payload.points)
     .bind(payload.is_public)
-    .bind(difficulty_rating)
+    .bind(difficulty_set)
+    .bind(difficulty_val)
     .bind(payload.is_manually_managed)
     .bind(publish_date)
     .bind(payload.is_organization_private)
@@ -824,7 +840,7 @@ pub async fn update_full_problem(
     match res {
         Ok(Some(r)) => {
             let prob_id: i32 = r.get("id");
-            let saved_rating: i32 = r.get("difficulty_rating");
+            let saved_rating = normalize_db_difficulty_rating(r.get("difficulty_rating"));
             sync_problem_relations(
                 pool,
                 prob_id,
@@ -843,7 +859,7 @@ pub async fn update_full_problem(
                 id: prob_id,
                 code: code.to_string(),
                 difficulty_rating: saved_rating,
-                difficulty_tier: difficulty_tier(saved_rating),
+                difficulty_tier: difficulty_tier_opt(saved_rating),
             })
         }
         Ok(None) => Err((StatusCode::NOT_FOUND, "The requested resource could not be found.")),
@@ -864,31 +880,35 @@ mod tests {
         assert_eq!(resolve_payload_difficulty_rating(&empty), Ok(None));
 
         let numeric = FullProblemPayload {
-            difficulty_rating: Some(1500),
+            difficulty_rating: Some(Some(1500)),
             ..Default::default()
         };
-        assert_eq!(resolve_payload_difficulty_rating(&numeric), Ok(Some(1500)));
+        assert_eq!(resolve_payload_difficulty_rating(&numeric), Ok(Some(Some(1500))));
 
-        let bounds_min = FullProblemPayload {
-            difficulty_rating: Some(0),
+        let unrated_zero = FullProblemPayload {
+            difficulty_rating: Some(Some(0)),
             ..Default::default()
         };
-        assert_eq!(resolve_payload_difficulty_rating(&bounds_min), Ok(Some(0)));
+        assert_eq!(resolve_payload_difficulty_rating(&unrated_zero), Ok(Some(None)));
+
+        let unrated_explicit_null: FullProblemPayload =
+            serde_json::from_str(r#"{"difficulty_rating":null}"#).unwrap();
+        assert_eq!(resolve_payload_difficulty_rating(&unrated_explicit_null), Ok(Some(None)));
 
         let bounds_max = FullProblemPayload {
-            difficulty_rating: Some(4000),
+            difficulty_rating: Some(Some(4000)),
             ..Default::default()
         };
-        assert_eq!(resolve_payload_difficulty_rating(&bounds_max), Ok(Some(4000)));
+        assert_eq!(resolve_payload_difficulty_rating(&bounds_max), Ok(Some(Some(4000))));
 
         let too_low = FullProblemPayload {
-            difficulty_rating: Some(-1),
+            difficulty_rating: Some(Some(-1)),
             ..Default::default()
         };
         assert!(resolve_payload_difficulty_rating(&too_low).is_err());
 
         let too_high = FullProblemPayload {
-            difficulty_rating: Some(4001),
+            difficulty_rating: Some(Some(4001)),
             ..Default::default()
         };
         assert!(resolve_payload_difficulty_rating(&too_high).is_err());
@@ -898,7 +918,10 @@ mod tests {
                 difficulty: Some(stars),
                 ..Default::default()
             };
-            assert_eq!(resolve_payload_difficulty_rating(&legacy), Ok(Some(expected)));
+            assert_eq!(
+                resolve_payload_difficulty_rating(&legacy),
+                Ok(Some(Some(expected)))
+            );
         }
 
         let bad_stars_zero = FullProblemPayload {
@@ -915,11 +938,11 @@ mod tests {
 
         // Numeric rating takes precedence over deprecated star field.
         let both = FullProblemPayload {
-            difficulty_rating: Some(2100),
+            difficulty_rating: Some(Some(2100)),
             difficulty: Some(1),
             ..Default::default()
         };
-        assert_eq!(resolve_payload_difficulty_rating(&both), Ok(Some(2100)));
+        assert_eq!(resolve_payload_difficulty_rating(&both), Ok(Some(Some(2100))));
         assert!(validate_payload_fields(&both).is_ok());
     }
 }

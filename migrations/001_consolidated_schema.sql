@@ -201,7 +201,7 @@ CREATE TABLE IF NOT EXISTS problems (
     points INT DEFAULT 100 NOT NULL,
     is_public BOOLEAN DEFAULT TRUE NOT NULL,
     author_id INT REFERENCES users(id) ON DELETE SET NULL,
-    difficulty_rating INTEGER NOT NULL DEFAULT 800,
+    difficulty_rating INTEGER NULL DEFAULT NULL,
     is_manually_managed BOOLEAN NOT NULL DEFAULT FALSE,
     publish_date TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     is_organization_private BOOLEAN NOT NULL DEFAULT FALSE,
@@ -231,7 +231,7 @@ BEGIN
         SELECT 1 FROM information_schema.columns
         WHERE table_name = 'problems' AND column_name = 'difficulty_rating'
     ) THEN
-        ALTER TABLE problems ADD COLUMN difficulty_rating INTEGER NOT NULL DEFAULT 800;
+        ALTER TABLE problems ADD COLUMN difficulty_rating INTEGER NULL DEFAULT NULL;
     END IF;
 
     IF EXISTS (
@@ -245,17 +245,19 @@ BEGIN
             WHEN 3 THEN 1600
             WHEN 4 THEN 2000
             WHEN 5 THEN 2400
-            ELSE 800
+            ELSE NULL
         END
         WHERE difficulty IS NOT NULL;
         ALTER TABLE problems DROP CONSTRAINT IF EXISTS problems_difficulty_check;
         ALTER TABLE problems DROP COLUMN IF EXISTS difficulty;
     END IF;
 
+    UPDATE problems SET difficulty_rating = NULL WHERE difficulty_rating IS NOT NULL AND difficulty_rating <= 0;
+
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_problems_difficulty_rating') THEN
         ALTER TABLE problems
             ADD CONSTRAINT chk_problems_difficulty_rating
-            CHECK (difficulty_rating BETWEEN 0 AND 4000);
+            CHECK (difficulty_rating IS NULL OR (difficulty_rating BETWEEN 1 AND 4000));
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'problems_sub_source_vis_check') THEN
         ALTER TABLE problems
@@ -335,6 +337,9 @@ CREATE TABLE IF NOT EXISTS problem_data (
     checker VARCHAR(64) NOT NULL DEFAULT 'standard',
     checker_args TEXT NOT NULL DEFAULT '',
     custom_checker_file TEXT NOT NULL DEFAULT '',
+    checker_status VARCHAR(32) NOT NULL DEFAULT 'none',
+    checker_compile_log TEXT NOT NULL DEFAULT '',
+    checker_updated_at TIMESTAMPTZ NULL,
     output_limit_length BIGINT NULL,
     archive_files TEXT[] NOT NULL DEFAULT '{}',
     generated_yaml TEXT NOT NULL DEFAULT '',
@@ -342,7 +347,8 @@ CREATE TABLE IF NOT EXISTS problem_data (
     CONSTRAINT chk_problem_data_archive_format CHECK (archive_format IN ('auto', 'themis', 'codeforces')),
     CONSTRAINT chk_problem_data_grader CHECK (grader IN ('standard', 'interactive', 'communication', 'signature', 'output_only', 'bridged')),
     CONSTRAINT chk_problem_data_io_method CHECK (io_method IN ('standard', 'file')),
-    CONSTRAINT chk_problem_data_checker CHECK (checker IN ('standard', 'floats', 'floatsabs', 'floatsrel', 'identical', 'bridged', 'themis'))
+    CONSTRAINT chk_problem_data_checker CHECK (checker IN ('standard', 'floats', 'floatsabs', 'floatsrel', 'identical', 'bridged', 'themis', 'custom')),
+    CONSTRAINT chk_problem_data_checker_status CHECK (checker_status IN ('none', 'compiled', 'error', 'pending'))
 );
 
 CREATE TABLE IF NOT EXISTS problem_testcases (
@@ -566,6 +572,10 @@ CREATE TABLE IF NOT EXISTS contest_clarifications (
 
 CREATE TABLE IF NOT EXISTS submissions (
     id SERIAL PRIMARY KEY,
+    public_id VARCHAR(64) NOT NULL DEFAULT encode(
+        sha256(('tyyoj-sub:' || gen_random_uuid()::text || ':' || clock_timestamp()::text)::bytea),
+        'hex'
+    ),
     user_id INT REFERENCES users(id) ON DELETE CASCADE NOT NULL,
     problem_id INT REFERENCES problems(id) ON DELETE CASCADE NOT NULL,
     contest_id INT REFERENCES contests(id) ON DELETE SET NULL,
@@ -892,6 +902,8 @@ CREATE INDEX IF NOT EXISTS idx_problem_testcases_pid ON problem_testcases(proble
 CREATE INDEX IF NOT EXISTS idx_submission_testcases_sub_id ON submission_testcases(submission_id);
 CREATE INDEX IF NOT EXISTS idx_testcases_problem_pretest ON testcases(problem_id, is_pretest DESC, order_num ASC, id ASC);
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_submissions_public_id ON submissions(public_id);
+CREATE INDEX IF NOT EXISTS idx_submissions_public_id_prefix ON submissions(public_id text_pattern_ops);
 CREATE INDEX IF NOT EXISTS idx_submissions_user_problem_verdict ON submissions(user_id, problem_id, verdict);
 CREATE INDEX IF NOT EXISTS idx_submissions_problem_submitted ON submissions(problem_id, submitted_at DESC);
 CREATE INDEX IF NOT EXISTS idx_submissions_contest_submitted ON submissions(contest_id, submitted_at ASC) WHERE contest_id IS NOT NULL;

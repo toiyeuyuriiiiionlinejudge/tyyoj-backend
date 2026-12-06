@@ -3,7 +3,8 @@
 
 use super::problem_meta::{
     can_user_edit_problem, can_user_view_problem, create_full_problem, fetch_problem_roles,
-    is_user_banned_from_problem, update_full_problem, FullProblemPayload,
+    is_user_banned_from_problem, normalize_db_difficulty_rating, update_full_problem,
+    FullProblemPayload,
 };
 use crate::error::pagination_bounds;
 use crate::permissions::{AuthUser, OptionalAuthUser};
@@ -15,10 +16,11 @@ use axum::{
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row};
 use tyyoj_shared::difficulty::{
-    difficulty_bracket_label, difficulty_tier, legacy_stars_to_rating, validate_difficulty_rating,
-    DIFFICULTY_BRACKETS,
+    difficulty_bracket_label, difficulty_tier_opt, legacy_stars_to_rating,
+    validate_difficulty_filter_bound, DIFFICULTY_BRACKETS,
 };
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -35,6 +37,7 @@ pub struct PaginationQuery {
     pub sort: Option<String>,
     pub min_rating: Option<i32>,
     pub max_rating: Option<i32>,
+    pub unrated: Option<bool>,
     pub difficulty: Option<i16>,
     pub problem_type: Option<String>,
     pub problem_group: Option<String>,
@@ -148,10 +151,10 @@ pub fn resolve_rating_filter(
 ) -> Result<(Option<i32>, Option<i32>), &'static str> {
     if min_rating.is_some() || max_rating.is_some() {
         if let Some(min_r) = min_rating {
-            validate_difficulty_rating(min_r)?;
+            validate_difficulty_filter_bound(min_r)?;
         }
         if let Some(max_r) = max_rating {
-            validate_difficulty_rating(max_r)?;
+            validate_difficulty_filter_bound(max_r)?;
         }
         return Ok((min_rating, max_rating));
     }
@@ -161,6 +164,147 @@ pub fn resolve_rating_filter(
         return Ok((Some(rating), Some(rating)));
     }
     Ok((None, None))
+}
+
+/// Generates a cryptographic 64-character lowercase hex public identifier for a submission.
+pub fn generate_submission_public_id() -> String {
+    let mut rng_bytes = [0u8; 32];
+    rand::Rng::fill(&mut rand::thread_rng(), &mut rng_bytes);
+    let uid = uuid::Uuid::new_v4();
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(uid.as_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(rng_bytes);
+    tyyoj_shared::safety::encode_hex(&hasher.finalize())
+}
+
+/// Returns the canonical 7-character GitHub-style short hash prefix for `public_id`.
+pub fn submission_short_id(public_id: &str) -> &str {
+    public_id.get(..7).unwrap_or(public_id)
+}
+
+/// Outcome when resolving a submission URL/API key (numeric ID, 64-char hash, or prefix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveSubError {
+    NotFound,
+    AmbiguousPrefix,
+}
+
+/// Resolves a submission key (`id`, full 64-char hex `public_id`, or unique `>=7`-char hex prefix)
+/// into its internal primary key `submissions.id`.
+pub async fn resolve_submission_id(pool: &PgPool, raw_key: &str) -> Result<i32, ResolveSubError> {
+    let key = raw_key.trim();
+    if key.is_empty() {
+        return Err(ResolveSubError::NotFound);
+    }
+
+    if key.len() == 64 && key.chars().all(|c| c.is_ascii_hexdigit()) {
+        let lower = key.to_ascii_lowercase();
+        let found = sqlx::query_scalar::<_, i32>("SELECT id FROM submissions WHERE public_id = $1")
+            .bind(&lower)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+        return found.ok_or(ResolveSubError::NotFound);
+    }
+
+    if key.len() >= 7 && key.len() < 64 && key.chars().all(|c| c.is_ascii_hexdigit()) {
+        let pattern = format!("{}%", key.to_ascii_lowercase());
+        let rows = sqlx::query_scalar::<_, i32>(
+            "SELECT id FROM submissions WHERE public_id LIKE $1 LIMIT 2",
+        )
+        .bind(&pattern)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        if rows.len() > 1 {
+            return Err(ResolveSubError::AmbiguousPrefix);
+        }
+        if let Some(id) = rows.into_iter().next() {
+            return Ok(id);
+        }
+    }
+
+    if key.chars().all(|c| c.is_ascii_digit())
+        && let Ok(num_id) = key.parse::<i32>()
+        && num_id > 0
+    {
+        let found = sqlx::query_scalar::<_, i32>("SELECT id FROM submissions WHERE id = $1")
+            .bind(num_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+        return found.ok_or(ResolveSubError::NotFound);
+    }
+
+    Err(ResolveSubError::NotFound)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LastSubmissionDto {
+    id: i32,
+    public_id: String,
+    short_id: String,
+    language: String,
+    source_code: String,
+    verdict: String,
+    submitted_at: chrono::DateTime<chrono::Utc>,
+}
+
+async fn fetch_user_last_submission(
+    pool: &PgPool,
+    user_id: i32,
+    problem_id: i32,
+) -> Option<LastSubmissionDto> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, public_id, language, source_code, verdict, submitted_at
+        FROM submissions
+        WHERE user_id = $1 AND problem_id = $2
+        ORDER BY submitted_at DESC, id DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(user_id)
+    .bind(problem_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten()?;
+
+    let public_id: String = row.get("public_id");
+    let short_id = submission_short_id(&public_id).to_string();
+    Some(LastSubmissionDto {
+        id: row.get("id"),
+        public_id,
+        short_id,
+        language: row.get("language"),
+        source_code: row.get("source_code"),
+        verdict: row.get("verdict"),
+        submitted_at: row.get("submitted_at"),
+    })
+}
+
+async fn fetch_problem_io_info(pool: &PgPool, problem_id: i32) -> (String, String, String) {
+    let row = sqlx::query(
+        "SELECT io_method, io_input_file, io_output_file FROM problem_data WHERE problem_id = $1",
+    )
+    .bind(problem_id as i64)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+    match row {
+        Some(r) => (
+            r.get::<String, _>("io_method"),
+            r.get::<String, _>("io_input_file"),
+            r.get::<String, _>("io_output_file"),
+        ),
+        None => ("standard".to_string(), String::new(), String::new()),
+    }
 }
 
 /// Aggregates solved-problem difficulty ratings into all canonical [`DIFFICULTY_BRACKETS`] keys.
@@ -546,6 +690,8 @@ pub fn router(pool: PgPool) -> Router {
         .route("/status", get(get_judge_status))
         .route("/problems", get(list_problems).post(create_problem))
         .route("/problem/{code}", get(get_problem).put(update_problem))
+        .route("/problem/{code}/my-last-submission", get(get_my_last_submission))
+        .route("/problem/{code}/submission/{id}", get(get_problem_submission))
         .route("/problem/{code}/submit", post(submit_problem))
         .route("/problem/{code}/translations/{lang}", put(save_problem_translation).delete(delete_problem_translation))
         .route(
@@ -1144,13 +1290,15 @@ async fn get_user(
     let solved_problems: Vec<serde_json::Value> = solved_rows
         .into_iter()
         .map(|r| {
-            let rating: i32 = r.get("difficulty_rating");
-            solved_ratings.push(rating);
+            let rating = normalize_db_difficulty_rating(r.get("difficulty_rating"));
+            if let Some(rv) = rating {
+                solved_ratings.push(rv);
+            }
             serde_json::json!({
                 "code": r.get::<String, _>("code"),
                 "name": r.get::<String, _>("name"),
                 "difficulty_rating": rating,
-                "difficulty_tier": difficulty_tier(rating),
+                "difficulty_tier": difficulty_tier_opt(rating),
             })
         })
         .collect();
@@ -1160,7 +1308,7 @@ async fn get_user(
     // Recent submissions (up to 10, visibility-filtered and freeze-masked)
     let sub_rows = sqlx::query(
         r#"
-        SELECT s.id, p.code AS problem_code, p.name AS problem_title,
+        SELECT s.id, s.public_id, p.code AS problem_code, p.name AS problem_title,
                CASE WHEN (
                    $3 = FALSE
                    AND NOT $4
@@ -1236,8 +1384,13 @@ async fn get_user(
     let recent_submissions: Vec<_> = sub_rows
         .into_iter()
         .map(|s| {
+            let public_id: String = s.get("public_id");
+            let short_id = submission_short_id(&public_id).to_string();
             serde_json::json!({
                 "id": s.get::<i32, _>("id"),
+                "public_id": public_id,
+                "short_id": short_id,
+                "problem": s.get::<String, _>("problem_code"),
                 "problem_code": s.get::<String, _>("problem_code"),
                 "problem_title": s.get::<String, _>("problem_title"),
                 "verdict": s.get::<String, _>("verdict"),
@@ -1370,7 +1523,7 @@ async fn get_judge_status(
 }
 
 fn map_problem_list_row(p: &sqlx::postgres::PgRow) -> serde_json::Value {
-    let difficulty_rating: i32 = p.get("difficulty_rating");
+    let difficulty_rating = normalize_db_difficulty_rating(p.get("difficulty_rating"));
     serde_json::json!({
         "code": p.get::<String, _>("code"),
         "name": p.get::<String, _>("name"),
@@ -1380,7 +1533,7 @@ fn map_problem_list_row(p: &sqlx::postgres::PgRow) -> serde_json::Value {
         "is_public": p.get::<bool, _>("is_public"),
         "is_organization_private": p.get::<bool, _>("is_organization_private"),
         "difficulty_rating": difficulty_rating,
-        "difficulty_tier": difficulty_tier(difficulty_rating),
+        "difficulty_tier": difficulty_tier_opt(difficulty_rating),
         "problem_group": p.get::<String, _>("problem_group"),
         "problem_types": p.get::<Vec<String>, _>("problem_types"),
         "problem_tags": p.get::<Vec<String>, _>("problem_tags"),
@@ -1395,6 +1548,7 @@ struct ProblemCountsFilter<'a> {
     search_pattern: Option<&'a str>,
     min_rating: Option<i32>,
     max_rating: Option<i32>,
+    unrated_only: bool,
     filter_type: Option<&'a str>,
     filter_group: Option<&'a str>,
     filter_tag: Option<&'a str>,
@@ -1407,11 +1561,12 @@ async fn fetch_problem_counts_summary(
     let row = sqlx::query(
         r#"
         SELECT
-            COUNT(*) FILTER (WHERE p.difficulty_rating <= 1199)::bigint AS intro_cnt,
+            COUNT(*) FILTER (WHERE p.difficulty_rating IS NULL)::bigint AS unrated_cnt,
+            COUNT(*) FILTER (WHERE p.difficulty_rating IS NOT NULL AND p.difficulty_rating <= 1199)::bigint AS intro_cnt,
             COUNT(*) FILTER (WHERE p.difficulty_rating BETWEEN 1200 AND 1599)::bigint AS core_cnt,
             COUNT(*) FILTER (WHERE p.difficulty_rating BETWEEN 1600 AND 2099)::bigint AS olympiad_cnt,
             COUNT(*) FILTER (WHERE p.difficulty_rating >= 2100)::bigint AS peak_cnt,
-            COUNT(*) FILTER (WHERE p.difficulty_rating < 1000)::bigint AS b_lt_1000,
+            COUNT(*) FILTER (WHERE p.difficulty_rating IS NOT NULL AND p.difficulty_rating < 1000)::bigint AS b_lt_1000,
             COUNT(*) FILTER (WHERE p.difficulty_rating BETWEEN 1000 AND 1199)::bigint AS b_1000_1199,
             COUNT(*) FILTER (WHERE p.difficulty_rating BETWEEN 1200 AND 1399)::bigint AS b_1200_1399,
             COUNT(*) FILTER (WHERE p.difficulty_rating BETWEEN 1400 AND 1599)::bigint AS b_1400_1599,
@@ -1421,8 +1576,9 @@ async fn fetch_problem_counts_summary(
             COUNT(*) FILTER (WHERE p.difficulty_rating >= 2400)::bigint AS b_2400_plus,
             COUNT(*) FILTER (WHERE
                 ($4::text IS NULL OR p.code ILIKE $4 ESCAPE '\' OR COALESCE(pt.name, p.name) ILIKE $4 ESCAPE '\')
-                AND ($5::int IS NULL OR p.difficulty_rating >= $5)
-                AND ($6::int IS NULL OR p.difficulty_rating <= $6)
+                AND ($5::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating >= $5))
+                AND ($6::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating <= $6))
+                AND ($10::bool IS FALSE OR p.difficulty_rating IS NULL)
                 AND ($7::text IS NULL OR $7 = ANY(p.problem_types))
                 AND ($8::text IS NULL OR p.problem_group = $8)
                 AND ($9::text IS NULL OR $9 = ANY(p.problem_tags))
@@ -1451,6 +1607,7 @@ async fn fetch_problem_counts_summary(
     .bind(filter.filter_type)
     .bind(filter.filter_group)
     .bind(filter.filter_tag)
+    .bind(filter.unrated_only)
     .fetch_optional(pool)
     .await
     .ok()
@@ -1459,7 +1616,9 @@ async fn fetch_problem_counts_summary(
     match row {
         Some(r) => serde_json::json!({
             "total": r.get::<i64, _>("filtered_total"),
+            "unrated_count": r.get::<i64, _>("unrated_cnt"),
             "track_counts": {
+                "unrated": r.get::<i64, _>("unrated_cnt"),
                 "intro": r.get::<i64, _>("intro_cnt"),
                 "core": r.get::<i64, _>("core_cnt"),
                 "olympiad": r.get::<i64, _>("olympiad_cnt"),
@@ -1478,7 +1637,8 @@ async fn fetch_problem_counts_summary(
         }),
         None => serde_json::json!({
             "total": 0,
-            "track_counts": { "intro": 0, "core": 0, "olympiad": 0, "peak": 0 },
+            "unrated_count": 0,
+            "track_counts": { "unrated": 0, "intro": 0, "core": 0, "olympiad": 0, "peak": 0 },
             "bracket_counts": {
                 "<1000": 0, "1000-1199": 0, "1200-1399": 0, "1400-1599": 0,
                 "1600-1899": 0, "1900-2099": 0, "2100-2399": 0, "2400+": 0,
@@ -1500,6 +1660,7 @@ async fn list_problems(
         Err(err) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
     };
     let sort_key = sort.as_key();
+    let unrated_only = params.unrated.unwrap_or(false);
     let (min_rating, max_rating) =
         match resolve_rating_filter(params.min_rating, params.max_rating, params.difficulty) {
             Ok(bounds) => bounds,
@@ -1534,13 +1695,14 @@ async fn list_problems(
 
     if auth.0.is_none() {
         let filter_sig = format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             search_clean.unwrap_or(""),
             min_rating.map(|v| v.to_string()).unwrap_or_default(),
             max_rating.map(|v| v.to_string()).unwrap_or_default(),
             filter_type.as_deref().unwrap_or(""),
             filter_group.as_deref().unwrap_or(""),
             filter_tag.as_deref().unwrap_or(""),
+            unrated_only,
         );
         let cache_key = format!(
             "{}{}:{}:{}:{}:{}",
@@ -1585,8 +1747,9 @@ async fn list_problems(
                 LEFT JOIN judge_problemtranslation pt ON p.id = pt.problem_id AND pt.lang = $1
                 WHERE (p.is_public = TRUE AND p.is_organization_private = FALSE AND p.publish_date <= NOW())
                 AND ($2::text IS NULL OR p.code ILIKE $2 ESCAPE '\' OR COALESCE(pt.name, p.name) ILIKE $2 ESCAPE '\')
-                AND ($3::int IS NULL OR p.difficulty_rating >= $3)
-                AND ($4::int IS NULL OR p.difficulty_rating <= $4)
+                AND ($3::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating >= $3))
+                AND ($4::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating <= $4))
+                AND ($11::bool IS FALSE OR p.difficulty_rating IS NULL)
                 AND ($5::text IS NULL OR $5 = ANY(p.problem_types))
                 AND ($6::text IS NULL OR p.problem_group = $6)
                 AND ($7::text IS NULL OR $7 = ANY(p.problem_tags))
@@ -1597,8 +1760,8 @@ async fn list_problems(
                     (CASE WHEN $8 = 'name_desc' THEN COALESCE(pt.name, p.name) END) DESC,
                     (CASE WHEN $8 = 'points_asc' THEN p.points END) ASC,
                     (CASE WHEN $8 = 'points_desc' THEN p.points END) DESC,
-                    (CASE WHEN $8 = 'rating_asc' THEN p.difficulty_rating END) ASC,
-                    (CASE WHEN $8 = 'rating_desc' THEN p.difficulty_rating END) DESC,
+                    (CASE WHEN $8 = 'rating_asc' THEN p.difficulty_rating END) ASC NULLS LAST,
+                    (CASE WHEN $8 = 'rating_desc' THEN p.difficulty_rating END) DESC NULLS LAST,
                     p.code ASC
                 LIMIT $9 OFFSET $10
                 "#,
@@ -1613,6 +1776,7 @@ async fn list_problems(
             .bind(sort_key)
             .bind(fetch_limit)
             .bind(offset)
+            .bind(unrated_only)
             .fetch_all(pool_ref)
             .await;
 
@@ -1630,6 +1794,7 @@ async fn list_problems(
                             search_pattern: sp_ref.as_deref(),
                             min_rating,
                             max_rating,
+                            unrated_only,
                             filter_type: ft_ref.as_deref(),
                             filter_group: fg_ref.as_deref(),
                             filter_tag: ftag_ref.as_deref(),
@@ -1644,6 +1809,7 @@ async fn list_problems(
                             "limit": limit,
                             "has_next": has_next,
                             "total": counts["total"],
+                            "unrated_count": counts["unrated_count"],
                             "track_counts": counts["track_counts"],
                             "bracket_counts": counts["bracket_counts"],
                         }),
@@ -1694,8 +1860,9 @@ async fn list_problems(
             ))
         )
         AND ($4::text IS NULL OR p.code ILIKE $4 ESCAPE '\' OR COALESCE(pt.name, p.name) ILIKE $4 ESCAPE '\')
-        AND ($5::int IS NULL OR p.difficulty_rating >= $5)
-        AND ($6::int IS NULL OR p.difficulty_rating <= $6)
+        AND ($5::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating >= $5))
+        AND ($6::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating <= $6))
+        AND ($13::bool IS FALSE OR p.difficulty_rating IS NULL)
         AND ($7::text IS NULL OR $7 = ANY(p.problem_types))
         AND ($8::text IS NULL OR p.problem_group = $8)
         AND ($9::text IS NULL OR $9 = ANY(p.problem_tags))
@@ -1706,8 +1873,8 @@ async fn list_problems(
             (CASE WHEN $10 = 'name_desc' THEN COALESCE(pt.name, p.name) END) DESC,
             (CASE WHEN $10 = 'points_asc' THEN p.points END) ASC,
             (CASE WHEN $10 = 'points_desc' THEN p.points END) DESC,
-            (CASE WHEN $10 = 'rating_asc' THEN p.difficulty_rating END) ASC,
-            (CASE WHEN $10 = 'rating_desc' THEN p.difficulty_rating END) DESC,
+            (CASE WHEN $10 = 'rating_asc' THEN p.difficulty_rating END) ASC NULLS LAST,
+            (CASE WHEN $10 = 'rating_desc' THEN p.difficulty_rating END) DESC NULLS LAST,
             p.code ASC
         LIMIT $11 OFFSET $12
         "#,
@@ -1724,6 +1891,7 @@ async fn list_problems(
     .bind(sort_key)
     .bind(fetch_limit)
     .bind(offset)
+    .bind(unrated_only)
     .fetch_all(&pool)
     .await;
 
@@ -1741,6 +1909,7 @@ async fn list_problems(
                     search_pattern: search_pattern.as_deref(),
                     min_rating,
                     max_rating,
+                    unrated_only,
                     filter_type: filter_type.as_deref(),
                     filter_group: filter_group.as_deref(),
                     filter_tag: filter_tag.as_deref(),
@@ -1754,6 +1923,7 @@ async fn list_problems(
                 "limit": limit,
                 "has_next": has_next,
                 "total": counts["total"],
+                "unrated_count": counts["unrated_count"],
                 "track_counts": counts["track_counts"],
                 "bracket_counts": counts["bracket_counts"],
             }))
@@ -1778,7 +1948,7 @@ struct ProblemDetailDto {
     time_limit: f64,
     memory_limit: i32,
     is_public: bool,
-    difficulty_rating: i32,
+    difficulty_rating: Option<i32>,
     difficulty_tier: String,
     is_manually_managed: bool,
     publish_date: chrono::DateTime<chrono::Utc>,
@@ -1795,6 +1965,9 @@ struct ProblemDetailDto {
     license: String,
     partial_points: bool,
     short_circuit: bool,
+    io_method: String,
+    io_input_file: String,
+    io_output_file: String,
     problem_group: String,
     problem_types: Vec<String>,
     problem_tags: Vec<String>,
@@ -1816,6 +1989,8 @@ struct ProblemDetailDto {
     available_languages: Vec<String>,
     translations: serde_json::Map<String, serde_json::Value>,
     samples: Vec<ProblemSampleDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_submission: Option<LastSubmissionDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     contest_banned_until: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -1917,7 +2092,8 @@ async fn build_problem_detail_dto(
     };
 
     let samples = load_problem_samples(pool, prob_id, &prob_code, &tc_vis).await;
-    let rating: i32 = p.get("difficulty_rating");
+    let (io_method, io_input_file, io_output_file) = fetch_problem_io_info(pool, prob_id).await;
+    let rating = normalize_db_difficulty_rating(p.get("difficulty_rating"));
     let is_authenticated = viewer.is_some();
     let can_rejudge = viewer
         .map(|u| {
@@ -1941,6 +2117,10 @@ async fn build_problem_detail_dto(
         ),
         None => false,
     };
+    let last_submission = match viewer {
+        Some(u) => fetch_user_last_submission(pool, u.id, prob_id).await,
+        None => None,
+    };
 
     ProblemDetailDto {
         id: prob_id,
@@ -1957,7 +2137,7 @@ async fn build_problem_detail_dto(
         memory_limit: p.get::<i32, _>("memory_limit"),
         is_public,
         difficulty_rating: rating,
-        difficulty_tier: difficulty_tier(rating).to_string(),
+        difficulty_tier: difficulty_tier_opt(rating).to_string(),
         is_manually_managed: p.get::<bool, _>("is_manually_managed"),
         publish_date,
         is_organization_private: is_org_private,
@@ -1973,6 +2153,9 @@ async fn build_problem_detail_dto(
         license: p.get::<String, _>("license"),
         partial_points: p.get::<bool, _>("partial_points"),
         short_circuit: p.get::<bool, _>("short_circuit"),
+        io_method,
+        io_input_file,
+        io_output_file,
         problem_group: p.get::<String, _>("problem_group"),
         problem_types: p.get::<Vec<String>, _>("problem_types"),
         problem_tags: p.get::<Vec<String>, _>("problem_tags"),
@@ -1992,6 +2175,7 @@ async fn build_problem_detail_dto(
         available_languages,
         translations: translations_map,
         samples,
+        last_submission,
         contest_banned_until: None,
     }
 }
@@ -2106,6 +2290,8 @@ async fn get_problem_inner(
                         .await,
                         Ok(Some(_))
                     );
+                    dto.last_submission =
+                        fetch_user_last_submission(&pool, u.id, cached.problem_id).await;
                 }
                 return Json(serde_json::json!({
                     "status": "success",
@@ -2382,6 +2568,66 @@ async fn get_problem_inner(
         Ok(None) => crate::error::sanitized_error(StatusCode::NOT_FOUND, "Problem not found").into_response(),
         Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
+}
+
+async fn get_my_last_submission(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(code): Path<String>,
+) -> impl IntoResponse {
+    let row = sqlx::query(
+        r#"
+        SELECT id, is_public, author_id, is_organization_private,
+               organization_id::bigint AS organization_id, publish_date
+        FROM problems
+        WHERE code = $1
+        "#,
+    )
+    .bind(&code)
+    .fetch_optional(&pool)
+    .await;
+
+    let prob = match row {
+        Ok(Some(r)) => r,
+        Ok(None) => return crate::error::sanitized_error(StatusCode::NOT_FOUND, "Problem not found").into_response(),
+        Err(e) => return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+
+    let prob_id: i32 = prob.get("id");
+    let is_public: bool = prob.get("is_public");
+    let author_id: Option<i32> = prob.get("author_id");
+    let is_org_private: bool = prob.get("is_organization_private");
+    let org_id: Option<i64> = prob.get("organization_id");
+    let publish_date: chrono::DateTime<chrono::Utc> = prob.get("publish_date");
+
+    let allowed = if publish_date <= chrono::Utc::now() {
+        can_user_view_problem(
+            &pool,
+            prob_id,
+            is_public,
+            author_id,
+            is_org_private,
+            org_id,
+            Some(&user),
+        )
+        .await
+    } else {
+        can_user_edit_problem(&pool, prob_id, author_id, &user).await
+    };
+    if !allowed {
+        return crate::error::sanitized_error(
+            StatusCode::FORBIDDEN,
+            "Unauthorized access to problem submissions",
+        )
+        .into_response();
+    }
+
+    let last = fetch_user_last_submission(&pool, user.id, prob_id).await;
+    Json(serde_json::json!({
+        "status": "success",
+        "data": last,
+    }))
+    .into_response()
 }
 
 async fn save_problem_translation(
@@ -2877,7 +3123,7 @@ async fn list_submissions(
 
     let rows = sqlx::query(
         r#"
-        SELECT s.id, s.user_id, u.username, COALESCE(pr.avatar_url, '') AS avatar_url,
+        SELECT s.id, s.public_id, s.user_id, u.username, COALESCE(pr.avatar_url, '') AS avatar_url,
                p.code AS problem_code, s.language,
                CASE WHEN (
                    $5 = FALSE
@@ -2994,11 +3240,17 @@ async fn list_submissions(
                     let case_total: f64 = if frozen_masked { 0.0 } else { s.get("case_total") };
                     let total_cases: i32 = if frozen_masked { 0 } else { s.get("total_cases") };
                     let passed_cases: i32 = if frozen_masked { 0 } else { s.get("passed_cases") };
+                    let public_id: String = s.get("public_id");
+                    let short_id = submission_short_id(&public_id).to_string();
+                    let problem_code: String = s.get("problem_code");
                     serde_json::json!({
                         "id": s.get::<i32, _>("id"),
+                        "public_id": public_id,
+                        "short_id": short_id,
                         "username": s.get::<String, _>("username"),
                         "avatar_url": s.get::<String, _>("avatar_url"),
-                        "problem": s.get::<String, _>("problem_code"),
+                        "problem": problem_code,
+                        "problem_code": problem_code,
                         "language": s.get::<String, _>("language"),
                         "verdict": verdict,
                         "points": points,
@@ -3644,14 +3896,16 @@ async fn create_submission_inner(
             let total_cases = prebuilt_job.testcases.len() as i32;
             let case_total = compute_job_case_total(&prebuilt_job.testcases);
             let max_points = problem_points;
+            let generated_public_id = generate_submission_public_id();
 
     let insert_res = sqlx::query(
         r#"
-        INSERT INTO submissions (user_id, problem_id, contest_id, language, source_code, verdict, points, total_cases, passed_cases, max_points, case_points, case_total, compile_error)
-        VALUES ($1, $2, $3, $4, $5, 'QU', 0.0, $6, 0, $7, 0.0, $8, '')
-        RETURNING id, submitted_at
+        INSERT INTO submissions (public_id, user_id, problem_id, contest_id, language, source_code, verdict, points, total_cases, passed_cases, max_points, case_points, case_total, compile_error)
+        VALUES ($1, $2, $3, $4, $5, $6, 'QU', 0.0, $7, 0, $8, 0.0, $9, '')
+        RETURNING id, public_id, submitted_at
         "#,
     )
+    .bind(&generated_public_id)
     .bind(user.id)
     .bind(problem_id)
     .bind(resolved_contest_id)
@@ -3666,6 +3920,8 @@ async fn create_submission_inner(
     match insert_res {
         Ok(row) => {
             let sub_id: i32 = row.get("id");
+            let sub_public_id: String = row.get("public_id");
+            let sub_short_id = submission_short_id(&sub_public_id).to_string();
             prebuilt_job.submission_id = sub_id;
 
             if let (Some(cid), Some(ckey), Some(policy)) = (
@@ -3741,6 +3997,8 @@ async fn create_submission_inner(
                         "status": "queued",
                         "submission_id": sub_id,
                         "id": sub_id,
+                        "public_id": sub_public_id,
+                        "short_id": sub_short_id,
                         "verdict": "QU",
                         "result": serde_json::Value::Null,
                         "current_case": 0,
@@ -3754,6 +4012,7 @@ async fn create_submission_inner(
                         "memory_kb": 0,
                         "compile_error": "",
                         "problem": payload.problem_code,
+                        "problem_code": payload.problem_code,
                         "language": payload.language,
                         "memory_taken": 0,
                         "time_taken": 0.0,
@@ -3817,6 +4076,8 @@ async fn create_submission_inner(
                     "status": "success",
                     "submission_id": sub_id,
                     "id": sub_id,
+                    "public_id": sub_public_id,
+                    "short_id": sub_short_id,
                     "verdict": outcome.verdict,
                     "result": sync_result,
                     "current_case": outcome.total_cases,
@@ -3830,6 +4091,7 @@ async fn create_submission_inner(
                     "memory_kb": outcome.memory_kb,
                     "compile_error": outcome.compile_error,
                     "problem": payload.problem_code,
+                    "problem_code": payload.problem_code,
                     "language": payload.language,
                     "memory_taken": outcome.memory_kb,
                     "time_taken": outcome.time_s,
@@ -3876,7 +4138,7 @@ fn resolve_effective_testcase_visibility(
 fn verdict_severity(v: &str) -> u8 {
     match v {
         "AC" => 0,
-        "SC" => 1,
+        "PA" | "SC" => 1,
         "WA" => 2,
         "IR" => 3,
         "OLE" => 4,
@@ -3889,14 +4151,79 @@ fn verdict_severity(v: &str) -> u8 {
     }
 }
 
+async fn get_problem_submission(
+    auth: OptionalAuthUser,
+    State(pool): State<PgPool>,
+    Path((problem_code, key)): Path<(String, String)>,
+) -> impl IntoResponse {
+    let sub_id = match resolve_submission_id(&pool, &key).await {
+        Ok(id) => id,
+        Err(ResolveSubError::AmbiguousPrefix) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "Ambiguous submission hash prefix; please specify more characters." })),
+            )
+                .into_response();
+        }
+        Err(ResolveSubError::NotFound) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Submission not found" })),
+            )
+                .into_response();
+        }
+    };
+    let owner_problem: Option<String> = sqlx::query_scalar(
+        "SELECT p.code FROM submissions s JOIN problems p ON p.id = s.problem_id WHERE s.id = $1",
+    )
+    .bind(sub_id)
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten();
+    if owner_problem.as_deref() != Some(problem_code.trim()) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Submission not found for problem" })),
+        )
+            .into_response();
+    }
+    get_submission_inner(auth, pool, sub_id).await.into_response()
+}
+
 async fn get_submission(
     auth: OptionalAuthUser,
     State(pool): State<PgPool>,
-    Path(id): Path<i32>,
+    Path(key): Path<String>,
+) -> impl IntoResponse {
+    let id = match resolve_submission_id(&pool, &key).await {
+        Ok(id) => id,
+        Err(ResolveSubError::AmbiguousPrefix) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "Ambiguous submission hash prefix; please specify more characters." })),
+            )
+                .into_response();
+        }
+        Err(ResolveSubError::NotFound) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Submission not found" })),
+            )
+                .into_response();
+        }
+    };
+    get_submission_inner(auth, pool, id).await.into_response()
+}
+
+async fn get_submission_inner(
+    auth: OptionalAuthUser,
+    pool: PgPool,
+    id: i32,
 ) -> impl IntoResponse {
     let row = sqlx::query(
         r#"
-        SELECT s.id, s.user_id, s.problem_id, s.contest_id, u.username,
+        SELECT s.id, s.public_id, s.user_id, s.problem_id, s.contest_id, u.username,
                COALESCE(pr.avatar_url, '') AS avatar_url, p.code AS problem_code,
                p.is_public, p.author_id, p.is_organization_private,
                p.organization_id::bigint AS organization_id, p.publish_date,
@@ -4441,14 +4768,20 @@ async fn get_submission(
                 None
             };
 
+            let public_id: String = s.get("public_id");
+            let short_id = submission_short_id(&public_id).to_string();
+            let problem_code: String = s.get("problem_code");
             Json(serde_json::json!({
                 "status": "success",
                 "data": {
                     "id": s.get::<i32, _>("id"),
                     "submission_id": s.get::<i32, _>("id") as i64,
+                    "public_id": public_id,
+                    "short_id": short_id,
                     "username": s.get::<String, _>("username"),
                     "avatar_url": s.get::<String, _>("avatar_url"),
-                    "problem": s.get::<String, _>("problem_code"),
+                    "problem": problem_code,
+                    "problem_code": problem_code,
                     "contest_key": contest_key,
                     "language": s.get::<String, _>("language"),
                     "status": status_str,
@@ -4494,12 +4827,29 @@ async fn get_submission(
 async fn get_submission_source(
     auth: OptionalAuthUser,
     State(pool): State<PgPool>,
-    Path(id): Path<i32>,
+    Path(key): Path<String>,
 ) -> impl IntoResponse {
+    let id = match resolve_submission_id(&pool, &key).await {
+        Ok(id) => id,
+        Err(ResolveSubError::AmbiguousPrefix) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "Ambiguous submission hash prefix; please specify more characters." })),
+            )
+                .into_response();
+        }
+        Err(ResolveSubError::NotFound) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Submission not found" })),
+            )
+                .into_response();
+        }
+    };
     let row = sqlx::query(
         r#"
-        SELECT s.id, s.user_id, s.contest_id, s.source_code, s.language,
-               p.id AS problem_id, p.is_public, p.author_id, p.is_organization_private,
+        SELECT s.id, s.public_id, s.user_id, s.contest_id, s.source_code, s.language,
+               p.id AS problem_id, p.code AS problem_code, p.is_public, p.author_id, p.is_organization_private,
                p.organization_id::bigint AS organization_id, p.publish_date,
                p.allow_source_access, p.submission_source_visibility,
                c.end_time AS contest_end_time, c.organization_id::bigint AS contest_org_id
@@ -4596,10 +4946,16 @@ async fn get_submission_source(
                 .into_response();
             }
 
+            let public_id: String = s.get("public_id");
+            let short_id = submission_short_id(&public_id).to_string();
             Json(serde_json::json!({
                 "status": "success",
                 "data": {
                     "id": id,
+                    "public_id": public_id,
+                    "short_id": short_id,
+                    "problem": s.get::<String, _>("problem_code"),
+                    "problem_code": s.get::<String, _>("problem_code"),
                     "language": s.get::<String, _>("language"),
                     "source_code": s.get::<String, _>("source_code"),
                 }
@@ -6726,7 +7082,7 @@ mod tests {
             time_limit: 1.0,
             memory_limit: 256,
             is_public: false,
-            difficulty_rating: 800,
+            difficulty_rating: Some(800),
             difficulty_tier: "Newbie".to_string(),
             is_manually_managed: false,
             publish_date: chrono::Utc::now(),
@@ -6743,6 +7099,9 @@ mod tests {
             license: String::new(),
             partial_points: true,
             short_circuit: false,
+            io_method: "standard".to_string(),
+            io_input_file: String::new(),
+            io_output_file: String::new(),
             problem_group: String::new(),
             problem_types: vec![],
             problem_tags: vec![],
@@ -6765,6 +7124,7 @@ mod tests {
                 input: "1 2\n".to_string(),
                 output: "3\n".to_string(),
             }],
+            last_submission: None,
             contest_banned_until: None,
         }
     }

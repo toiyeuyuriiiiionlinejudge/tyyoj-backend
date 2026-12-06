@@ -249,6 +249,16 @@ pub fn router(pool: PgPool) -> Router {
             post(super::problem_data::build_problem_data_zip)
                 .layer(axum::extract::DefaultBodyLimit::max(260 * 1024 * 1024)),
         )
+        .route(
+            "/problems/{code}/checker",
+            post(super::problem_data::upload_problem_checker)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
+            "/problem/{code}/checker",
+            post(super::problem_data::upload_problem_checker)
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         // Contests CRUD & Contest Actions
         .route(
             "/contests",
@@ -495,7 +505,7 @@ async fn get_admin_stats(
 // 2. PROBLEMS MANAGEMENT (wpadmin-level)
 // -------------------------------------------------------------
 fn map_admin_problem_row(p: &sqlx::postgres::PgRow) -> serde_json::Value {
-    let difficulty_rating: i32 = p.get("difficulty_rating");
+    let difficulty_rating = super::problem_meta::normalize_db_difficulty_rating(p.get("difficulty_rating"));
     serde_json::json!({
         "id": p.get::<i32, _>("id"),
         "code": p.get::<String, _>("code"),
@@ -506,7 +516,7 @@ fn map_admin_problem_row(p: &sqlx::postgres::PgRow) -> serde_json::Value {
         "points": p.get::<i32, _>("points"),
         "is_public": p.get::<bool, _>("is_public"),
         "difficulty_rating": difficulty_rating,
-        "difficulty_tier": tyyoj_shared::difficulty::difficulty_tier(difficulty_rating),
+        "difficulty_tier": tyyoj_shared::difficulty::difficulty_tier_opt(difficulty_rating),
         "is_manually_managed": p.get::<bool, _>("is_manually_managed"),
         "publish_date": p.get::<chrono::DateTime<chrono::Utc>, _>("publish_date"),
         "is_organization_private": p.get::<bool, _>("is_organization_private"),
@@ -695,16 +705,19 @@ async fn create_admin_problem(
     match create_full_problem(&pool, user.id, payload).await {
         Ok(saved) => {
             let roles = fetch_problem_roles(&pool, saved.id).await;
-            Json(serde_json::json!({
-                "status": "success",
-                "message": format!("Problem {} created successfully", saved.code),
-                "id": saved.id,
-                "code": saved.code,
-                "difficulty_rating": saved.difficulty_rating,
-                "difficulty_tier": saved.difficulty_tier,
-                "roles": roles
-            }))
-            .into_response()
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "status": "success",
+                    "message": format!("Problem {} created successfully", saved.code),
+                    "id": saved.id,
+                    "code": saved.code,
+                    "difficulty_rating": saved.difficulty_rating,
+                    "difficulty_tier": saved.difficulty_tier,
+                    "roles": roles
+                })),
+            )
+                .into_response()
         }
         Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
@@ -1012,7 +1025,7 @@ async fn list_admin_submissions(
     }
     let rows = sqlx::query(
         r#"
-        SELECT s.id, s.user_id, u.username, s.problem_id, p.code as problem_code,
+        SELECT s.id, s.public_id, s.user_id, u.username, s.problem_id, p.code as problem_code,
                s.contest_id, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
         FROM submissions s
         JOIN users u ON s.user_id = u.id
@@ -1029,12 +1042,17 @@ async fn list_admin_submissions(
             let data: Vec<_> = subs
                 .into_iter()
                 .map(|s| {
+                    let public_id: String = s.get("public_id");
+                    let short_id = public_id.get(..7).unwrap_or(public_id.as_str()).to_string();
                     serde_json::json!({
                         "id": s.get::<i32, _>("id"),
+                        "public_id": public_id,
+                        "short_id": short_id,
                         "user_id": s.get::<i32, _>("user_id"),
                         "username": s.get::<String, _>("username"),
                         "problem_id": s.get::<i32, _>("problem_id"),
                         "problem_code": s.get::<String, _>("problem_code"),
+                        "problem": s.get::<String, _>("problem_code"),
                         "contest_id": s.get::<Option<i32>, _>("contest_id"),
                         "language": s.get::<String, _>("language"),
                         "verdict": s.get::<String, _>("verdict"),
@@ -2752,11 +2770,35 @@ pub async fn queue_submissions_for_rejudge(
 pub async fn rejudge(
     user: AuthUser,
     State(pool): State<PgPool>,
-    Path(id): Path<i32>,
+    Path(key): Path<String>,
 ) -> impl IntoResponse {
+    let id = match super::v2_routes::resolve_submission_id(&pool, &key).await {
+        Ok(id) => id,
+        Err(super::v2_routes::ResolveSubError::AmbiguousPrefix) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "Ambiguous submission hash prefix; please specify more characters." })),
+            )
+                .into_response();
+        }
+        Err(super::v2_routes::ResolveSubError::NotFound) => {
+            if user.has_perm("rejudge_submission") || has_admin_tier(&user) {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": "Submission not found" })),
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "Permission 'rejudge_submission' required" })),
+            )
+                .into_response();
+        }
+    };
     let sub_info = sqlx::query(
         r#"
-        SELECT s.id, s.problem_id, p.author_id, s.contest_id,
+        SELECT s.id, s.public_id, s.problem_id, p.author_id, s.contest_id,
                c.organization_id::bigint AS contest_org_id, c.contest_lock
         FROM submissions s
         JOIN problems p ON p.id = s.problem_id
@@ -2931,7 +2973,7 @@ async fn rejudge_problem(
 pub async fn abort(
     user: AuthUser,
     State(pool): State<PgPool>,
-    Path(id): Path<i32>,
+    Path(key): Path<String>,
 ) -> impl IntoResponse {
     if !user.has_perm("abort_submission") && !has_admin_tier(&user) {
         return (
@@ -2940,6 +2982,24 @@ pub async fn abort(
         )
             .into_response();
     }
+
+    let id = match super::v2_routes::resolve_submission_id(&pool, &key).await {
+        Ok(id) => id,
+        Err(super::v2_routes::ResolveSubError::AmbiguousPrefix) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": "Ambiguous submission hash prefix; please specify more characters." })),
+            )
+                .into_response();
+        }
+        Err(super::v2_routes::ResolveSubError::NotFound) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "Submission not found" })),
+            )
+                .into_response();
+        }
+    };
 
     match sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
         "SELECT c.contest_lock FROM submissions s JOIN contests c ON c.id = s.contest_id WHERE s.id = $1 AND c.deleted_at IS NULL",

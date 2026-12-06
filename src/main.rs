@@ -117,20 +117,31 @@ fn resolve_database_url() -> String {
         .unwrap_or_else(|| "postgres://tyyoj:tyyoj@localhost:5432/tyyoj".to_string())
 }
 
-/// Immutable SHA-384 digest of pre-012 `001_consolidated_schema.sql` (`rating DEFAULT 1500`).
-const LEGACY_CONSOLIDATED_SCHEMA_SHA384: [u8; 48] = [
-    0x21, 0x20, 0x5d, 0xde, 0x5f, 0xfa, 0x2a, 0xcc,
-    0xf5, 0x68, 0x13, 0xa8, 0x43, 0xa1, 0xc4, 0x7a,
-    0xb6, 0x9d, 0x6c, 0x4a, 0xd6, 0xaf, 0x47, 0xb1,
-    0x9e, 0xd2, 0x01, 0x82, 0x98, 0x26, 0x42, 0x5c,
-    0x17, 0x44, 0x8c, 0xb7, 0x14, 0xf6, 0x7c, 0x3b,
-    0x8b, 0x47, 0x0c, 0x3a, 0x95, 0x15, 0x43, 0x04,
+/// Known immutable SHA-384 digests of prior `001_consolidated_schema.sql` baselines
+/// (pre-012 `rating DEFAULT 1500` and pre-013 `difficulty_rating DEFAULT 800`).
+const LEGACY_CONSOLIDATED_SCHEMA_SHA384_LIST: [[u8; 48]; 2] = [
+    [
+        0x21, 0x20, 0x5d, 0xde, 0x5f, 0xfa, 0x2a, 0xcc,
+        0xf5, 0x68, 0x13, 0xa8, 0x43, 0xa1, 0xc4, 0x7a,
+        0xb6, 0x9d, 0x6c, 0x4a, 0xd6, 0xaf, 0x47, 0xb1,
+        0x9e, 0xd2, 0x01, 0x82, 0x98, 0x26, 0x42, 0x5c,
+        0x17, 0x44, 0x8c, 0xb7, 0x14, 0xf6, 0x7c, 0x3b,
+        0x8b, 0x47, 0x0c, 0x3a, 0x95, 0x15, 0x43, 0x04,
+    ],
+    [
+        0x32, 0xf8, 0x61, 0x4e, 0x6e, 0x7d, 0x49, 0xbc,
+        0xd2, 0xb0, 0xd5, 0xbd, 0x59, 0x6f, 0x78, 0x18,
+        0x22, 0xd3, 0xb4, 0x28, 0x85, 0x7a, 0xf6, 0x97,
+        0xcf, 0x37, 0x3d, 0x60, 0x0a, 0x5c, 0x09, 0x20,
+        0x72, 0xe8, 0xb6, 0x69, 0x60, 0x53, 0xe8, 0xd5,
+        0x3f, 0x80, 0x59, 0xe5, 0xbd, 0xce, 0x63, 0x6c,
+    ],
 ];
 
 /// Applies all embedded SQLx migrations against `pool`.
 ///
-/// Reconciles the exact prior immutable SHA-384 checksum of `001_consolidated_schema.sql`
-/// when upgrading pre-012 databases so `012_default_rating_zero.sql` executes cleanly.
+/// Reconciles prior immutable SHA-384 checksums of `001_consolidated_schema.sql`
+/// when upgrading existing databases so `012` and `013` execute cleanly.
 async fn apply_migrations(pool: &sqlx::PgPool) -> Result<(), sqlx::migrate::MigrateError> {
     let migrator = sqlx::migrate!("./migrations");
     if let Some(m1) = migrator.iter().find(|m| m.version == 1) {
@@ -143,13 +154,15 @@ async fn apply_migrations(pool: &sqlx::PgPool) -> Result<(), sqlx::migrate::Migr
 
         if table_exists {
             let new_checksum: &[u8] = m1.checksum.as_ref();
-            let _ = sqlx::query(
-                "UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 1 AND checksum = $2 AND checksum <> $1",
-            )
-            .bind(new_checksum)
-            .bind(&LEGACY_CONSOLIDATED_SCHEMA_SHA384[..])
-            .execute(pool)
-            .await?;
+            for legacy_sha in &LEGACY_CONSOLIDATED_SCHEMA_SHA384_LIST {
+                let _ = sqlx::query(
+                    "UPDATE _sqlx_migrations SET checksum = $1 WHERE version = 1 AND checksum = $2 AND checksum <> $1",
+                )
+                .bind(new_checksum)
+                .bind(&legacy_sha[..])
+                .execute(pool)
+                .await?;
+            }
         }
     }
     migrator.run(pool).await
