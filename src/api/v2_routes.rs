@@ -696,6 +696,7 @@ pub fn router(pool: PgPool) -> Router {
         .route("/user/{username}", get(get_user))
         .route("/health", get(health_check))
         .route("/status", get(get_judge_status))
+        .route("/judges", get(get_judge_status))
         .route("/problems", get(list_problems).post(create_problem))
         .route("/problem/{code}", get(get_problem).put(update_problem))
         .route("/problem/{code}/my-last-submission", get(get_my_last_submission))
@@ -1503,13 +1504,16 @@ async fn get_judge_status(
     auth: OptionalAuthUser,
     State(pool): State<PgPool>,
 ) -> impl IntoResponse {
-    let is_admin = auth.0.as_ref().is_some_and(|u| {
-        u.is_staff || u.is_superuser || u.permissions.contains("view_judge") || u.permissions.contains("manage_judges")
+    let is_priv_admin = auth.0.as_ref().is_some_and(|u| {
+        u.is_superuser || matches!(u.admin_tier.as_str(), "owner" | "super_admin")
     });
 
     let rows = sqlx::query(
         r#"
-        SELECT name, is_blocked, online, start_time, ping_ms, load, description, storage_roots, grading_slots, languages
+        SELECT id, name, is_blocked, online, start_time, ping_ms, load, description,
+               storage_roots, grading_slots, languages,
+               auto_start, container_name, auto_start_disabled_by_crash,
+               last_auto_start_at, last_crash_at, last_crash_reason, last_crash_error_id
         FROM judge_judge
         ORDER BY id ASC
         "#,
@@ -1522,9 +1526,13 @@ async fn get_judge_status(
             let data: Vec<_> = judges
                 .into_iter()
                 .map(|j| {
-                    if is_admin {
+                    let name: String = j.get("name");
+                    if is_priv_admin {
+                        let cname: String = j.get("container_name");
+                        let effective = super::judge_watchdog::resolve_effective_container_name(&cname, &name);
                         serde_json::json!({
-                            "name": j.get::<String, _>("name"),
+                            "id": j.get::<i32, _>("id"),
+                            "name": name,
                             "online": j.get::<bool, _>("online"),
                             "ping_ms": j.get::<f64, _>("ping_ms"),
                             "load": j.get::<f64, _>("load"),
@@ -1534,12 +1542,20 @@ async fn get_judge_status(
                             "storage_roots": j.get::<String, _>("storage_roots"),
                             "grading_slots": j.get::<i32, _>("grading_slots"),
                             "languages": j.get::<serde_json::Value, _>("languages"),
+                            "auto_start": j.get::<bool, _>("auto_start"),
+                            "container_name": cname,
+                            "effective_container_name": effective,
+                            "auto_start_disabled_by_crash": j.get::<bool, _>("auto_start_disabled_by_crash"),
+                            "last_auto_start_at": j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_auto_start_at"),
+                            "last_crash_at": j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_crash_at"),
+                            "last_crash_reason": j.get::<String, _>("last_crash_reason"),
+                            "last_crash_error_id": j.get::<String, _>("last_crash_error_id"),
                         })
                     } else {
                         // Strict role-based redaction for regular users & guests:
                         // ONLY name, online status, supported languages
                         serde_json::json!({
-                            "name": j.get::<String, _>("name"),
+                            "name": name,
                             "online": j.get::<bool, _>("online"),
                             "languages": j.get::<serde_json::Value, _>("languages"),
                         })

@@ -56,7 +56,10 @@ pub async fn emit_judge_status_snapshot(
 ) {
     let rows = sqlx::query(
         r#"
-        SELECT name, is_blocked, online, start_time, ping_ms, load, description, storage_roots, grading_slots, languages
+        SELECT id, name, is_blocked, online, start_time, ping_ms, load, description,
+               storage_roots, grading_slots, languages,
+               auto_start, container_name, auto_start_disabled_by_crash,
+               last_auto_start_at, last_crash_at, last_crash_reason, last_crash_error_id
         FROM judge_judge
         ORDER BY id ASC
         "#,
@@ -69,6 +72,7 @@ pub async fn emit_judge_status_snapshot(
     let mut matched_telemetry: Option<(f64, f64, String, i32, serde_json::Value)> = None;
 
     for j in rows {
+        let id: i32 = j.get("id");
         let name: String = j.get("name");
         let online: bool = j.get("online");
         let ping_ms: f64 = j.get("ping_ms");
@@ -79,6 +83,13 @@ pub async fn emit_judge_status_snapshot(
         let storage_roots: String = j.get("storage_roots");
         let grading_slots: i32 = j.get("grading_slots");
         let languages: serde_json::Value = j.get("languages");
+        let auto_start: bool = j.get("auto_start");
+        let container_name: String = j.get("container_name");
+        let auto_start_disabled_by_crash: bool = j.get("auto_start_disabled_by_crash");
+        let last_auto_start_at: Option<chrono::DateTime<chrono::Utc>> = j.get("last_auto_start_at");
+        let last_crash_at: Option<chrono::DateTime<chrono::Utc>> = j.get("last_crash_at");
+        let last_crash_reason: String = j.get("last_crash_reason");
+        let last_crash_error_id: String = j.get("last_crash_error_id");
 
         if changed_judge == Some(name.as_str()) {
             matched_telemetry = Some((
@@ -91,6 +102,7 @@ pub async fn emit_judge_status_snapshot(
         }
 
         judges.push(serde_json::json!({
+            "id": id,
             "name": name,
             "online": online,
             "ping_ms": ping_ms,
@@ -101,6 +113,14 @@ pub async fn emit_judge_status_snapshot(
             "storage_roots": storage_roots,
             "grading_slots": grading_slots,
             "languages": languages,
+            "auto_start": auto_start,
+            "container_name": container_name,
+            "effective_container_name": if container_name.trim().is_empty() { name.clone() } else { container_name.clone() },
+            "auto_start_disabled_by_crash": auto_start_disabled_by_crash,
+            "last_auto_start_at": last_auto_start_at,
+            "last_crash_at": last_crash_at,
+            "last_crash_reason": last_crash_reason,
+            "last_crash_error_id": last_crash_error_id,
         }));
     }
 

@@ -1,11 +1,12 @@
 //! Asynchronous TCP bridge server accepting authenticated `tyyoj-judge`
 //! connections, dispatching submission jobs, and broadcasting problem updates.
 
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Row};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify};
@@ -140,6 +141,57 @@ impl Drop for CounterGuard {
     }
 }
 
+/// Tracks live per-judge connection counts and latest disconnect timestamps in memory.
+#[derive(Default)]
+pub struct JudgePresenceTracker {
+    active_counts: HashMap<String, usize>,
+    last_disconnected_at: HashMap<String, DateTime<Utc>>,
+}
+
+impl JudgePresenceTracker {
+    fn mark_connected(&mut self, judge_name: &str) {
+        let cnt = self.active_counts.entry(judge_name.to_string()).or_insert(0);
+        *cnt += 1;
+        self.last_disconnected_at.remove(judge_name);
+    }
+
+    fn mark_disconnected(&mut self, judge_name: &str) {
+        if let Some(cnt) = self.active_counts.get_mut(judge_name) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.active_counts.remove(judge_name);
+                self.last_disconnected_at
+                    .insert(judge_name.to_string(), Utc::now());
+            }
+        }
+    }
+}
+
+struct NamedJudgeGuard {
+    judge_name: String,
+    presence: Arc<StdMutex<JudgePresenceTracker>>,
+}
+
+impl NamedJudgeGuard {
+    fn acquire(judge_name: &str, presence: Arc<StdMutex<JudgePresenceTracker>>) -> Self {
+        if let Ok(mut guard) = presence.lock() {
+            guard.mark_connected(judge_name);
+        }
+        Self {
+            judge_name: judge_name.to_string(),
+            presence,
+        }
+    }
+}
+
+impl Drop for NamedJudgeGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.presence.lock() {
+            guard.mark_disconnected(&self.judge_name);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct JudgeDispatcher {
     tx: mpsc::Sender<DispatchItem>,
@@ -149,9 +201,11 @@ pub struct JudgeDispatcher {
     idle_judges: Arc<AtomicUsize>,
     judge_ready_notify: Arc<Notify>,
     completed_submissions: Arc<Mutex<HashSet<i32>>>,
+    presence: Arc<StdMutex<JudgePresenceTracker>>,
 }
 
 impl JudgeDispatcher {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tx: mpsc::Sender<DispatchItem>,
         updates_tx: broadcast::Sender<String>,
@@ -160,6 +214,7 @@ impl JudgeDispatcher {
         idle_judges: Arc<AtomicUsize>,
         judge_ready_notify: Arc<Notify>,
         completed_submissions: Arc<Mutex<HashSet<i32>>>,
+        presence: Arc<StdMutex<JudgePresenceTracker>>,
     ) -> Self {
         Self {
             tx,
@@ -169,7 +224,24 @@ impl JudgeDispatcher {
             idle_judges,
             judge_ready_notify,
             completed_submissions,
+            presence,
         }
+    }
+
+    /// Returns `true` if `judge_name` currently holds at least one authenticated bridge socket.
+    pub fn is_judge_online(&self, judge_name: &str) -> bool {
+        self.presence
+            .lock()
+            .map(|g| g.active_counts.get(judge_name).copied().unwrap_or(0) > 0)
+            .unwrap_or(false)
+    }
+
+    /// Returns the timestamp when `judge_name` most recently dropped to zero connections.
+    pub fn last_disconnected_at(&self, judge_name: &str) -> Option<DateTime<Utc>> {
+        self.presence
+            .lock()
+            .ok()
+            .and_then(|g| g.last_disconnected_at.get(judge_name).copied())
     }
 
     pub fn notify_problem_updated(&self, problem_code: &str) {
@@ -251,6 +323,7 @@ pub struct BridgeServer {
     idle_judges: Arc<AtomicUsize>,
     judge_ready_notify: Arc<Notify>,
     completed_submissions: Arc<Mutex<HashSet<i32>>>,
+    presence: Arc<StdMutex<JudgePresenceTracker>>,
 }
 
 impl BridgeServer {
@@ -268,6 +341,7 @@ impl BridgeServer {
         let idle_judges = Arc::new(AtomicUsize::new(0));
         let judge_ready_notify = Arc::new(Notify::new());
         let completed_submissions = Arc::new(Mutex::new(HashSet::new()));
+        let presence = Arc::new(StdMutex::new(JudgePresenceTracker::default()));
         let dispatcher = JudgeDispatcher::new(
             jobs_tx,
             updates_tx.clone(),
@@ -276,6 +350,7 @@ impl BridgeServer {
             idle_judges.clone(),
             judge_ready_notify.clone(),
             completed_submissions.clone(),
+            presence.clone(),
         );
 
         Ok((
@@ -291,6 +366,7 @@ impl BridgeServer {
                 idle_judges,
                 judge_ready_notify,
                 completed_submissions,
+                presence,
             },
             events_rx,
             dispatcher,
@@ -307,6 +383,7 @@ impl BridgeServer {
         let idle_judges = self.idle_judges.clone();
         let judge_ready_notify = self.judge_ready_notify.clone();
         let _completed_submissions = self.completed_submissions.clone();
+        let presence = self.presence.clone();
         let pool = self.pool;
         let is_prod = crate::api::v2_routes::current_tyyoj_env() == "production";
 
@@ -318,6 +395,7 @@ impl BridgeServer {
             let connected_judges = connected_judges.clone();
             let idle_judges = idle_judges.clone();
             let judge_ready_notify = judge_ready_notify.clone();
+            let presence = presence.clone();
             let pool = pool.clone();
 
             tokio::spawn(async move {
@@ -414,6 +492,7 @@ impl BridgeServer {
                     return;
                 }
 
+                let _named_guard = NamedJudgeGuard::acquire(&judge_name, presence.clone());
                 let _conn_guard = CounterGuard::acquire(connected_judges.clone());
                 crate::utils::redis_cache::notify_job_queue();
 
@@ -424,7 +503,29 @@ impl BridgeServer {
                 loop {
                     let mut idle_guard = CounterGuard::acquire(idle_judges.clone());
                     judge_ready_notify.notify_waiters();
-                    let mut rx_guard = jobs_rx.lock().await;
+                    let mut rx_guard = tokio::select! {
+                        guard = jobs_rx.lock() => guard,
+                        Ok(prob_code) = updates_rx.recv() => {
+                            let upd = BridgeMessage::ProblemUpdated { problem_code: prob_code };
+                            if let Ok(pkt) = encode_packet(&upd) {
+                                let _ = socket.write_all(&pkt).await;
+                            }
+                            continue;
+                        }
+                        Ok(target_name) = disconnect_rx.recv() => {
+                            if target_name == judge_name {
+                                info!("Disconnecting queued judge {} due to administrative key rotation or block", judge_name);
+                                break;
+                            }
+                            continue;
+                        }
+                        res = socket.read(&mut temp_buf) => {
+                            match res {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => continue,
+                            }
+                        }
+                    };
 
                     tokio::select! {
                         Some(item) = rx_guard.recv() => {

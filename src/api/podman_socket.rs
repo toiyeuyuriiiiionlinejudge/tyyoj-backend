@@ -83,7 +83,9 @@ pub struct InspectedContainer {
     pub running: bool,
     pub restart_count: i64,
     pub started_at: String,
+    pub finished_at: String,
     pub exit_code: Option<i64>,
+    pub oom_killed: bool,
     pub health: String,
     pub state_error: String,
     pub networks: Vec<String>,
@@ -450,7 +452,16 @@ fn parse_inspected_json(val: &Value) -> InspectedContainer {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    let finished_at = state
+        .get("FinishedAt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let exit_code = state.get("ExitCode").and_then(|v| v.as_i64());
+    let oom_killed = state
+        .get("OOMKilled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let health = state
         .get("Health")
         .and_then(|h| h.get("Status"))
@@ -487,7 +498,9 @@ fn parse_inspected_json(val: &Value) -> InspectedContainer {
         running,
         restart_count,
         started_at,
+        finished_at,
         exit_code,
+        oom_killed,
         health,
         state_error,
         networks,
@@ -601,7 +614,7 @@ pub async fn inspect_container(cli_bin: &str, cname: &str) -> PodmanOpResult<Opt
                 "inspect",
                 &cname_owned,
                 "--format",
-                "{{.Id}}|{{.State.Status}}|{{.State.Running}}|{{.RestartCount}}|{{.State.StartedAt}}|{{.State.ExitCode}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.Error}}|{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}|{{range .HostConfig.ExtraHosts}}{{.}} {{end}}",
+                "{{.Id}}|{{.State.Status}}|{{.State.Running}}|{{.RestartCount}}|{{.State.StartedAt}}|{{.State.ExitCode}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.State.Error}}|{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}|{{range .HostConfig.ExtraHosts}}{{.}} {{end}}|{{.State.OOMKilled}}|{{.State.FinishedAt}}",
             ])
             .output()
     })
@@ -620,7 +633,7 @@ pub async fn inspect_container(cli_bin: &str, cname: &str) -> PodmanOpResult<Opt
     match out {
         Ok(o) if o.status.success() => {
             let line = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let parts: Vec<&str> = line.splitn(10, '|').collect();
+            let parts: Vec<&str> = line.splitn(12, '|').collect();
             let id = parts.first().copied().unwrap_or("").to_string();
             let status = parts.get(1).copied().unwrap_or("unknown").to_string();
             let running = parts.get(2).copied().unwrap_or("false") == "true";
@@ -645,13 +658,22 @@ pub async fn inspect_container(cli_bin: &str, cname: &str) -> PodmanOpResult<Opt
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .collect();
+            let oom_killed = parts
+                .get(10)
+                .copied()
+                .unwrap_or("false")
+                .trim()
+                .eq_ignore_ascii_case("true");
+            let finished_at = parts.get(11).copied().unwrap_or("").trim().to_string();
             Ok(Some(InspectedContainer {
                 id,
                 status,
                 running,
                 restart_count,
                 started_at,
+                finished_at,
                 exit_code,
+                oom_killed,
                 health,
                 state_error,
                 networks,
@@ -877,6 +899,128 @@ async fn remove_existing_socket_container(sock: &Path, cname: &str) -> PodmanOpR
         }));
     }
     Ok(())
+}
+
+/// Shared lifecycle operation (`start` or `restart`) over Podman socket or CLI.
+async fn existing_container_lifecycle_op(
+    cli_bin: &str,
+    cname: &str,
+    action: &str,
+    step: &str,
+) -> PodmanOpResult<()> {
+    if let Some(sock) = verify_podman_runtime_available(cli_bin).await? {
+        let suffix = if action == "restart" {
+            "/restart?t=3"
+        } else {
+            "/start"
+        };
+        let path = format!("/containers/{}{}", percent_encode_component(cname), suffix);
+        let resp =
+            socket_http_request(&sock, "POST", &path, None, step, SOCKET_OP_TIMEOUT).await?;
+        if resp.status == 404 {
+            let msg = extract_podman_error_message(&resp.body);
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::NOT_FOUND,
+                step: step.to_string(),
+                exit_code: Some(404),
+                stderr: if msg.is_empty() {
+                    format!("Container '{}' not found", cname)
+                } else {
+                    msg.clone()
+                },
+                stdout: String::new(),
+                admin_detail: format!("POST {} returned HTTP 404: {}", path, msg),
+                user_summary: format!("Container '{}' was not found.", cname),
+                hint: "Verify container_name matches an existing Podman container.".to_string(),
+            }));
+        }
+        if resp.status >= 400 {
+            let msg = extract_podman_error_message(&resp.body);
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: step.to_string(),
+                exit_code: Some(i64::from(resp.status)),
+                stderr: msg.clone(),
+                stdout: String::new(),
+                admin_detail: format!("POST {} returned HTTP {}: {}", path, resp.status, msg),
+                user_summary: format!("Failed to {} container '{}'.", action, cname),
+                hint: "Inspect Podman logs and container permissions.".to_string(),
+            }));
+        }
+        return Ok(());
+    }
+
+    let bin = cli_bin.to_string();
+    let cname_owned = cname.to_string();
+    let action_owned = action.to_string();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut cmd = Command::new(&bin);
+        if action_owned == "restart" {
+            cmd.args(["restart", "-t", "3", &cname_owned]);
+        } else {
+            cmd.args(["start", &cname_owned]);
+        }
+        cmd.output()
+    })
+    .await
+    .map_err(|e| Box::new(PodmanOpError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        step: step.to_string(),
+        exit_code: None,
+        stderr: e.to_string(),
+        stdout: String::new(),
+        admin_detail: format!("Podman CLI task panicked: {}", e),
+        user_summary: "Container lifecycle task failed.".to_string(),
+        hint: "Retry request.".to_string(),
+    }))?;
+
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            let low = stderr.to_ascii_lowercase();
+            let is_missing =
+                low.contains("no such container") || low.contains("no container with name");
+            Err(Box::new(PodmanOpError {
+                status: if is_missing {
+                    StatusCode::NOT_FOUND
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                step: step.to_string(),
+                exit_code: o.status.code().map(i64::from),
+                stderr: redact_secrets(&stderr),
+                stdout: String::from_utf8_lossy(&o.stdout).trim().to_string(),
+                admin_detail: format!("Podman {} {} failed: {}", action, cname, redact_secrets(&stderr)),
+                user_summary: if is_missing {
+                    format!("Container '{}' was not found.", cname)
+                } else {
+                    format!("Failed to {} container '{}'.", action, cname)
+                },
+                hint: "Verify container_name and Podman runtime status.".to_string(),
+            }))
+        }
+        Err(e) => Err(Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: step.to_string(),
+            exit_code: e.raw_os_error().map(i64::from),
+            stderr: e.to_string(),
+            stdout: String::new(),
+            admin_detail: format!("Failed executing Podman CLI: {}", e),
+            user_summary: "Container runtime binary missing.".to_string(),
+            hint: "Ensure podman is installed or podman.sock is mounted.".to_string(),
+        })),
+    }
+}
+
+/// Starts an existing stopped/exited/created container via Podman socket API or CLI fallback.
+pub async fn start_existing_container(cli_bin: &str, cname: &str) -> PodmanOpResult<()> {
+    existing_container_lifecycle_op(cli_bin, cname, "start", "start_container").await
+}
+
+/// Restarts an existing container via Podman socket API or CLI fallback.
+pub async fn restart_existing_container(cli_bin: &str, cname: &str) -> PodmanOpResult<()> {
+    existing_container_lifecycle_op(cli_bin, cname, "restart", "restart_container").await
 }
 
 /// Stops and removes `cname` via Unix socket (with CLI fallback).

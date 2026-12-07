@@ -4,10 +4,10 @@
 use super::problem_meta::{
     create_full_problem, fetch_problem_roles, update_full_problem, FullProblemPayload,
 };
-use crate::permissions::{AuthUser, RequireGlobalAdmin, RequireStaff};
+use crate::permissions::{extract_client_ip, AuthUser, RequireGlobalAdmin, RequireStaff};
 use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::{delete, get, post, put},
     Json, Router,
@@ -120,6 +120,10 @@ pub struct AdminJudgePayload {
     pub grading_slots: Option<i32>,
     #[serde(default)]
     pub auto_start_container: Option<bool>,
+    #[serde(default)]
+    pub auto_start: Option<bool>,
+    #[serde(default)]
+    pub container_name: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -135,6 +139,17 @@ pub struct UpdateAdminJudgePayload {
     #[serde(default, alias = "languages")]
     pub supported_languages: Option<Vec<String>>,
     pub grading_slots: Option<i32>,
+    #[serde(default)]
+    pub auto_start: Option<bool>,
+    #[serde(default)]
+    pub container_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateJudgeAutoStartPayload {
+    pub auto_start: bool,
+    #[serde(default)]
+    pub container_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -350,7 +365,17 @@ pub fn router(pool: PgPool) -> Router {
         .route("/blog-tags/{id}", delete(super::blog::delete_admin_blog_tag))
         // Judges & Languages
         .route("/judges", get(list_judges).post(create_admin_judge))
-        .route("/judges/{id}", put(update_admin_judge).delete(delete_admin_judge))
+        .route(
+            "/judges/{id}",
+            put(update_admin_judge)
+                .patch(update_admin_judge)
+                .delete(delete_admin_judge),
+        )
+        .route(
+            "/judges/{id}/auto-start",
+            put(update_judge_auto_start).patch(update_judge_auto_start),
+        )
+        .route("/judges/{id}/start", post(start_admin_judge))
         .route("/judges/{id}/regenerate-key", post(regenerate_judge_key))
         .route(
             "/judges/{id}/provision-container",
@@ -1476,19 +1501,8 @@ async fn update_user_permissions(
 // -------------------------------------------------------------
 const ALLOWED_JUDGE_LANGUAGES: &[&str] = &["CPP14", "C11", "PAS", "PP", "PY3", "JAVA"];
 
-fn can_view_judges(user: &AuthUser) -> bool {
-    user.is_superuser
-        || matches!(user.admin_tier.as_str(), "owner" | "super_admin")
-        || user.has_perm("view_judge")
-        || user.has_perm("add_judge")
-        || user.has_perm("change_judge")
-        || user.has_perm("delete_judge")
-}
-
-fn can_manage_judge(user: &AuthUser, perm: &str) -> bool {
-    user.is_superuser
-        || matches!(user.admin_tier.as_str(), "owner" | "super_admin")
-        || user.has_perm(perm)
+fn is_privileged_judge_operator(user: &AuthUser) -> bool {
+    user.is_superuser || matches!(user.admin_tier.as_str(), "owner" | "super_admin")
 }
 
 fn validate_judge_name(raw: &str) -> Result<String, &'static str> {
@@ -1573,10 +1587,24 @@ async fn provision_judge_sync(
     })
 }
 
+macro_rules! judge_admin_cols {
+    () => {
+        "id, name, is_blocked, online, ping_ms, load, description, grading_slots, languages, \
+         COALESCE(auth_key_prefix, '') AS key_prefix, auto_start, \
+         COALESCE(container_name, '') AS container_name, auto_start_disabled_by_crash, \
+         last_auto_start_at, last_crash_at, \
+         COALESCE(last_crash_reason, '') AS last_crash_reason, \
+         COALESCE(last_crash_error_id, '') AS last_crash_error_id"
+    };
+}
+
 fn judge_row_to_json(j: &sqlx::postgres::PgRow) -> serde_json::Value {
+    let name: String = j.get("name");
+    let cname: String = j.get("container_name");
+    let effective = super::judge_watchdog::resolve_effective_container_name(&cname, &name);
     serde_json::json!({
         "id": j.get::<i32, _>("id"),
-        "name": j.get::<String, _>("name"),
+        "name": name,
         "is_blocked": j.get::<bool, _>("is_blocked"),
         "online": j.get::<bool, _>("online"),
         "ping_ms": j.get::<f64, _>("ping_ms"),
@@ -1585,28 +1613,75 @@ fn judge_row_to_json(j: &sqlx::postgres::PgRow) -> serde_json::Value {
         "grading_slots": j.get::<i32, _>("grading_slots"),
         "languages": j.get::<serde_json::Value, _>("languages"),
         "key_prefix": j.get::<String, _>("key_prefix"),
+        "auto_start": j.get::<bool, _>("auto_start"),
+        "container_name": cname,
+        "effective_container_name": effective,
+        "auto_start_disabled_by_crash": j.get::<bool, _>("auto_start_disabled_by_crash"),
+        "last_auto_start_at": j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_auto_start_at"),
+        "last_crash_at": j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_crash_at"),
+        "last_crash_reason": j.get::<String, _>("last_crash_reason"),
+        "last_crash_error_id": j.get::<String, _>("last_crash_error_id"),
     })
 }
 
 async fn list_judges(user: AuthUser, State(pool): State<PgPool>) -> impl IntoResponse {
-    if !can_view_judges(&user) {
-        return crate::error::forbidden("Insufficient permissions to view judge servers.");
+    if !is_privileged_judge_operator(&user) {
+        return crate::error::forbidden(
+            "Owner or super_admin privileges required to view judge diagnostics and controls.",
+        );
     }
 
-    let rows = sqlx::query(
-        r#"
-        SELECT id, name, is_blocked, online, ping_ms, load, description,
-               grading_slots, languages, COALESCE(auth_key_prefix, '') AS key_prefix
-        FROM judge_judge
-        ORDER BY id ASC
-        "#,
-    )
+    let rows = sqlx::query(concat!(
+        "SELECT ",
+        judge_admin_cols!(),
+        " FROM judge_judge ORDER BY id ASC"
+    ))
     .fetch_all(&pool)
     .await;
 
     match rows {
         Ok(judges) => {
-            let data: Vec<_> = judges.iter().map(judge_row_to_json).collect();
+            let cli_bin = super::podman_util::podman_bin();
+            let runtime_reachable = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                super::podman_socket::verify_podman_runtime_available(&cli_bin),
+            )
+            .await
+            .is_ok_and(|res| res.is_ok());
+
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, row) in judges.iter().enumerate() {
+                let cname: String = row.get("container_name");
+                let jname: String = row.get("name");
+                let target =
+                    super::judge_watchdog::resolve_effective_container_name(&cname, &jname);
+                set.spawn(async move {
+                    let snap = super::judge_watchdog::inspect_judge_runtime_best_effort(
+                        &target,
+                        runtime_reachable,
+                    )
+                    .await;
+                    (idx, snap)
+                });
+            }
+
+            let mut snapshots: Vec<Option<super::judge_watchdog::JudgeRuntimeSnapshot>> =
+                vec![None; judges.len()];
+            while let Some(Ok((idx, snap))) = set.join_next().await {
+                snapshots[idx] = Some(snap);
+            }
+
+            let data: Vec<_> = judges
+                .iter()
+                .enumerate()
+                .map(|(idx, row)| {
+                    let mut obj = judge_row_to_json(row);
+                    if let (Some(map), Some(snap)) = (obj.as_object_mut(), &snapshots[idx]) {
+                        map.insert("container_runtime".into(), serde_json::json!(snap));
+                    }
+                    obj
+                })
+                .collect();
             Json(serde_json::json!({ "status": "success", "data": data })).into_response()
         }
         Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
@@ -1619,8 +1694,10 @@ async fn create_admin_judge(
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<AdminJudgePayload>,
 ) -> impl IntoResponse {
-    if !can_manage_judge(&user, "add_judge") {
-        return crate::error::forbidden("Permission 'add_judge' required to create judge servers.");
+    if !is_privileged_judge_operator(&user) {
+        return crate::error::forbidden(
+            "Owner or super_admin privileges required to create judge servers.",
+        );
     }
 
     let name = match validate_judge_name(&payload.name) {
@@ -1631,6 +1708,14 @@ async fn create_admin_judge(
         Ok(l) => l,
         Err(msg) => return crate::error::bad_req(msg),
     };
+    let container_name = match payload.container_name {
+        Some(ref raw) => match super::judge_watchdog::validate_container_name(raw) {
+            Ok(valid) => valid,
+            Err(msg) => return crate::error::bad_req(msg),
+        },
+        None => String::new(),
+    };
+    let auto_start_watchdog = payload.auto_start.unwrap_or(false);
     let raw_desc = payload
         .description
         .as_deref()
@@ -1661,17 +1746,14 @@ async fn create_admin_judge(
     let (plaintext_key, key_hash, key_prefix, masked_ref) = generate_judge_credentials();
     let langs_json = serde_json::json!(langs);
 
-    let res = sqlx::query(
-        r#"
-        INSERT INTO judge_judge (
-            name, auth_key, auth_key_hash, auth_key_prefix,
-            is_blocked, description, grading_slots, languages
-        )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-        RETURNING id, name, is_blocked, online, ping_ms, load, description,
-                  grading_slots, languages, COALESCE(auth_key_prefix, '') AS key_prefix
-        "#,
-    )
+    let res = sqlx::query(concat!(
+        "INSERT INTO judge_judge (",
+        " name, auth_key, auth_key_hash, auth_key_prefix,",
+        " is_blocked, description, grading_slots, languages,",
+        " auto_start, container_name",
+        ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ",
+        judge_admin_cols!()
+    ))
     .bind(&name)
     .bind(&masked_ref)
     .bind(&key_hash)
@@ -1680,16 +1762,37 @@ async fn create_admin_judge(
     .bind(&description)
     .bind(grading_slots)
     .bind(&langs_json)
+    .bind(auto_start_watchdog)
+    .bind(&container_name)
     .fetch_one(&pool)
     .await;
 
     match res {
         Ok(r) => {
-            let judge = judge_row_to_json(&r);
+            let mut judge = judge_row_to_json(&r);
             let id: i32 = r.get("id");
-            let auto_start = payload.auto_start_container.unwrap_or(true);
+            let auto_start_provision = payload.auto_start_container.unwrap_or(true);
             let (judge_yml, outcome) =
-                provision_judge_sync(&name, &plaintext_key, auto_start).await;
+                provision_judge_sync(&name, &plaintext_key, auto_start_provision).await;
+            if container_name.is_empty() && outcome.container_provisioned {
+                let _ = sqlx::query(
+                    "UPDATE judge_judge SET container_name = $2 WHERE id = $1 AND container_name = ''",
+                )
+                .bind(id)
+                .bind(&outcome.container_name)
+                .execute(&pool)
+                .await;
+                if let Some(map) = judge.as_object_mut() {
+                    map.insert(
+                        "container_name".into(),
+                        serde_json::json!(outcome.container_name),
+                    );
+                    map.insert(
+                        "effective_container_name".into(),
+                        serde_json::json!(outcome.container_name),
+                    );
+                }
+            }
             crate::realtime::emit_judge_status_snapshot(&pool, Some(&name), None).await;
             (
                 StatusCode::CREATED,
@@ -1718,8 +1821,10 @@ async fn update_admin_judge(
     Path(id): Path<i32>,
     crate::error::AppJson(payload): crate::error::AppJson<UpdateAdminJudgePayload>,
 ) -> impl IntoResponse {
-    if !can_manage_judge(&user, "change_judge") {
-        return crate::error::forbidden("Permission 'change_judge' required to update judges.");
+    if !is_privileged_judge_operator(&user) {
+        return crate::error::forbidden(
+            "Owner or super_admin privileges required to update judges.",
+        );
     }
 
     let description = match payload.description {
@@ -1736,25 +1841,37 @@ async fn update_admin_judge(
         },
         None => None,
     };
+    let valid_container_name = match payload.container_name {
+        Some(ref raw) => match super::judge_watchdog::validate_container_name(raw) {
+            Ok(valid) => Some(valid),
+            Err(msg) => return crate::error::bad_req(msg),
+        },
+        None => None,
+    };
     let slots = payload.grading_slots.map(|v| v.clamp(1, 64));
 
-    let res = sqlx::query(
-        r#"
-        UPDATE judge_judge
-        SET description = COALESCE($2, description),
-            is_blocked = COALESCE($3, is_blocked),
-            languages = COALESCE($4, languages),
-            grading_slots = COALESCE($5, grading_slots)
-        WHERE id = $1
-        RETURNING id, name, is_blocked, online, ping_ms, load, description,
-                  grading_slots, languages, COALESCE(auth_key_prefix, '') AS key_prefix
-        "#,
-    )
+    let res = sqlx::query(concat!(
+        "UPDATE judge_judge SET ",
+        " description = COALESCE($2, description),",
+        " is_blocked = COALESCE($3, is_blocked),",
+        " languages = COALESCE($4, languages),",
+        " grading_slots = COALESCE($5, grading_slots),",
+        " auto_start = COALESCE($6, auto_start),",
+        " container_name = COALESCE($7, container_name),",
+        " auto_start_disabled_by_crash = CASE",
+        "     WHEN $6 = TRUE THEN FALSE",
+        "     ELSE auto_start_disabled_by_crash",
+        " END",
+        " WHERE id = $1 RETURNING ",
+        judge_admin_cols!()
+    ))
     .bind(id)
     .bind(description)
     .bind(payload.is_blocked)
     .bind(langs_json)
     .bind(slots)
+    .bind(payload.auto_start)
+    .bind(valid_container_name)
     .fetch_optional(&pool)
     .await;
 
@@ -1779,13 +1896,133 @@ async fn update_admin_judge(
     }
 }
 
+async fn update_judge_auto_start(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i32>,
+    crate::error::AppJson(payload): crate::error::AppJson<UpdateJudgeAutoStartPayload>,
+) -> impl IntoResponse {
+    if !is_privileged_judge_operator(&user) {
+        return crate::error::forbidden(
+            "Owner or super_admin privileges required to configure judge auto-start.",
+        );
+    }
+
+    let valid_container_name = match payload.container_name {
+        Some(ref raw) => match super::judge_watchdog::validate_container_name(raw) {
+            Ok(valid) => Some(valid),
+            Err(msg) => return crate::error::bad_req(msg),
+        },
+        None => None,
+    };
+
+    let res = sqlx::query(concat!(
+        "UPDATE judge_judge SET ",
+        " auto_start = $2,",
+        " container_name = COALESCE($3, container_name),",
+        " auto_start_disabled_by_crash = CASE",
+        "     WHEN $2 = TRUE THEN FALSE",
+        "     ELSE auto_start_disabled_by_crash",
+        " END",
+        " WHERE id = $1 RETURNING ",
+        judge_admin_cols!()
+    ))
+        .bind(id)
+        .bind(payload.auto_start)
+        .bind(valid_container_name)
+        .fetch_optional(&pool)
+        .await;
+
+    match res {
+        Ok(Some(row)) => {
+            let name: String = row.get("name");
+            crate::realtime::emit_judge_status_snapshot(&pool, Some(&name), None).await;
+            Json(serde_json::json!({
+                "status": "success",
+                "message": if payload.auto_start {
+                    format!("Auto-start enabled for judge {}", name)
+                } else {
+                    format!("Auto-start disabled for judge {}", name)
+                },
+                "judge": judge_row_to_json(&row),
+            }))
+            .into_response()
+        }
+        Ok(None) => crate::error::not_found("Judge not found"),
+        Err(e) => crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+            .into_response(),
+    }
+}
+
+async fn start_admin_judge(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(id): Path<i32>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if !is_privileged_judge_operator(&user) {
+        return crate::error::forbidden(
+            "Owner or super_admin privileges required to start judge containers.",
+        );
+    }
+
+    let row = match sqlx::query(
+        "SELECT name, COALESCE(container_name, '') AS container_name, is_blocked FROM judge_judge WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&pool)
+    .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return crate::error::not_found("Judge not found"),
+        Err(e) => {
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+                .into_response();
+        }
+    };
+
+    let name: String = row.get("name");
+    let container_name: String = row.get("container_name");
+    let is_blocked: bool = row.get("is_blocked");
+    if is_blocked {
+        return crate::error::bad_req("Judge is currently blocked; unblock it before starting.");
+    }
+
+    let Some(_guard) = super::judge_watchdog::JudgeAttemptGuard::try_acquire(id) else {
+        return crate::error::json_error_msg(
+            StatusCode::CONFLICT,
+            "A startup or verification attempt is already in progress for this judge.",
+        );
+    };
+
+    let client_ip = extract_client_ip(&headers).unwrap_or_else(|| "127.0.0.1".to_string());
+    let actor = super::judge_watchdog::StartTriggerActor::manual(
+        i64::from(user.id),
+        &user.username,
+        &client_ip,
+    );
+    let cfg = super::judge_watchdog::WatchdogConfig::from_env();
+    let outcome = super::judge_watchdog::execute_judge_start_and_verify(
+        &pool,
+        id,
+        &name,
+        &container_name,
+        actor,
+        cfg,
+    )
+    .await;
+    super::judge_watchdog::crash_outcome_into_response(outcome)
+}
+
 async fn regenerate_judge_key(
     user: AuthUser,
     State(pool): State<PgPool>,
     Path(id): Path<i32>,
 ) -> impl IntoResponse {
-    if !can_manage_judge(&user, "change_judge") {
-        return crate::error::forbidden("Permission 'change_judge' required to rotate keys.");
+    if !is_privileged_judge_operator(&user) {
+        return crate::error::forbidden(
+            "Owner or super_admin privileges required to rotate judge keys.",
+        );
     }
 
     let (plaintext_key, key_hash, key_prefix, masked_ref) = generate_judge_credentials();
@@ -1848,9 +2085,9 @@ async fn provision_judge_container_handler(
     Path(id): Path<i32>,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    if !can_manage_judge(&user, "change_judge") {
+    if !is_privileged_judge_operator(&user) {
         return crate::error::forbidden(
-            "Permission 'change_judge' required to provision judge containers.",
+            "Owner or super_admin privileges required to provision judge containers.",
         );
     }
 
@@ -1959,8 +2196,36 @@ async fn delete_admin_judge(
     State(pool): State<PgPool>,
     Path(id): Path<i32>,
 ) -> impl IntoResponse {
-    if !can_manage_judge(&user, "delete_judge") {
-        return crate::error::forbidden("Permission 'delete_judge' required to delete judges.");
+    if !is_privileged_judge_operator(&user) {
+        return crate::error::forbidden(
+            "Owner or super_admin privileges required to delete judges.",
+        );
+    }
+
+    let existing = match sqlx::query("SELECT name, online FROM judge_judge WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&pool)
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return crate::error::not_found("Judge not found"),
+        Err(e) => {
+            return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e)
+                .into_response();
+        }
+    };
+
+    let target_name: String = existing.get("name");
+    let db_online: bool = existing.get("online");
+    let is_live_online = match crate::bridge::get_judge_dispatcher() {
+        Some(d) => d.is_judge_online(&target_name),
+        None => db_online,
+    };
+    if is_live_online {
+        return crate::error::json_error_msg(
+            StatusCode::CONFLICT,
+            "Cannot delete an online judge server. Stop or disconnect the judge first.",
+        );
     }
 
     let res = sqlx::query("DELETE FROM judge_judge WHERE id = $1 RETURNING name")
@@ -1999,8 +2264,10 @@ async fn toggle_block_judge(
     State(pool): State<PgPool>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    if !can_manage_judge(&user, "change_judge") {
-        return crate::error::forbidden("Permission 'change_judge' required to block/unblock judges.");
+    if !is_privileged_judge_operator(&user) {
+        return crate::error::forbidden(
+            "Owner or super_admin privileges required to block or unblock judges.",
+        );
     }
 
     let res = sqlx::query(

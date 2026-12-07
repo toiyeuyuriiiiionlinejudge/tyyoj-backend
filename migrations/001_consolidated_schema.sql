@@ -379,8 +379,19 @@ CREATE TABLE IF NOT EXISTS judge_judge (
     storage_roots TEXT DEFAULT '/var/problems' NOT NULL,
     grading_slots INT DEFAULT 2 NOT NULL,
     languages JSONB DEFAULT '["c", "cpp", "python3", "rust", "go", "java"]'::jsonb NOT NULL,
+    auto_start BOOLEAN NOT NULL DEFAULT FALSE,
+    container_name VARCHAR(128) NOT NULL DEFAULT '',
+    auto_start_disabled_by_crash BOOLEAN NOT NULL DEFAULT FALSE,
+    last_auto_start_at TIMESTAMPTZ NULL,
+    last_crash_at TIMESTAMPTZ NULL,
+    last_crash_reason TEXT NOT NULL DEFAULT '',
+    last_crash_error_id VARCHAR(32) NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_judge_judge_auto_start
+    ON judge_judge (auto_start)
+    WHERE auto_start = TRUE;
 
 INSERT INTO judge_judge (name, auth_key, is_blocked, online, ping_ms, load, description, storage_roots, grading_slots, languages)
 VALUES ('tyyoj-judge-1', 'judge-secret-key-tyyoj', FALSE, TRUE, 1.2, 0.05, 'Primary Linux Sandbox Judge (ptrace/seccomp)', '/var/problems', 2, '["c", "cpp", "python3", "rust", "go", "java"]'::jsonb)

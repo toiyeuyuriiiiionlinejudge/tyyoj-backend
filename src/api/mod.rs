@@ -10,6 +10,7 @@ pub mod blog;
 pub mod cloudflared;
 pub mod contests;
 pub mod ide_cloud;
+pub mod judge_watchdog;
 pub mod media;
 pub mod organizations;
 pub mod podman_socket;

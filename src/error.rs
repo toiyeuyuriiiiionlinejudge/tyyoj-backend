@@ -385,6 +385,12 @@ fn is_sensitive_key_name(key: &str) -> bool {
             | "tyyoj_internal_broadcast_secret"
             | "auth_key"
             | "api_key"
+            | "token"
+            | "access_token"
+            | "refresh_token"
+            | "bearer_token"
+            | "ide_runner_secret"
+            | "bridge_hmac_secret"
             | "secret"
             | "secret_key"
             | "encryption_key"
@@ -392,6 +398,8 @@ fn is_sensitive_key_name(key: &str) -> bool {
             | "cookie"
             | "set-cookie"
             | "x-internal-secret"
+            | "x-tyyoj-internal-key"
+            | "x-ide-runner-secret"
     )
 }
 
@@ -520,6 +528,21 @@ fn scrub_sensitive_kv_and_headers(input: &str) -> String {
     out
 }
 
+fn is_sensitive_token_literal(tok: &str) -> bool {
+    let is_tyyoj_api_tok = tok.starts_with("tyyoj_")
+        && tok.len() >= 22
+        && tok[6..].chars().all(|c| c.is_ascii_hexdigit());
+    let is_long_hex_secret = tok.len() >= 48 && tok.chars().all(|c| c.is_ascii_hexdigit());
+    let is_jwt_or_cf_token = (tok.starts_with("eyJ") && tok.len() >= 36)
+        || (tok.len() >= 60
+            && !tok.contains('/')
+            && tok.chars().any(|c| c.is_ascii_uppercase())
+            && (tok.chars().any(|c| c.is_ascii_digit())
+                || tok.contains('=')
+                || tok.contains('+')));
+    is_tyyoj_api_tok || is_long_hex_secret || is_jwt_or_cf_token
+}
+
 fn scrub_token_literals(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -531,21 +554,20 @@ fn scrub_token_literals(input: &str) -> String {
                 .unwrap_or(input.len() - i);
             let tok = &input[i..i + end_rel];
 
-            let is_tyyoj_api_tok = tok.starts_with("tyyoj_")
-                && tok.len() >= 22
-                && tok[6..].chars().all(|c| c.is_ascii_hexdigit());
-            let is_long_hex_secret = tok.len() >= 48 && tok.chars().all(|c| c.is_ascii_hexdigit());
-            let is_jwt_or_cf_token = (tok.starts_with("eyJ") && tok.len() >= 36)
-                || (tok.len() >= 60
-                    && !tok.contains('/')
-                    && tok.chars().any(|c| c.is_ascii_uppercase())
-                    && (tok.chars().any(|c| c.is_ascii_digit())
-                        || tok.contains('=')
-                        || tok.contains('+')));
             let is_bearer_standalone = tok.eq_ignore_ascii_case("Bearer");
 
-            if is_tyyoj_api_tok || is_long_hex_secret || is_jwt_or_cf_token {
+            if is_sensitive_token_literal(tok) {
                 out.push_str("[REDACTED]");
+                i += end_rel;
+                continue;
+            }
+            if let Some((lhs, rhs)) = tok.split_once('=')
+                && !rhs.is_empty()
+                && !rhs.chars().all(|c| c == '=')
+                && is_sensitive_token_literal(rhs)
+            {
+                out.push_str(lhs);
+                out.push_str("=[REDACTED]");
                 i += end_rel;
                 continue;
             }
@@ -760,13 +782,15 @@ mod tests {
             "Cookie: tyyoj_session=secret_cookie_val; foo=bar\n",
             "db=postgres://tyyoj:VerySecretPass123@postgres:5432/tyyoj ",
             "redis=redis://:RedisPass999@redis:6379/0 ",
-            "password=\"MyPass!99\" JWT_SECRET=superjwtsecretvalue123 ",
+            "password=\"MyPass!99\" JWT_SECRET=superjwtsecretvalue123 token=custom_opaque_tok custom=tyyoj_fedcba9876543210fedcba9876543210 ",
             "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQE...\n-----END RSA PRIVATE KEY-----"
         );
         let scrubbed = redact_secrets(sample);
         for leaked in [
             "eyJhIjoi",
             "0123456789abcdef0123456789abcdef",
+            "fedcba9876543210fedcba9876543210",
+            "custom_opaque_tok",
             "secret_cookie_val",
             "VerySecretPass123",
             "RedisPass999",
