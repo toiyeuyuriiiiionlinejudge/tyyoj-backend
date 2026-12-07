@@ -532,6 +532,47 @@ pub async fn get_problem_data(
     }
 }
 
+fn collect_problem_export_files(
+    root: &StdPath,
+    rel_prefix: &str,
+    out: &mut Vec<(String, Vec<u8>)>,
+) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut list: Vec<_> = entries.flatten().collect();
+    list.sort_by_key(|e| e.file_name());
+    for entry in list {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".archive"
+            || name == "checker_bin"
+            || name.starts_with(".staging_")
+            || name.starts_with('.')
+        {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && meta.file_type().is_symlink()
+        {
+            continue;
+        }
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{}/{}", rel_prefix, name)
+        };
+        if path.is_dir() {
+            collect_problem_export_files(&path, &rel, out);
+        } else if path.is_file()
+            && out.len() < 2000
+            && let Ok(bytes) = fs::read(&path)
+        {
+            out.push((rel, bytes));
+        }
+    }
+}
+
 pub async fn download_problem_zip(
     user: AuthUser,
     State(pool): State<PgPool>,
@@ -552,22 +593,42 @@ pub async fn download_problem_zip(
     let zip_name = row
         .map(|r| r.get::<String, _>("zip_filename"))
         .unwrap_or_default();
-    if zip_name.is_empty() {
+    let dir = match problem_dir_for(&prob.code) {
+        Ok(d) => d,
+        Err(_) => return sanitized_error(StatusCode::BAD_REQUEST, "Invalid problem code"),
+    };
+    if zip_name.is_empty() && !dir.join("init.yml").is_file() {
         return sanitized_error(StatusCode::NOT_FOUND, "No archive available");
     }
 
     let clean_name = std::path::Path::new(&zip_name)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
         .unwrap_or_else(|| format!("{}-data.zip", prob.code));
-    let dir = match problem_dir_for(&prob.code) {
-        Ok(d) => d,
-        Err(_) => return sanitized_error(StatusCode::BAD_REQUEST, "Invalid problem code"),
-    };
-    let archive_path = dir.join(".archive").join(&clean_name);
-    let bytes = match fs::read(&archive_path) {
-        Ok(b) => b,
-        Err(_) => return sanitized_error(StatusCode::NOT_FOUND, "Archive file missing on disk"),
+
+    let mut live_files: Vec<(String, Vec<u8>)> = Vec::new();
+    if dir.join("init.yml").is_file() {
+        collect_problem_export_files(&dir, "", &mut live_files);
+    }
+
+    let bytes = if !live_files.is_empty() {
+        match build_zip_from_files(live_files) {
+            Ok(b) => b,
+            Err(_) => {
+                let archive_path = dir.join(".archive").join(&clean_name);
+                match fs::read(&archive_path) {
+                    Ok(b) => b,
+                    Err(_) => return sanitized_error(StatusCode::NOT_FOUND, "Archive file missing on disk"),
+                }
+            }
+        }
+    } else {
+        let archive_path = dir.join(".archive").join(&clean_name);
+        match fs::read(&archive_path) {
+            Ok(b) => b,
+            Err(_) => return sanitized_error(StatusCode::NOT_FOUND, "Archive file missing on disk"),
+        }
     };
 
     Response::builder()

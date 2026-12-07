@@ -671,6 +671,18 @@ pub struct SubmissionLiveProgress {
     pub status: String,
     /// Canonical UI verdict (`"AC"`, `"WA"`, `"TLE"`, `"MLE"`, `"RE"`, `"CE"`, `"OLE"`, `"IR"`, `"IE"`, `"AB"`), or `None` while still evaluating.
     pub result: Option<String>,
+    /// Evaluation phase (`"pretest"` or `"full"`).
+    #[serde(default = "default_full_phase")]
+    pub grading_phase: String,
+    /// Whether all pretest cases passed (`Some(true/false)` once evaluated, else `None`).
+    #[serde(default)]
+    pub pretest_passed: Option<bool>,
+    /// Whether pretest points are included in the contest/problem score.
+    #[serde(default = "default_true_flag")]
+    pub include_pretest_points: bool,
+    /// Whether this submission was made in virtual contest mode.
+    #[serde(default)]
+    pub is_virtual: bool,
     /// 1-based ordinal of the testcase most recently evaluated (or `0` before first testcase completes).
     pub current_case: i32,
     /// Total testcase count resolved for this problem/submission.
@@ -693,6 +705,14 @@ pub struct SubmissionLiveProgress {
     pub memory_kb: i64,
     /// Compiler error diagnostic excerpt when `result == Some("CE")` (empty otherwise).
     pub compile_error: String,
+}
+
+fn default_full_phase() -> String {
+    "full".to_string()
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 /// Maps a persisted database verdict code to the public UI `result` value (`"RTE"` -> `"RE"`, `"QU"` / `"?"` -> `None`).

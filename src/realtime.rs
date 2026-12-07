@@ -149,6 +149,10 @@ struct SubmissionRealtimeMeta {
     submitted_at: chrono::DateTime<chrono::Utc>,
     contest_id: Option<i32>,
     contest_key: Option<String>,
+    grading_phase: String,
+    pretest_passed: Option<bool>,
+    include_pretest_points: bool,
+    is_virtual: bool,
     is_prob_public: bool,
     is_contest_public: bool,
     is_frozen: bool,
@@ -170,6 +174,10 @@ impl SubmissionRealtimeMeta {
                 "username": self.username,
                 "avatar_url": self.avatar_url,
                 "language": self.language,
+                "grading_phase": self.grading_phase,
+                "pretest_passed": serde_json::Value::Null,
+                "include_pretest_points": self.include_pretest_points,
+                "is_virtual": self.is_virtual,
                 "status": "done",
                 "result": serde_json::Value::Null,
                 "verdict": "?",
@@ -207,6 +215,10 @@ impl SubmissionRealtimeMeta {
             "username": self.username,
             "avatar_url": self.avatar_url,
             "language": self.language,
+            "grading_phase": if !progress.grading_phase.is_empty() { progress.grading_phase.as_str() } else { self.grading_phase.as_str() },
+            "pretest_passed": progress.pretest_passed.or(self.pretest_passed),
+            "include_pretest_points": progress.include_pretest_points,
+            "is_virtual": progress.is_virtual || self.is_virtual,
             "status": progress.status,
             "result": progress.result,
             "verdict": verdict_tag,
@@ -294,6 +306,7 @@ async fn load_submission_realtime_meta(
                s.language, s.verdict, s.points, s.time_taken, s.memory_taken,
                s.total_cases, s.passed_cases, s.max_points, s.case_points, s.case_total,
                s.compile_error, s.submitted_at,
+               s.grading_phase, s.pretest_passed, s.include_pretest_points, s.is_virtual,
                s.contest_id, c.key AS contest_key,
                COALESCE(c.is_public, TRUE) AS contest_is_public,
                COALESCE(c.is_private, FALSE) AS contest_is_private,
@@ -380,6 +393,10 @@ async fn load_submission_realtime_meta(
         submitted_at,
         contest_id,
         contest_key: row.get("contest_key"),
+        grading_phase: row.get("grading_phase"),
+        pretest_passed: row.get("pretest_passed"),
+        include_pretest_points: row.get("include_pretest_points"),
+        is_virtual: row.get("is_virtual"),
         is_prob_public,
         is_contest_public,
         is_frozen,
@@ -408,6 +425,10 @@ pub async fn emit_submission_by_id(pool: &PgPool, submission_id: i32) {
             submission_id: submission_id as i64,
             status: "done".to_string(),
             result: crate::utils::redis_cache::map_db_verdict_to_result(&meta.verdict),
+            grading_phase: meta.grading_phase.clone(),
+            pretest_passed: meta.pretest_passed,
+            include_pretest_points: meta.include_pretest_points,
+            is_virtual: meta.is_virtual,
             current_case: live_opt
                 .as_ref()
                 .map(|p| p.current_case.max(meta.total_cases))
@@ -429,6 +450,10 @@ pub async fn emit_submission_by_id(pool: &PgPool, submission_id: i32) {
             submission_id: submission_id as i64,
             status: "queued".to_string(),
             result: None,
+            grading_phase: meta.grading_phase.clone(),
+            pretest_passed: meta.pretest_passed,
+            include_pretest_points: meta.include_pretest_points,
+            is_virtual: meta.is_virtual,
             current_case: 0,
             total_cases: meta.total_cases,
             passed_cases: meta.passed_cases,
@@ -466,6 +491,15 @@ pub fn emit_contest_update(contest_key: Option<&str>, action: &str) {
             "contest_key": contest_key,
             "action": action,
         }),
+    );
+}
+
+/// Broadcasts contest system-test progress or completion to the contest room and feed.
+pub fn emit_contest_system_test_status(contest_key: &str, payload: serde_json::Value) {
+    spawn_emit(
+        "system_test_update",
+        vec![format!("contest:{}", contest_key), "contests_feed".to_string()],
+        payload,
     );
 }
 

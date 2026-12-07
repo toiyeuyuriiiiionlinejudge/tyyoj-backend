@@ -88,6 +88,10 @@ pub struct ContestFullPayload {
     pub frozen_last_minutes: Option<i32>,
     pub points_precision: Option<i16>,
     pub run_pretests_only: Option<bool>,
+    pub enable_pretests: Option<bool>,
+    pub auto_system_test: Option<bool>,
+    pub system_test_pretest_passed_only: Option<bool>,
+    pub count_pretest_points: Option<bool>,
     pub show_resource_usage: Option<bool>,
     pub use_clarifications: Option<bool>,
     pub enable_team_formation: Option<bool>,
@@ -144,6 +148,12 @@ pub struct ContestFullPayload {
 pub struct ManualBanPayload {
     pub duration_minutes: Option<i32>,
     pub reason: Option<String>,
+}
+
+/// Optional JSON body accepted by `POST /api/v2/contest/{key}/system-test`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SystemTestRequestPayload {
+    pub pretest_passed_only: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -993,6 +1003,8 @@ pub struct ScoreboardCell {
     pub time_minutes: i64,
     pub frozen: bool,
     pub verdict: String,
+    pub grading_phase: String,
+    pub pretest_passed: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -1182,7 +1194,10 @@ async fn compute_contest_scoreboard(
                COALESCE(pr.avatar_url, '') AS avatar_url,
                org.short_name AS org_short_name,
                s.problem_id, p.code AS problem_code, p.points::double precision AS problem_points,
-               s.verdict, s.points, s.max_points AS sub_max_points, s.submitted_at
+               s.verdict, s.points, s.max_points AS sub_max_points,
+               COALESCE(s.grading_phase, 'full') AS grading_phase,
+               s.pretest_passed,
+               s.submitted_at
         FROM submissions s
         JOIN users u ON u.id = s.user_id
         JOIN problems p ON p.id = s.problem_id
@@ -1202,6 +1217,8 @@ async fn compute_contest_scoreboard(
         verdict: String,
         points: f64,
         denom_points: f64,
+        grading_phase: String,
+        pretest_passed: Option<bool>,
         submitted_at: DateTime<Utc>,
     }
 
@@ -1234,6 +1251,8 @@ async fn compute_contest_scoreboard(
             verdict: r.get("verdict"),
             points: r.get("points"),
             denom_points: denom,
+            grading_phase: r.get("grading_phase"),
+            pretest_passed: r.get("pretest_passed"),
             submitted_at: r.get("submitted_at"),
         });
     }
@@ -1274,6 +1293,9 @@ async fn compute_contest_scoreboard(
             let mut best_pts_time_sec = 0i64;
             let mut cell_frozen = false;
             let mut last_verdict = "QU".to_string();
+            let mut last_grading_phase = "full".to_string();
+            let mut last_pretest_passed: Option<bool> = None;
+            let mut any_pretest_passed = false;
 
             for s in attempts_list {
                 let is_sub_frozen = is_currently_frozen
@@ -1293,10 +1315,25 @@ async fn compute_contest_scoreboard(
                 if is_sub_frozen {
                     cell_frozen = true;
                     last_verdict = "?".to_string();
+                    last_grading_phase = "full".to_string();
+                    last_pretest_passed = None;
                     continue;
                 }
 
+                let is_full = s.grading_phase != "pretest";
                 last_verdict = s.verdict.clone();
+                last_grading_phase = s.grading_phase.clone();
+                last_pretest_passed = s.pretest_passed.or_else(|| {
+                    if !is_full && s.verdict == "AC" {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                });
+                if last_pretest_passed == Some(true) {
+                    any_pretest_passed = true;
+                }
+
                 let rel_sec = (s.submitted_at - part.eff_start).num_seconds().max(0);
                 // Map problem's scaled score (0..problem.points) into contest problem weight
                 let scaled_pts = if pmeta.partial {
@@ -1313,7 +1350,7 @@ async fn compute_contest_scoreboard(
                 }
 
                 if s.verdict == "AC" {
-                    if !solved {
+                    if is_full && !solved {
                         solved = true;
                         ac_time_sec = rel_sec;
                     }
@@ -1358,12 +1395,20 @@ async fn compute_contest_scoreboard(
             total_points += cell_pts;
             max_best_sec = max_best_sec.max(best_pts_time_sec);
 
-            let display_verdict = if cell_frozen && !solved {
-                "?".to_string()
+            let (display_verdict, display_phase, display_pretest_passed) = if cell_frozen && !solved {
+                ("?".to_string(), "full".to_string(), None)
             } else if solved {
-                "AC".to_string()
+                (
+                    "AC".to_string(),
+                    "full".to_string(),
+                    if any_pretest_passed {
+                        Some(true)
+                    } else {
+                        last_pretest_passed
+                    },
+                )
             } else {
-                last_verdict
+                (last_verdict, last_grading_phase, last_pretest_passed)
             };
 
             cells.insert(
@@ -1377,6 +1422,8 @@ async fn compute_contest_scoreboard(
                     time_minutes: ac_time_sec / 60,
                     frozen: cell_frozen && !solved,
                     verdict: display_verdict,
+                    grading_phase: display_phase,
+                    pretest_passed: display_pretest_passed,
                 },
             );
         }
@@ -1670,7 +1717,10 @@ pub async fn list_contests(
                COALESCE(ct.description, c.description) AS localized_description,
                c.summary, c.tags, c.start_time, c.end_time, c.registration_start, c.registration_end,
                c.time_limit_seconds, c.format, c.format_name, c.is_frozen, c.frozen_last_minutes,
-               c.points_precision, c.is_rated, c.is_public, c.is_private, c.is_private_users,
+               c.points_precision, c.is_rated, c.run_pretests_only, c.enable_pretests,
+               c.auto_system_test, c.count_pretest_points, c.system_test_status,
+               c.system_test_total, c.system_test_completed,
+               c.is_public, c.is_private, c.is_private_users,
                c.is_organization_private, c.organization_id::bigint AS organization_id, c.access_code, c.disallow_virtual,
                c.pinned, c.og_image, c.logo_override_image,
                o.short_name AS org_short_name, o.name AS org_name,
@@ -1779,6 +1829,15 @@ pub async fn list_contests(
                 item.insert("is_frozen".into(), serde_json::json!(c.get::<bool, _>("is_frozen")));
                 item.insert("frozen_last_minutes".into(), serde_json::json!(c.get::<i32, _>("frozen_last_minutes")));
                 item.insert("points_precision".into(), serde_json::json!(c.get::<i16, _>("points_precision")));
+                item.insert(
+                    "enable_pretests".into(),
+                    serde_json::json!(c.get::<bool, _>("enable_pretests") || c.get::<bool, _>("run_pretests_only")),
+                );
+                item.insert("auto_system_test".into(), serde_json::json!(c.get::<bool, _>("auto_system_test")));
+                item.insert("count_pretest_points".into(), serde_json::json!(c.get::<bool, _>("count_pretest_points")));
+                item.insert("system_test_status".into(), serde_json::json!(c.get::<String, _>("system_test_status")));
+                item.insert("system_test_total".into(), serde_json::json!(c.get::<i32, _>("system_test_total")));
+                item.insert("system_test_completed".into(), serde_json::json!(c.get::<i32, _>("system_test_completed")));
                 item.insert("is_rated".into(), serde_json::json!(c.get::<bool, _>("is_rated")));
                 item.insert("is_public".into(), serde_json::json!(c.get::<bool, _>("is_public")));
                 item.insert("is_private".into(), serde_json::json!(c.get::<bool, _>("is_private")));
@@ -1834,7 +1893,11 @@ pub async fn get_contest(
                c.summary, c.tags, c.start_time, c.end_time, c.registration_start, c.registration_end,
                c.contest_lock, c.locked_after, c.time_limit_seconds, c.format, c.format_name, c.format_config,
                c.is_frozen, c.freeze_time, c.frozen_last_minutes, c.points_precision,
-               c.run_pretests_only, c.show_resource_usage, c.use_clarifications,
+               c.run_pretests_only, c.enable_pretests, c.auto_system_test,
+               c.system_test_pretest_passed_only, c.count_pretest_points,
+               c.system_test_status, c.system_test_started_at, c.system_test_finished_at,
+               c.system_test_total, c.system_test_completed,
+               c.show_resource_usage, c.use_clarifications,
                c.enable_team_formation, c.allow_list_participants,
                c.scoreboard_visibility, c.testcase_visibility, c.scoreboard_cache_duration,
                c.hide_problem_tags, c.hide_problem_authors, c.show_short_display,
@@ -1992,12 +2055,13 @@ pub async fn get_contest(
                 format!("{}", idx + 1)
             };
 
-            let (my_best_score, my_attempts, is_solved) = if let Some(ref u) = auth_user {
+            let (my_best_score, my_attempts, is_solved, is_pretest_passed) = if let Some(ref u) = auth_user {
                 let srow = sqlx::query(
                     r#"
                     SELECT COALESCE(MAX(points), 0.0) AS max_pts,
                            COUNT(*) AS cnt,
-                           BOOL_OR(verdict = 'AC') AS has_ac
+                           BOOL_OR(verdict = 'AC' AND COALESCE(grading_phase, 'full') = 'full') AS has_ac,
+                           BOOL_OR(verdict = 'AC' AND COALESCE(grading_phase, 'full') = 'pretest') AS has_pretest_ac
                     FROM submissions
                     WHERE contest_id = $1 AND problem_id = $2 AND user_id = $3
                     "#,
@@ -2013,12 +2077,13 @@ pub async fn get_contest(
                         sr.get::<f64, _>("max_pts"),
                         sr.get::<i64, _>("cnt"),
                         sr.get::<Option<bool>, _>("has_ac").unwrap_or(false),
+                        sr.get::<Option<bool>, _>("has_pretest_ac").unwrap_or(false),
                     )
                 } else {
-                    (0.0, 0, false)
+                    (0.0, 0, false, false)
                 }
             } else {
-                (0.0, 0, false)
+                (0.0, 0, false, false)
             };
 
             let p_tags: Vec<String> = if hide_problem_tags && !can_edit {
@@ -2060,6 +2125,7 @@ pub async fn get_contest(
                 "my_best_score": my_best_score,
                 "my_attempts": my_attempts,
                 "is_solved": is_solved,
+                "is_pretest_passed": is_pretest_passed,
             }));
         }
     }
@@ -2234,7 +2300,27 @@ pub async fn get_contest(
     data_obj.insert("is_currently_frozen".into(), serde_json::json!(is_currently_frozen));
     data_obj.insert("frozen_last_minutes".into(), serde_json::json!(frozen_last_minutes));
     data_obj.insert("points_precision".into(), serde_json::json!(c.get::<i16, _>("points_precision")));
-    data_obj.insert("run_pretests_only".into(), serde_json::json!(c.get::<bool, _>("run_pretests_only")));
+    let effective_enable_pretests =
+        c.get::<bool, _>("enable_pretests") || c.get::<bool, _>("run_pretests_only");
+    data_obj.insert("run_pretests_only".into(), serde_json::json!(effective_enable_pretests));
+    data_obj.insert("enable_pretests".into(), serde_json::json!(effective_enable_pretests));
+    data_obj.insert("auto_system_test".into(), serde_json::json!(c.get::<bool, _>("auto_system_test")));
+    data_obj.insert(
+        "system_test_pretest_passed_only".into(),
+        serde_json::json!(c.get::<bool, _>("system_test_pretest_passed_only")),
+    );
+    data_obj.insert("count_pretest_points".into(), serde_json::json!(c.get::<bool, _>("count_pretest_points")));
+    data_obj.insert("system_test_status".into(), serde_json::json!(c.get::<String, _>("system_test_status")));
+    data_obj.insert(
+        "system_test_started_at".into(),
+        serde_json::json!(c.get::<Option<DateTime<Utc>>, _>("system_test_started_at")),
+    );
+    data_obj.insert(
+        "system_test_finished_at".into(),
+        serde_json::json!(c.get::<Option<DateTime<Utc>>, _>("system_test_finished_at")),
+    );
+    data_obj.insert("system_test_total".into(), serde_json::json!(c.get::<i32, _>("system_test_total")));
+    data_obj.insert("system_test_completed".into(), serde_json::json!(c.get::<i32, _>("system_test_completed")));
     data_obj.insert("show_resource_usage".into(), serde_json::json!(c.get::<bool, _>("show_resource_usage")));
     data_obj.insert("use_clarifications".into(), serde_json::json!(c.get::<bool, _>("use_clarifications")));
     data_obj.insert("enable_team_formation".into(), serde_json::json!(c.get::<bool, _>("enable_team_formation")));
@@ -2423,6 +2509,14 @@ pub async fn create_contest_inner(
     let time_limit_seconds = payload.time_limit_seconds.flatten().filter(|v| *v > 0.0);
     let rating_floor = payload.rating_floor.flatten();
     let max_team_size = payload.max_team_size.flatten().filter(|v| *v >= 1);
+    let enable_pretests = payload
+        .enable_pretests
+        .or(payload.run_pretests_only)
+        .unwrap_or(false);
+    let auto_system_test = payload.auto_system_test.unwrap_or(false);
+    let system_test_pretest_passed_only =
+        payload.system_test_pretest_passed_only.unwrap_or(true);
+    let count_pretest_points = payload.count_pretest_points.unwrap_or(false);
 
     let mut tx = match pool.begin().await {
         Ok(t) => t,
@@ -2435,7 +2529,8 @@ pub async fn create_contest_inner(
             key, name, description, summary, tags, start_time, end_time,
             registration_start, registration_end, contest_lock, locked_after, time_limit_seconds,
             format, format_name, format_config, is_frozen, frozen_last_minutes, points_precision,
-            run_pretests_only, show_resource_usage, use_clarifications, enable_team_formation,
+            run_pretests_only, enable_pretests, auto_system_test, system_test_pretest_passed_only, count_pretest_points,
+            show_resource_usage, use_clarifications, enable_team_formation,
             allow_list_participants, scoreboard_visibility, testcase_visibility, scoreboard_cache_duration,
             hide_problem_tags, hide_problem_authors, show_short_display,
             is_rated, use_rating_floor, rating_floor, rate_all, rate_exclude_after_window, rate_disqualified,
@@ -2449,7 +2544,8 @@ pub async fn create_contest_inner(
             $1, $2, $3, $4, $5, $6, $7,
             $8, $9, $10, $11, $12,
             $13, $14, $15, $16, $17, $18,
-            $19, $20, $21, $22,
+            $19, $56, $57, $58, $59,
+            $20, $21, $22,
             $23, $24, $25, $26,
             $27, $28, $29,
             $30, $31, $32, $33, $34, $35,
@@ -2479,7 +2575,7 @@ pub async fn create_contest_inner(
     .bind(payload.is_frozen.unwrap_or(false))
     .bind(frozen_last_minutes)
     .bind(points_precision)
-    .bind(payload.run_pretests_only.unwrap_or(false))
+    .bind(enable_pretests)
     .bind(payload.show_resource_usage.unwrap_or(true))
     .bind(payload.use_clarifications.unwrap_or(true))
     .bind(payload.enable_team_formation.unwrap_or(false))
@@ -2523,6 +2619,10 @@ pub async fn create_contest_inner(
             .unwrap_or(60)
             .clamp(1, 43200),
     )
+    .bind(enable_pretests)
+    .bind(auto_system_test)
+    .bind(system_test_pretest_passed_only)
+    .bind(count_pretest_points)
     .fetch_one(&mut *tx)
     .await;
 
@@ -3165,8 +3265,8 @@ pub async fn get_contest_statistics(
         r#"
         SELECT p.code, p.name, cp.label, cp.letter,
                COUNT(s.id) AS total_submissions,
-               COUNT(*) FILTER (WHERE s.verdict = 'AC') AS ac_count,
-               COUNT(DISTINCT s.user_id) FILTER (WHERE s.verdict = 'AC') AS ac_users,
+               COUNT(*) FILTER (WHERE s.verdict = 'AC' AND COALESCE(s.grading_phase, 'full') = 'full') AS ac_count,
+               COUNT(DISTINCT s.user_id) FILTER (WHERE s.verdict = 'AC' AND COALESCE(s.grading_phase, 'full') = 'full') AS ac_users,
                COALESCE(AVG(s.points), 0.0) AS avg_points
         FROM contest_problems cp
         JOIN problems p ON p.id = cp.problem_id
@@ -3310,7 +3410,9 @@ pub async fn list_contest_submissions(
         r#"
         SELECT s.id, s.public_id, s.user_id, u.username, p.code AS problem_code, p.points::double precision AS problem_points,
                s.language, s.verdict, s.points, s.max_points, s.case_points, s.case_total,
-               s.total_cases, s.passed_cases, s.time_taken, s.memory_taken, s.submitted_at
+               s.total_cases, s.passed_cases, s.time_taken, s.memory_taken,
+               s.grading_phase, s.pretest_passed, s.include_pretest_points, s.is_virtual,
+               s.submitted_at
         FROM submissions s
         JOIN users u ON u.id = s.user_id
         JOIN problems p ON p.id = s.problem_id
@@ -3366,6 +3468,10 @@ pub async fn list_contest_submissions(
                 "problem_code": s.get::<String, _>("problem_code"),
                 "language": s.get::<String, _>("language"),
                 "verdict": if masked { "?".to_string() } else { s.get::<String, _>("verdict") },
+                "grading_phase": s.get::<String, _>("grading_phase"),
+                "pretest_passed": if masked { None } else { s.get::<Option<bool>, _>("pretest_passed") },
+                "include_pretest_points": s.get::<bool, _>("include_pretest_points"),
+                "is_virtual": s.get::<bool, _>("is_virtual"),
                 "points": if masked { 0.0 } else { s.get::<f64, _>("points") },
                 "max_points": max_pts,
                 "case_points": if masked { 0.0 } else { s.get::<f64, _>("case_points") },
@@ -3794,7 +3900,11 @@ pub async fn get_admin_contest(
         SELECT id, key, name, description, summary, tags, start_time, end_time,
                registration_start, registration_end, contest_lock, locked_after, time_limit_seconds,
                format, format_name, format_config, is_frozen, frozen_last_minutes, points_precision,
-               run_pretests_only, show_resource_usage, use_clarifications, enable_team_formation,
+               run_pretests_only, enable_pretests, auto_system_test,
+               system_test_pretest_passed_only, count_pretest_points,
+               system_test_status, system_test_started_at, system_test_finished_at,
+               system_test_total, system_test_completed,
+               show_resource_usage, use_clarifications, enable_team_formation,
                allow_list_participants, scoreboard_visibility, testcase_visibility, scoreboard_cache_duration,
                hide_problem_tags, hide_problem_authors, show_short_display,
                is_rated, use_rating_floor, rating_floor, rate_all, rate_exclude_after_window, rate_disqualified,
@@ -3917,7 +4027,27 @@ pub async fn get_admin_contest(
     data_obj.insert("is_frozen".into(), serde_json::json!(c.get::<bool, _>("is_frozen")));
     data_obj.insert("frozen_last_minutes".into(), serde_json::json!(c.get::<i32, _>("frozen_last_minutes")));
     data_obj.insert("points_precision".into(), serde_json::json!(c.get::<i16, _>("points_precision")));
-    data_obj.insert("run_pretests_only".into(), serde_json::json!(c.get::<bool, _>("run_pretests_only")));
+    let effective_enable_pretests =
+        c.get::<bool, _>("enable_pretests") || c.get::<bool, _>("run_pretests_only");
+    data_obj.insert("run_pretests_only".into(), serde_json::json!(effective_enable_pretests));
+    data_obj.insert("enable_pretests".into(), serde_json::json!(effective_enable_pretests));
+    data_obj.insert("auto_system_test".into(), serde_json::json!(c.get::<bool, _>("auto_system_test")));
+    data_obj.insert(
+        "system_test_pretest_passed_only".into(),
+        serde_json::json!(c.get::<bool, _>("system_test_pretest_passed_only")),
+    );
+    data_obj.insert("count_pretest_points".into(), serde_json::json!(c.get::<bool, _>("count_pretest_points")));
+    data_obj.insert("system_test_status".into(), serde_json::json!(c.get::<String, _>("system_test_status")));
+    data_obj.insert(
+        "system_test_started_at".into(),
+        serde_json::json!(c.get::<Option<DateTime<Utc>>, _>("system_test_started_at")),
+    );
+    data_obj.insert(
+        "system_test_finished_at".into(),
+        serde_json::json!(c.get::<Option<DateTime<Utc>>, _>("system_test_finished_at")),
+    );
+    data_obj.insert("system_test_total".into(), serde_json::json!(c.get::<i32, _>("system_test_total")));
+    data_obj.insert("system_test_completed".into(), serde_json::json!(c.get::<i32, _>("system_test_completed")));
     data_obj.insert("show_resource_usage".into(), serde_json::json!(c.get::<bool, _>("show_resource_usage")));
     data_obj.insert("use_clarifications".into(), serde_json::json!(c.get::<bool, _>("use_clarifications")));
     data_obj.insert("enable_team_formation".into(), serde_json::json!(c.get::<bool, _>("enable_team_formation")));
@@ -4159,6 +4289,8 @@ pub async fn update_admin_contest(
         .summary
         .as_deref()
         .map(|s| crate::utils::sanitize::sanitize_rich_text(&truncate_str(s.trim(), 2000)));
+    let next_enable_pretests = payload.enable_pretests.or(payload.run_pretests_only);
+
     let upd = sqlx::query(
         r#"
         UPDATE contests
@@ -4176,6 +4308,10 @@ pub async fn update_admin_contest(
             frozen_last_minutes = COALESCE($13, frozen_last_minutes),
             points_precision = COALESCE($14, points_precision),
             run_pretests_only = COALESCE($15, run_pretests_only),
+            enable_pretests = COALESCE($49, enable_pretests),
+            auto_system_test = COALESCE($50, auto_system_test),
+            system_test_pretest_passed_only = COALESCE($51, system_test_pretest_passed_only),
+            count_pretest_points = COALESCE($52, count_pretest_points),
             show_resource_usage = COALESCE($16, show_resource_usage),
             use_clarifications = COALESCE($17, use_clarifications),
             enable_team_formation = COALESCE($18, enable_team_formation),
@@ -4227,7 +4363,7 @@ pub async fn update_admin_contest(
     .bind(payload.is_frozen)
     .bind(payload.frozen_last_minutes.map(|v| v.max(0)))
     .bind(payload.points_precision.map(|v| v.clamp(0, 6)))
-    .bind(payload.run_pretests_only)
+    .bind(next_enable_pretests)
     .bind(payload.show_resource_usage)
     .bind(payload.use_clarifications)
     .bind(payload.enable_team_formation)
@@ -4266,6 +4402,10 @@ pub async fn update_admin_contest(
     .bind(payload.anticheat_flag_threshold.map(|v| v.clamp(1, 100)))
     .bind(payload.anticheat_ban_duration_minutes.map(|v| v.clamp(1, 43200)))
     .bind(testcase_visibility.as_deref())
+    .bind(next_enable_pretests)
+    .bind(payload.auto_system_test)
+    .bind(payload.system_test_pretest_passed_only)
+    .bind(payload.count_pretest_points)
     .execute(&mut *tx)
     .await;
 
@@ -4588,7 +4728,8 @@ pub async fn clone_contest(
             key, name, description, summary, tags, start_time, end_time,
             registration_start, registration_end, time_limit_seconds,
             format, format_name, format_config, is_frozen, frozen_last_minutes, points_precision,
-            run_pretests_only, show_resource_usage, use_clarifications, enable_team_formation,
+            run_pretests_only, enable_pretests, auto_system_test, system_test_pretest_passed_only, count_pretest_points,
+            show_resource_usage, use_clarifications, enable_team_formation,
             allow_list_participants, scoreboard_visibility, testcase_visibility, scoreboard_cache_duration,
             hide_problem_tags, hide_problem_authors, show_short_display,
             is_rated, use_rating_floor, rating_floor, rate_all, rate_exclude_after_window, rate_disqualified,
@@ -4601,7 +4742,8 @@ pub async fn clone_contest(
             $2, $3, description, summary, tags, start_time, end_time,
             registration_start, registration_end, time_limit_seconds,
             format, format_name, format_config, is_frozen, frozen_last_minutes, points_precision,
-            run_pretests_only, show_resource_usage, use_clarifications, enable_team_formation,
+            run_pretests_only, enable_pretests, auto_system_test, system_test_pretest_passed_only, count_pretest_points,
+            show_resource_usage, use_clarifications, enable_team_formation,
             allow_list_participants, scoreboard_visibility, testcase_visibility, scoreboard_cache_duration,
             hide_problem_tags, hide_problem_authors, show_short_display,
             FALSE, use_rating_floor, rating_floor, rate_all, rate_exclude_after_window, rate_disqualified,
@@ -5309,6 +5451,871 @@ pub async fn manual_anticheat_ban(
     .into_response()
 }
 
+/// Summary report produced after initiating or finishing contest full system testing.
+#[derive(Debug, Clone)]
+struct SystemTestExecutionReport {
+    contest_key: String,
+    queued_count: usize,
+    skipped_failed_pretests: usize,
+    submission_ids: Vec<i32>,
+    status: String,
+    pretest_passed_only: bool,
+    count_pretest_points: bool,
+}
+
+fn build_system_test_status_json(
+    contest_key: &str,
+    status: &str,
+    started_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
+    total: i32,
+    completed: i32,
+    skipped_failed_pretests: usize,
+) -> serde_json::Value {
+    let clamped_completed = if total > 0 { completed.clamp(0, total) } else { 0 };
+    let progress_percent = if total > 0 {
+        ((clamped_completed as f64 / total as f64) * 100.0)
+            .clamp(0.0, 100.0)
+            .round() as i32
+    } else if status == "completed" {
+        100
+    } else {
+        0
+    };
+    serde_json::json!({
+        "contest_key": contest_key,
+        "status": status,
+        "system_test_status": status,
+        "started_at": started_at,
+        "system_test_started_at": started_at,
+        "finished_at": finished_at,
+        "system_test_finished_at": finished_at,
+        "total": total,
+        "system_test_total": total,
+        "completed": clamped_completed,
+        "system_test_completed": clamped_completed,
+        "skipped_failed_pretests": skipped_failed_pretests,
+        "progress_percent": progress_percent,
+    })
+}
+
+/// Evaluates whether a contest submission row should be selected by system testing.
+/// Virtual submissions are strictly excluded (`is_virtual == true` always returns `false`).
+pub fn should_enqueue_for_system_test(
+    is_virtual: bool,
+    pretest_passed_only: bool,
+    pretest_passed: Option<bool>,
+    grading_phase: &str,
+    verdict: &str,
+) -> bool {
+    if is_virtual {
+        return false;
+    }
+    if !pretest_passed_only {
+        return true;
+    }
+    pretest_passed.unwrap_or_else(|| grading_phase == "pretest" && verdict == "AC")
+}
+
+/// Marks a failed system test run and records a structured contest subsystem error log.
+async fn mark_system_test_failed(
+    pool: &PgPool,
+    contest_id: i32,
+    contest_key: &str,
+    actor_id: Option<i32>,
+    err_detail: &str,
+) {
+    let _ = sqlx::query(
+        r#"
+        UPDATE contests
+        SET system_test_status = 'failed', system_test_finished_at = NOW()
+        WHERE id = $1 AND system_test_status = 'running'
+        "#,
+    )
+    .bind(contest_id)
+    .execute(pool)
+    .await;
+
+    crate::middleware::error_logger::persist_error_log(
+        pool,
+        &crate::error::generate_error_id(),
+        "error",
+        "contest",
+        "BG",
+        &format!("/api/v2/contest/{}/system-test", contest_key),
+        500,
+        actor_id.map(i64::from),
+        "",
+        "127.0.0.1",
+        "Contest full system test execution failed.",
+        err_detail,
+        &serde_json::json!({
+            "contest_id": contest_id,
+            "contest_key": contest_key,
+            "stage": "system_test",
+        }),
+    )
+    .await;
+}
+
+/// Updates contest system test completion progress whenever an official contest submission
+/// finishes judging, atomically transitioning `'running'` -> `'completed'` when all finish.
+pub async fn on_contest_submission_finished(pool: &PgPool, contest_id: i32) {
+    let row = sqlx::query(
+        r#"
+        SELECT key, system_test_status, system_test_started_at, system_test_finished_at,
+               system_test_total
+        FROM contests
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(contest_id)
+    .fetch_optional(pool)
+    .await
+    .ok()
+    .flatten();
+
+    let Some(c) = row else {
+        return;
+    };
+    let st_status: String = c.get("system_test_status");
+    if st_status != "running" {
+        return;
+    }
+
+    let contest_key: String = c.get("key");
+    let st_total: i32 = c.get("system_test_total");
+    let st_started_at: Option<DateTime<Utc>> = c.get("system_test_started_at");
+
+    let remaining: i64 = sqlx::query_scalar(
+        r#"
+        SELECT COUNT(*)
+        FROM submissions
+        WHERE contest_id = $1
+          AND COALESCE(is_virtual, FALSE) = FALSE
+          AND COALESCE(grading_phase, 'full') = 'full'
+          AND verdict = 'QU'
+        "#,
+    )
+    .bind(contest_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(1);
+
+    if remaining == 0 {
+        let done_row = sqlx::query(
+            r#"
+            UPDATE contests
+            SET system_test_completed = system_test_total,
+                system_test_status = 'completed',
+                system_test_finished_at = NOW()
+            WHERE id = $1 AND system_test_status = 'running'
+            RETURNING system_test_started_at, system_test_finished_at,
+                      system_test_total, system_test_completed
+            "#,
+        )
+        .bind(contest_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(dr) = done_row {
+            let final_started: Option<DateTime<Utc>> = dr.get("system_test_started_at");
+            let final_finished: Option<DateTime<Utc>> = dr.get("system_test_finished_at");
+            let final_total: i32 = dr.get("system_test_total");
+            let final_completed: i32 = dr.get("system_test_completed");
+
+            crate::utils::redis_cache::invalidate_scoreboard_cache(&contest_key).await;
+            crate::realtime::emit_contest_system_test_status(
+                &contest_key,
+                build_system_test_status_json(
+                    &contest_key,
+                    "completed",
+                    final_started,
+                    final_finished,
+                    final_total,
+                    final_completed,
+                    0,
+                ),
+            );
+            crate::realtime::emit_contest_update(Some(&contest_key), "system_test_completed");
+            crate::realtime::emit_scoreboard_update(&contest_key);
+        }
+    } else {
+        let completed = ((st_total as i64) - remaining).clamp(0, st_total.max(0) as i64) as i32;
+        let _ = sqlx::query(
+            r#"
+            UPDATE contests
+            SET system_test_completed = GREATEST(system_test_completed, $2)
+            WHERE id = $1 AND system_test_status = 'running'
+            "#,
+        )
+        .bind(contest_id)
+        .bind(completed)
+        .execute(pool)
+        .await;
+
+        crate::realtime::emit_contest_system_test_status(
+            &contest_key,
+            build_system_test_status_json(
+                &contest_key,
+                "running",
+                st_started_at,
+                None,
+                st_total,
+                completed,
+                0,
+            ),
+        );
+    }
+}
+
+/// Dispatches full-testcase system testing for an already-claimed (`system_test_status = 'running'`)
+/// contest, strictly excluding virtual registrations and honoring `pretest_passed_only` and
+/// `count_pretest_points`.
+async fn execute_contest_system_test(
+    pool: &PgPool,
+    contest_id: i32,
+    pretest_passed_only_override: Option<bool>,
+    actor_id: Option<i32>,
+) -> Result<SystemTestExecutionReport, String> {
+    let crow = sqlx::query(
+        r#"
+        SELECT key, system_test_pretest_passed_only, count_pretest_points, system_test_started_at
+        FROM contests
+        WHERE id = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(contest_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| e.to_string())?
+    .ok_or_else(|| "Contest not found".to_string())?;
+
+    let contest_key: String = crow.get("key");
+    let cfg_pretest_passed_only: bool = crow.get("system_test_pretest_passed_only");
+    let count_pretest_points: bool = crow.get("count_pretest_points");
+    let started_at: Option<DateTime<Utc>> = crow.get("system_test_started_at");
+    let pretest_passed_only = pretest_passed_only_override.unwrap_or(cfg_pretest_passed_only);
+
+    let sub_candidates = sqlx::query(
+        r#"
+        SELECT id, COALESCE(is_virtual, FALSE) AS is_virtual,
+               pretest_passed, COALESCE(grading_phase, 'full') AS grading_phase, verdict
+        FROM submissions
+        WHERE contest_id = $1
+        ORDER BY id ASC
+        "#,
+    )
+    .bind(contest_id)
+    .fetch_all(pool)
+    .await;
+
+    let sub_candidates = match sub_candidates {
+        Ok(rows) => rows,
+        Err(e) => {
+            let msg = e.to_string();
+            mark_system_test_failed(pool, contest_id, &contest_key, actor_id, &msg).await;
+            return Err(msg);
+        }
+    };
+
+    let mut target_ids: Vec<i32> = Vec::new();
+    let mut skipped_pretest_ids: Vec<i32> = Vec::new();
+
+    for row in sub_candidates {
+        let sid: i32 = row.get("id");
+        let is_virtual: bool = row.get("is_virtual");
+        let pretest_passed: Option<bool> = row.get("pretest_passed");
+        let grading_phase: String = row.get("grading_phase");
+        let verdict: String = row.get("verdict");
+        if is_virtual {
+            continue;
+        }
+        if should_enqueue_for_system_test(
+            is_virtual,
+            pretest_passed_only,
+            pretest_passed,
+            &grading_phase,
+            &verdict,
+        ) {
+            target_ids.push(sid);
+        } else if grading_phase == "pretest" {
+            skipped_pretest_ids.push(sid);
+        }
+    }
+
+    let skipped_failed_pretests = skipped_pretest_ids.len();
+    let total_count = target_ids.len() as i32;
+
+    let mut tx = match pool.begin().await {
+        Ok(t) => t,
+        Err(e) => {
+            let msg = e.to_string();
+            mark_system_test_failed(pool, contest_id, &contest_key, actor_id, &msg).await;
+            return Err(msg);
+        }
+    };
+
+    if !skipped_pretest_ids.is_empty()
+        && let Err(e) = sqlx::query(
+            r#"
+            UPDATE submissions
+            SET grading_phase = 'full',
+                include_pretest_points = $2,
+                points = 0.0,
+                pretest_passed = COALESCE(pretest_passed, FALSE)
+            WHERE id = ANY($1::int[])
+            "#,
+        )
+        .bind(&skipped_pretest_ids)
+        .bind(count_pretest_points)
+        .execute(&mut *tx)
+        .await
+    {
+        let _ = tx.rollback().await;
+        let msg = e.to_string();
+        mark_system_test_failed(pool, contest_id, &contest_key, actor_id, &msg).await;
+        return Err(msg);
+    }
+
+    if !target_ids.is_empty() {
+        if let Err(e) = sqlx::query("DELETE FROM submission_testcases WHERE submission_id = ANY($1::int[])")
+            .bind(&target_ids)
+            .execute(&mut *tx)
+            .await
+        {
+            let _ = tx.rollback().await;
+            let msg = e.to_string();
+            mark_system_test_failed(pool, contest_id, &contest_key, actor_id, &msg).await;
+            return Err(msg);
+        }
+
+        if let Err(e) = sqlx::query(
+            r#"
+            UPDATE submissions s
+            SET verdict = 'QU',
+                points = 0.0,
+                case_points = 0.0,
+                passed_cases = 0,
+                time_taken = 0.0,
+                memory_taken = 0,
+                compile_error = '',
+                judge_name = '',
+                grading_phase = 'full',
+                include_pretest_points = $2,
+                pretest_passed = NULL,
+                max_points = COALESCE(NULLIF(p.points::double precision, 0.0), 100.0),
+                rejudged_at = NOW()
+            FROM problems p
+            WHERE s.id = ANY($1::int[]) AND p.id = s.problem_id
+            "#,
+        )
+        .bind(&target_ids)
+        .bind(count_pretest_points)
+        .execute(&mut *tx)
+        .await
+        {
+            let _ = tx.rollback().await;
+            let msg = e.to_string();
+            mark_system_test_failed(pool, contest_id, &contest_key, actor_id, &msg).await;
+            return Err(msg);
+        }
+
+        if let Err(e) = sqlx::query(
+            r#"
+            UPDATE contests
+            SET system_test_total = $2,
+                system_test_completed = 0
+            WHERE id = $1
+            "#,
+        )
+        .bind(contest_id)
+        .bind(total_count)
+        .execute(&mut *tx)
+        .await
+        {
+            let _ = tx.rollback().await;
+            let msg = e.to_string();
+            mark_system_test_failed(pool, contest_id, &contest_key, actor_id, &msg).await;
+            return Err(msg);
+        }
+    }
+
+    if let Err(e) = tx.commit().await {
+        let msg = e.to_string();
+        mark_system_test_failed(pool, contest_id, &contest_key, actor_id, &msg).await;
+        return Err(msg);
+    }
+
+    if target_ids.is_empty() {
+        let done_row = sqlx::query(
+            r#"
+            UPDATE contests
+            SET system_test_status = 'completed',
+                system_test_total = 0,
+                system_test_completed = 0,
+                system_test_finished_at = NOW()
+            WHERE id = $1
+            RETURNING system_test_started_at, system_test_finished_at
+            "#,
+        )
+        .bind(contest_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+        let final_started = done_row
+            .as_ref()
+            .and_then(|r| r.get::<Option<DateTime<Utc>>, _>("system_test_started_at"))
+            .or(started_at);
+        let final_finished = done_row
+            .as_ref()
+            .and_then(|r| r.get::<Option<DateTime<Utc>>, _>("system_test_finished_at"))
+            .or_else(|| Some(Utc::now()));
+
+        crate::utils::redis_cache::invalidate_scoreboard_cache(&contest_key).await;
+        crate::realtime::emit_contest_system_test_status(
+            &contest_key,
+            build_system_test_status_json(
+                &contest_key,
+                "completed",
+                final_started,
+                final_finished,
+                0,
+                0,
+                skipped_failed_pretests,
+            ),
+        );
+        crate::realtime::emit_contest_update(Some(&contest_key), "system_test_completed");
+        crate::realtime::emit_scoreboard_update(&contest_key);
+
+        return Ok(SystemTestExecutionReport {
+            contest_key,
+            queued_count: 0,
+            skipped_failed_pretests,
+            submission_ids: Vec::new(),
+            status: "completed".to_string(),
+            pretest_passed_only,
+            count_pretest_points,
+        });
+    }
+
+    let meta_rows = match sqlx::query(
+        r#"
+        SELECT s.id, s.problem_id, p.code AS problem_code,
+               p.points::double precision AS problem_points,
+               s.language, s.source_code
+        FROM submissions s
+        JOIN problems p ON p.id = s.problem_id
+        WHERE s.id = ANY($1::int[])
+        ORDER BY s.id ASC
+        "#,
+    )
+    .bind(&target_ids)
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            let msg = e.to_string();
+            mark_system_test_failed(pool, contest_id, &contest_key, actor_id, &msg).await;
+            return Err(msg);
+        }
+    };
+
+    crate::utils::redis_cache::invalidate_scoreboard_cache(&contest_key).await;
+    crate::realtime::emit_contest_system_test_status(
+        &contest_key,
+        build_system_test_status_json(
+            &contest_key,
+            "running",
+            started_at,
+            None,
+            total_count,
+            0,
+            skipped_failed_pretests,
+        ),
+    );
+    crate::realtime::emit_contest_update(Some(&contest_key), "system_test_started");
+
+    for m in meta_rows {
+        let sid: i32 = m.get("id");
+        let problem_id: i32 = m.get("problem_id");
+        let problem_code: String = m.get("problem_code");
+        let problem_points_raw: f64 = m.get("problem_points");
+        let max_points = if problem_points_raw > 0.0 {
+            problem_points_raw
+        } else {
+            100.0
+        };
+        let language: String = m.get("language");
+        let source_code: String = m.get("source_code");
+
+        crate::utils::redis_cache::clear_submission_runtime_caches(sid as i64).await;
+        if let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
+            dispatcher.clear_submission_dedupe(sid).await;
+        }
+
+        let job = crate::api::v2_routes::build_submission_job(
+            pool,
+            sid,
+            problem_id,
+            &problem_code,
+            &language,
+            &source_code,
+            "full",
+        )
+        .await;
+        let total_cases = job.testcases.len() as i32;
+        let case_total = crate::api::v2_routes::compute_policy_case_total(
+            &job.testcases,
+            "full",
+            count_pretest_points,
+        );
+
+        let _ = sqlx::query(
+            "UPDATE submissions SET total_cases = $2, case_total = $3, max_points = $4 WHERE id = $1",
+        )
+        .bind(sid)
+        .bind(total_cases)
+        .bind(case_total)
+        .bind(max_points)
+        .execute(pool)
+        .await;
+
+        let queued_progress = crate::utils::redis_cache::SubmissionLiveProgress {
+            submission_id: sid as i64,
+            status: "queued".to_string(),
+            result: None,
+            current_case: 0,
+            total_cases,
+            passed_cases: 0,
+            points: 0.0,
+            max_points,
+            case_points: 0.0,
+            case_total,
+            time_ms: 0.0,
+            memory_kb: 0,
+            compile_error: String::new(),
+            grading_phase: "full".to_string(),
+            pretest_passed: None,
+            include_pretest_points: count_pretest_points,
+            is_virtual: false,
+        };
+        crate::realtime::emit_submission_progress(pool, &queued_progress).await;
+
+        crate::api::v2_routes::enqueue_or_fallback_submission(
+            pool,
+            "p3",
+            sid,
+            &problem_code,
+            Some(&contest_key),
+            job,
+        )
+        .await;
+    }
+
+    if let Some(aid) = actor_id {
+        let _ = sqlx::query(
+            "INSERT INTO audit_logs (actor_id, action, target_type, target_id, details) VALUES ($1, 'contest_system_test', 'contest', $2, $3)",
+        )
+        .bind(aid)
+        .bind(contest_id)
+        .bind(serde_json::json!({
+            "contest_key": contest_key,
+            "queued_count": target_ids.len(),
+            "skipped_failed_pretests": skipped_failed_pretests,
+            "pretest_passed_only": pretest_passed_only,
+            "count_pretest_points": count_pretest_points,
+        }))
+        .execute(pool)
+        .await;
+    }
+
+    Ok(SystemTestExecutionReport {
+        contest_key,
+        queued_count: target_ids.len(),
+        skipped_failed_pretests,
+        submission_ids: target_ids,
+        status: "running".to_string(),
+        pretest_passed_only,
+        count_pretest_points,
+    })
+}
+
+/// Spawns the lightweight background scheduler that automatically initiates full system
+/// testing once a pretest contest finishes (`end_time <= NOW()`).
+pub fn spawn_contest_system_test_scheduler(pool: PgPool) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+        loop {
+            interval.tick().await;
+
+            // 1. Reconcile any active system tests in case a backend restart happened mid-run
+            let running_cids: Vec<i32> = sqlx::query_scalar(
+                r#"
+                SELECT id
+                FROM contests
+                WHERE deleted_at IS NULL
+                  AND system_test_status = 'running'
+                  AND system_test_started_at IS NOT NULL
+                  AND system_test_started_at < NOW() - INTERVAL '3 seconds'
+                "#,
+            )
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
+            for rcid in running_cids {
+                on_contest_submission_finished(&pool, rcid).await;
+            }
+
+            // 2. Atomically claim ended auto-system-test contests ready to run
+            loop {
+                let claimed_cid: Option<i32> = match sqlx::query_scalar(
+                    r#"
+                    UPDATE contests
+                    SET system_test_status = 'running',
+                        system_test_started_at = NOW(),
+                        system_test_finished_at = NULL,
+                        system_test_total = 0,
+                        system_test_completed = 0
+                    WHERE id = (
+                        SELECT id
+                        FROM contests
+                        WHERE deleted_at IS NULL
+                          AND enable_pretests = TRUE
+                          AND auto_system_test = TRUE
+                          AND end_time <= NOW()
+                          AND system_test_status IN ('idle', 'pending')
+                          AND NOT EXISTS (
+                              SELECT 1 FROM submissions s
+                              WHERE s.contest_id = contests.id
+                                AND COALESCE(s.is_virtual, FALSE) = FALSE
+                                AND s.grading_phase = 'pretest'
+                                AND s.verdict = 'QU'
+                                AND s.submitted_at > NOW() - INTERVAL '60 seconds'
+                          )
+                        ORDER BY end_time ASC
+                        LIMIT 1
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    RETURNING id
+                    "#,
+                )
+                .fetch_optional(&pool)
+                .await
+                {
+                    Ok(cid) => cid,
+                    Err(e) => {
+                        tracing::error!("Auto system test claim query failed: {}", e);
+                        crate::middleware::error_logger::persist_error_log(
+                            &pool,
+                            &crate::error::generate_error_id(),
+                            "error",
+                            "contest",
+                            "BG",
+                            "/internal/scheduler/contest-system-test",
+                            500,
+                            None,
+                            "",
+                            "127.0.0.1",
+                            "Auto system test scheduler query failed.",
+                            &e.to_string(),
+                            &serde_json::json!({ "stage": "claim_auto_system_test" }),
+                        )
+                        .await;
+                        None
+                    }
+                };
+
+                let Some(cid) = claimed_cid else {
+                    break;
+                };
+
+                let sched_pool = pool.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = execute_contest_system_test(&sched_pool, cid, None, None).await
+                    {
+                        tracing::error!(
+                            contest_id = cid,
+                            error = %err,
+                            "Scheduled contest auto system test failed"
+                        );
+                    }
+                });
+            }
+        }
+    });
+}
+
+/// `POST /api/v2/contest/{key}/system-test`: Initiates manual full system testing for a contest.
+pub async fn run_contest_system_test(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+    Path(key): Path<String>,
+    body: axum::body::Bytes,
+) -> impl IntoResponse {
+    let payload = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        SystemTestRequestPayload::default()
+    } else {
+        match serde_json::from_slice::<SystemTestRequestPayload>(&body) {
+            Ok(p) => p,
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e),
+        }
+    };
+
+    let clean_key = key.trim().to_string();
+    let crow = sqlx::query(
+        r#"
+        SELECT id, organization_id::bigint AS organization_id, contest_lock, system_test_status
+        FROM contests
+        WHERE key = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(&clean_key)
+    .fetch_optional(&pool)
+    .await;
+
+    let (cid, org_id, contest_lock, _cur_status) = match crow {
+        Ok(Some(r)) => (
+            r.get::<i32, _>("id"),
+            r.get::<Option<i64>, _>("organization_id"),
+            r.get::<Option<DateTime<Utc>>, _>("contest_lock"),
+            r.get::<String, _>("system_test_status"),
+        ),
+        Ok(None) => return not_found("Contest not found"),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let allowed = user.has_perm("rejudge_submission")
+        || is_contest_site_admin(&user)
+        || can_user_edit_contest(&pool, cid, org_id, &user).await;
+    if !allowed {
+        return forbidden("Permission 'rejudge_submission' or contest organizer role required.");
+    }
+
+    if let Some(lock_ts) = contest_lock
+        && Utc::now() >= lock_ts
+    {
+        return forbidden("Contest submissions are locked against system testing after contest_lock.");
+    }
+
+    let claimed = sqlx::query_scalar::<_, i32>(
+        r#"
+        UPDATE contests
+        SET system_test_status = 'running',
+            system_test_started_at = NOW(),
+            system_test_finished_at = NULL,
+            system_test_total = 0,
+            system_test_completed = 0
+        WHERE id = $1 AND system_test_status <> 'running'
+        RETURNING id
+        "#,
+    )
+    .bind(cid)
+    .fetch_optional(&pool)
+    .await;
+
+    match claimed {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": "System testing is already running for this contest.",
+                    "status": "running",
+                })),
+            )
+                .into_response();
+        }
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+
+    match execute_contest_system_test(&pool, cid, payload.pretest_passed_only, Some(user.id)).await {
+        Ok(report) => Json(serde_json::json!({
+            "status": "success",
+            "contest_key": report.contest_key,
+            "system_test_status": report.status,
+            "queued_count": report.queued_count,
+            "skipped_failed_pretests": report.skipped_failed_pretests,
+            "pretest_passed_only": report.pretest_passed_only,
+            "count_pretest_points": report.count_pretest_points,
+            "submission_ids": report.submission_ids,
+            "message": format!("Started full system test for {} submission(s)", report.queued_count),
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// `GET /api/v2/contest/{key}/system-test/status`: Returns live system-testing progress and counts.
+pub async fn get_contest_system_test_status(
+    OptionalAuthUser(auth_user): OptionalAuthUser,
+    State(pool): State<PgPool>,
+    Path(key): Path<String>,
+) -> impl IntoResponse {
+    let crow = sqlx::query(
+        r#"
+        SELECT id, key, is_public, is_private, is_private_users, is_organization_private,
+               organization_id::bigint AS organization_id, access_code,
+               system_test_status, system_test_started_at, system_test_finished_at,
+               system_test_total, system_test_completed
+        FROM contests
+        WHERE key = $1 AND deleted_at IS NULL
+        "#,
+    )
+    .bind(key.trim())
+    .fetch_optional(&pool)
+    .await;
+
+    let c = match crow {
+        Ok(Some(r)) => r,
+        Ok(None) => return not_found("Contest not found"),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let cid: i32 = c.get("id");
+    let is_public: bool = c.get("is_public");
+    let is_private: bool = c.get("is_private");
+    let is_private_users: bool = c.get("is_private_users");
+    let is_organization_private: bool = c.get("is_organization_private");
+    let org_id: Option<i64> = c.get("organization_id");
+    let access_code: String = c.get("access_code");
+
+    if !can_user_view_contest(
+        &pool,
+        cid,
+        is_public,
+        is_private,
+        is_private_users,
+        is_organization_private,
+        org_id,
+        &access_code,
+        auth_user.as_ref(),
+        true,
+    )
+    .await
+    {
+        return forbidden("You do not have permission to view this contest.");
+    }
+
+    let ckey: String = c.get("key");
+    let status: String = c.get("system_test_status");
+    let started_at: Option<DateTime<Utc>> = c.get("system_test_started_at");
+    let finished_at: Option<DateTime<Utc>> = c.get("system_test_finished_at");
+    let total: i32 = c.get("system_test_total");
+    let completed: i32 = c.get("system_test_completed");
+
+    let payload =
+        build_system_test_status_json(&ckey, &status, started_at, finished_at, total, completed, 0);
+    let mut response_obj = payload.as_object().cloned().unwrap_or_default();
+    response_obj.insert("status".into(), serde_json::json!("success"));
+    response_obj.insert("data".into(), payload);
+    Json(serde_json::Value::Object(response_obj)).into_response()
+}
+
 pub async fn rejudge_contest(
     user: AuthUser,
     State(pool): State<PgPool>,
@@ -5393,5 +6400,37 @@ mod tests {
         assert_eq!(clamp_similarity_threshold(0.85), 0.85);
         assert_eq!(clamp_similarity_threshold(1.5), 1.0);
         assert_eq!(clamp_similarity_threshold(f64::NAN), 0.85);
+    }
+
+    #[test]
+    fn system_test_selection_excludes_virtual_and_filters_pretest_passed() {
+        // Virtual submissions are never enqueued for system test
+        assert!(!should_enqueue_for_system_test(true, false, Some(true), "full", "AC"));
+        assert!(!should_enqueue_for_system_test(true, true, Some(true), "pretest", "AC"));
+
+        // With pretest_passed_only = true, only pretest-passing official submissions qualify
+        assert!(should_enqueue_for_system_test(false, true, Some(true), "pretest", "AC"));
+        assert!(!should_enqueue_for_system_test(false, true, Some(false), "pretest", "WA"));
+        assert!(!should_enqueue_for_system_test(false, true, Some(false), "pretest", "AC"));
+        assert!(should_enqueue_for_system_test(false, true, None, "pretest", "AC"));
+        assert!(!should_enqueue_for_system_test(false, true, None, "pretest", "TLE"));
+
+        // With pretest_passed_only = false, every official submission qualifies
+        assert!(should_enqueue_for_system_test(false, false, Some(false), "pretest", "WA"));
+        assert!(should_enqueue_for_system_test(false, false, Some(true), "pretest", "AC"));
+        assert!(should_enqueue_for_system_test(false, false, None, "full", "CE"));
+    }
+
+    #[test]
+    fn system_test_status_payload_computes_bounds_and_progress_percent() {
+        let running = build_system_test_status_json("c1", "running", None, None, 4, 2, 1);
+        assert_eq!(running["system_test_status"], "running");
+        assert_eq!(running["total"], 4);
+        assert_eq!(running["completed"], 2);
+        assert_eq!(running["skipped_failed_pretests"], 1);
+        assert_eq!(running["progress_percent"], 50);
+
+        let done_empty = build_system_test_status_json("c1", "completed", None, None, 0, 0, 3);
+        assert_eq!(done_empty["progress_percent"], 100);
     }
 }

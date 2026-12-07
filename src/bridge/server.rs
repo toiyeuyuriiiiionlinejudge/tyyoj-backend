@@ -445,6 +445,8 @@ impl BridgeServer {
                                         testcases: Vec::new(),
                                         compile_error: Some("Failed to transmit job to judge".into()),
                                         judge_name: judge_name.clone(),
+                                        grading_phase: "full".into(),
+                                        pretest_passed: None,
                                     });
                                     break;
                                 }

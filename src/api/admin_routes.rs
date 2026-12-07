@@ -290,6 +290,16 @@ pub fn router(pool: PgPool) -> Router {
         .route("/contest/{key}/clone", post(super::contests::clone_contest))
         .route("/contests/{key}/rejudge", post(super::contests::rejudge_contest))
         .route("/contest/{key}/rejudge", post(super::contests::rejudge_contest))
+        .route("/contests/{key}/system-test", post(super::contests::run_contest_system_test))
+        .route("/contest/{key}/system-test", post(super::contests::run_contest_system_test))
+        .route(
+            "/contests/{key}/system-test/status",
+            get(super::contests::get_contest_system_test_status),
+        )
+        .route(
+            "/contest/{key}/system-test/status",
+            get(super::contests::get_contest_system_test_status),
+        )
         .route(
             "/contests/{key}/make-problems-public",
             post(super::contests::make_problems_public),
@@ -1026,7 +1036,9 @@ async fn list_admin_submissions(
     let rows = sqlx::query(
         r#"
         SELECT s.id, s.public_id, s.user_id, u.username, s.problem_id, p.code as problem_code,
-               s.contest_id, s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at
+               s.contest_id, s.language, s.verdict, s.points, s.time_taken, s.memory_taken,
+               s.grading_phase, s.pretest_passed, s.include_pretest_points, s.is_virtual,
+               s.submitted_at
         FROM submissions s
         JOIN users u ON s.user_id = u.id
         JOIN problems p ON s.problem_id = p.id
@@ -1056,6 +1068,10 @@ async fn list_admin_submissions(
                         "contest_id": s.get::<Option<i32>, _>("contest_id"),
                         "language": s.get::<String, _>("language"),
                         "verdict": s.get::<String, _>("verdict"),
+                        "grading_phase": s.get::<String, _>("grading_phase"),
+                        "pretest_passed": s.get::<Option<bool>, _>("pretest_passed"),
+                        "include_pretest_points": s.get::<bool, _>("include_pretest_points"),
+                        "is_virtual": s.get::<bool, _>("is_virtual"),
                         "points": s.get::<f64, _>("points"),
                         "time_taken": s.get::<f64, _>("time_taken"),
                         "memory_taken": s.get::<i32, _>("memory_taken"),
@@ -2676,11 +2692,15 @@ pub async fn queue_submissions_for_rejudge(
 
     let meta_rows = sqlx::query(
         r#"
-        SELECT s.id, s.problem_id, p.code AS problem_code,
+        SELECT s.id, s.contest_id, s.problem_id, p.code AS problem_code,
                p.points::double precision AS problem_points,
                s.language, s.source_code,
-               c.key AS contest_key,
-               (COALESCE(c.run_pretests_only, FALSE) OR COALESCE(cp.is_pretested, FALSE)) AS contest_pretest_only
+               COALESCE(s.is_virtual, FALSE) AS is_virtual,
+               c.key AS contest_key, c.end_time AS contest_end_time,
+               COALESCE(c.enable_pretests, FALSE) AS contest_enable_pretests,
+               COALESCE(c.run_pretests_only, FALSE) AS contest_run_pretests_only,
+               COALESCE(c.count_pretest_points, FALSE) AS contest_count_pretest_points,
+               COALESCE(cp.is_pretested, FALSE) AS cp_is_pretested
         FROM submissions s
         JOIN problems p ON p.id = s.problem_id
         LEFT JOIN contests c ON c.id = s.contest_id AND c.deleted_at IS NULL
@@ -2695,6 +2715,7 @@ pub async fn queue_submissions_for_rejudge(
 
     for m in meta_rows {
         let sid: i32 = m.get("id");
+        let contest_id: Option<i32> = m.get("contest_id");
         let problem_id: i32 = m.get("problem_id");
         let problem_code: String = m.get("problem_code");
         let problem_points_raw: f64 = m.get("problem_points");
@@ -2705,8 +2726,35 @@ pub async fn queue_submissions_for_rejudge(
         };
         let language: String = m.get("language");
         let source_code: String = m.get("source_code");
+        let is_virtual: bool = m.get("is_virtual");
         let contest_key: Option<String> = m.get("contest_key");
-        let pretest_only: bool = m.get("contest_pretest_only");
+        let contest_end_time: Option<chrono::DateTime<chrono::Utc>> = m.get("contest_end_time");
+        let contest_enable_pretests: bool = m.get("contest_enable_pretests");
+        let contest_run_pretests_only: bool = m.get("contest_run_pretests_only");
+        let contest_count_pretest_points: bool = m.get("contest_count_pretest_points");
+        let cp_is_pretested: bool = m.get("cp_is_pretested");
+
+        let in_contest = contest_id.is_some() && contest_key.is_some();
+        let contest_ended = contest_end_time
+            .map(|et| chrono::Utc::now() > et)
+            .unwrap_or(true);
+        let has_pretests = if in_contest && !is_virtual {
+            crate::api::v2_routes::problem_has_pretests(pool, problem_id).await
+        } else {
+            false
+        };
+        let policy = crate::api::v2_routes::resolve_submission_grading_policy(
+            crate::api::v2_routes::GradingPolicyInput {
+                in_contest,
+                is_virtual,
+                contest_ended,
+                contest_enable_pretests: contest_enable_pretests || contest_run_pretests_only,
+                problem_is_pretested: cp_is_pretested,
+                contest_count_pretest_points,
+                problem_has_pretests: has_pretests,
+                is_system_test: false,
+            },
+        );
 
         crate::utils::redis_cache::clear_submission_runtime_caches(sid as i64).await;
         if let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
@@ -2720,19 +2768,34 @@ pub async fn queue_submissions_for_rejudge(
             &problem_code,
             &language,
             &source_code,
-            pretest_only,
+            policy.grading_phase,
         )
         .await;
         let total_cases = job.testcases.len() as i32;
-        let case_total = crate::api::v2_routes::compute_job_case_total(&job.testcases);
+        let case_total = crate::api::v2_routes::compute_policy_case_total(
+            &job.testcases,
+            policy.grading_phase,
+            policy.include_pretest_points,
+        );
 
         let _ = sqlx::query(
-            "UPDATE submissions SET total_cases = $2, case_total = $3, max_points = $4 WHERE id = $1",
+            r#"
+            UPDATE submissions
+            SET total_cases = $2,
+                case_total = $3,
+                max_points = $4,
+                grading_phase = $5,
+                include_pretest_points = $6,
+                pretest_passed = NULL
+            WHERE id = $1
+            "#,
         )
         .bind(sid)
         .bind(total_cases)
         .bind(case_total)
         .bind(max_points)
+        .bind(policy.grading_phase)
+        .bind(policy.include_pretest_points)
         .execute(pool)
         .await;
 
@@ -2750,6 +2813,10 @@ pub async fn queue_submissions_for_rejudge(
             time_ms: 0.0,
             memory_kb: 0,
             compile_error: String::new(),
+            grading_phase: policy.grading_phase.to_string(),
+            pretest_passed: None,
+            include_pretest_points: policy.include_pretest_points,
+            is_virtual,
         };
         crate::realtime::emit_submission_progress(pool, &queued_progress).await;
 

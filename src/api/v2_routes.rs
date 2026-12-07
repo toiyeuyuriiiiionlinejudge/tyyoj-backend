@@ -251,6 +251,9 @@ struct LastSubmissionDto {
     language: String,
     source_code: String,
     verdict: String,
+    grading_phase: String,
+    pretest_passed: Option<bool>,
+    include_pretest_points: bool,
     submitted_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -261,7 +264,9 @@ async fn fetch_user_last_submission(
 ) -> Option<LastSubmissionDto> {
     let row = sqlx::query(
         r#"
-        SELECT id, public_id, language, source_code, verdict, submitted_at
+        SELECT id, public_id, language, source_code, verdict,
+               grading_phase, pretest_passed, include_pretest_points,
+               submitted_at
         FROM submissions
         WHERE user_id = $1 AND problem_id = $2
         ORDER BY submitted_at DESC, id DESC
@@ -284,6 +289,9 @@ async fn fetch_user_last_submission(
         language: row.get("language"),
         source_code: row.get("source_code"),
         verdict: row.get("verdict"),
+        grading_phase: row.get("grading_phase"),
+        pretest_passed: row.get("pretest_passed"),
+        include_pretest_points: row.get("include_pretest_points"),
         submitted_at: row.get("submitted_at"),
     })
 }
@@ -730,6 +738,14 @@ pub fn router(pool: PgPool) -> Router {
         .route(
             "/contest/{key}/rejudge",
             post(super::contests::rejudge_contest),
+        )
+        .route(
+            "/contest/{key}/system-test",
+            post(super::contests::run_contest_system_test),
+        )
+        .route(
+            "/contest/{key}/system-test/status",
+            get(super::contests::get_contest_system_test_status),
         )
         .route(
             "/contest/{key}/problem/{code}",
@@ -1251,6 +1267,7 @@ async fn get_user(
         LEFT JOIN contests c ON c.id = s.contest_id AND c.deleted_at IS NULL
         WHERE s.user_id = $1
           AND s.verdict = 'AC'
+          AND COALESCE(s.grading_phase, 'full') = 'full'
           AND NOT (
               $3 = FALSE
               AND NOT $4
@@ -1349,7 +1366,18 @@ async fn get_user(
                    AND NOW() < c.end_time
                    AND s.submitted_at >= (c.end_time - make_interval(mins => c.frozen_last_minutes))
                ) THEN 0 ELSE s.memory_taken END AS memory_kb,
-               s.language, s.submitted_at AS created_at
+               s.language, s.grading_phase, s.include_pretest_points, s.is_virtual,
+               CASE WHEN (
+                   $3 = FALSE
+                   AND NOT $4
+                   AND s.contest_id IS NOT NULL
+                   AND c.frozen_last_minutes IS NOT NULL
+                   AND c.frozen_last_minutes > 0
+                   AND NOW() >= (c.end_time - make_interval(mins => c.frozen_last_minutes))
+                   AND NOW() < c.end_time
+                   AND s.submitted_at >= (c.end_time - make_interval(mins => c.frozen_last_minutes))
+               ) THEN NULL::boolean ELSE s.pretest_passed END AS pretest_passed,
+               s.submitted_at AS created_at
         FROM submissions s
         JOIN problems p ON s.problem_id = p.id
         LEFT JOIN contests c ON c.id = s.contest_id AND c.deleted_at IS NULL
@@ -1394,6 +1422,10 @@ async fn get_user(
                 "problem_code": s.get::<String, _>("problem_code"),
                 "problem_title": s.get::<String, _>("problem_title"),
                 "verdict": s.get::<String, _>("verdict"),
+                "grading_phase": s.get::<String, _>("grading_phase"),
+                "pretest_passed": s.get::<Option<bool>, _>("pretest_passed"),
+                "include_pretest_points": s.get::<bool, _>("include_pretest_points"),
+                "is_virtual": s.get::<bool, _>("is_virtual"),
                 "score": s.get::<f64, _>("score"),
                 "time_ms": s.get::<f64, _>("time_ms"),
                 "memory_kb": s.get::<i32, _>("memory_kb"),
@@ -2107,7 +2139,7 @@ async fn build_problem_detail_dto(
     let is_solved = match viewer {
         Some(u) => matches!(
             sqlx::query_scalar::<_, i64>(
-                "SELECT 1::bigint FROM submissions WHERE user_id = $1 AND problem_id = $2 AND verdict = 'AC' LIMIT 1",
+                "SELECT 1::bigint FROM submissions WHERE user_id = $1 AND problem_id = $2 AND verdict = 'AC' AND COALESCE(grading_phase, 'full') = 'full' LIMIT 1",
             )
             .bind(u.id)
             .bind(prob_id)
@@ -2282,7 +2314,7 @@ async fn get_problem_inner(
                         || u.has_perm("rejudge_submission");
                     dto.is_solved = matches!(
                         sqlx::query_scalar::<_, i64>(
-                            "SELECT 1::bigint FROM submissions WHERE user_id = $1 AND problem_id = $2 AND verdict = 'AC' LIMIT 1",
+                            "SELECT 1::bigint FROM submissions WHERE user_id = $1 AND problem_id = $2 AND verdict = 'AC' AND COALESCE(grading_phase, 'full') = 'full' LIMIT 1",
                         )
                         .bind(u.id)
                         .bind(cached.problem_id)
@@ -3140,6 +3172,7 @@ async fn list_submissions(
                ) THEN TRUE ELSE FALSE END AS is_frozen_masked,
                s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at,
                s.max_points, s.case_points, s.case_total, s.total_cases, s.passed_cases,
+               s.grading_phase, s.pretest_passed, s.include_pretest_points, s.is_virtual,
                p.points::double precision AS problem_points
         FROM submissions s
         JOIN users u ON s.user_id = u.id
@@ -3240,6 +3273,14 @@ async fn list_submissions(
                     let case_total: f64 = if frozen_masked { 0.0 } else { s.get("case_total") };
                     let total_cases: i32 = if frozen_masked { 0 } else { s.get("total_cases") };
                     let passed_cases: i32 = if frozen_masked { 0 } else { s.get("passed_cases") };
+                    let grading_phase: String = s.get("grading_phase");
+                    let pretest_passed: Option<bool> = if frozen_masked {
+                        None
+                    } else {
+                        s.get("pretest_passed")
+                    };
+                    let include_pretest_points: bool = s.get("include_pretest_points");
+                    let is_virtual: bool = s.get("is_virtual");
                     let public_id: String = s.get("public_id");
                     let short_id = submission_short_id(&public_id).to_string();
                     let problem_code: String = s.get("problem_code");
@@ -3253,6 +3294,10 @@ async fn list_submissions(
                         "problem_code": problem_code,
                         "language": s.get::<String, _>("language"),
                         "verdict": verdict,
+                        "grading_phase": grading_phase,
+                        "pretest_passed": pretest_passed,
+                        "include_pretest_points": include_pretest_points,
+                        "is_virtual": is_virtual,
                         "points": points,
                         "max_points": resolved_max_pts,
                         "case_points": case_points,
@@ -3621,7 +3666,11 @@ async fn create_submission_inner(
     // If submitting within a contest, resolve contest & enforce access/ban/window/limit policies
     let mut resolved_contest_id: Option<i32> = None;
     let mut resolved_contest_key: Option<String> = None;
-    let mut contest_pretest_only = false;
+    let mut resolved_is_virtual: bool = false;
+    let mut contest_enable_pretests: bool = false;
+    let mut contest_count_pretest_points: bool = false;
+    let mut problem_is_pretested: bool = false;
+    let mut contest_ended: bool = false;
     let mut banned_judge_names: Vec<String> = Vec::new();
     let mut contest_anticheat_policy: Option<ContestAnticheatPolicy> = None;
     let mut contest_staff_exempt = false;
@@ -3638,7 +3687,8 @@ async fn create_submission_inner(
                 r#"
                 SELECT id, key, start_time, end_time, time_limit_seconds, locked_after,
                        is_public, is_private, is_private_users, is_organization_private,
-                       organization_id::bigint AS organization_id, access_code, run_pretests_only,
+                       organization_id::bigint AS organization_id, access_code,
+                       run_pretests_only, enable_pretests, count_pretest_points,
                        anticheat_enabled, anticheat_auto_ban, anticheat_similarity_threshold,
                        anticheat_flag_threshold, anticheat_ban_duration_minutes
                 FROM contests
@@ -3654,7 +3704,8 @@ async fn create_submission_inner(
                 r#"
                 SELECT id, key, start_time, end_time, time_limit_seconds, locked_after,
                        is_public, is_private, is_private_users, is_organization_private,
-                       organization_id::bigint AS organization_id, access_code, run_pretests_only,
+                       organization_id::bigint AS organization_id, access_code,
+                       run_pretests_only, enable_pretests, count_pretest_points,
                        anticheat_enabled, anticheat_auto_ban, anticheat_similarity_threshold,
                        anticheat_flag_threshold, anticheat_ban_duration_minutes
                 FROM contests
@@ -3747,8 +3798,11 @@ async fn create_submission_inner(
 
         let cp_is_pretested: bool = cp.get("is_pretested");
         let max_submissions: Option<i32> = cp.get("max_submissions");
-        let run_pretests: bool = c.get("run_pretests_only");
-        contest_pretest_only = run_pretests || cp_is_pretested;
+        let enable_pretests_col: bool = c.get("enable_pretests");
+        let run_pretests_col: bool = c.get("run_pretests_only");
+        contest_enable_pretests = enable_pretests_col || run_pretests_col;
+        contest_count_pretest_points = c.get("count_pretest_points");
+        problem_is_pretested = cp_is_pretested;
 
         let is_curator_or_tester = super::contests::can_user_edit_contest(&pool, cid, org_id, &user).await
             || super::contests::is_contest_role_member(&pool, cid, user.id).await;
@@ -3759,6 +3813,21 @@ async fn create_submission_inner(
         let locked_after: Option<chrono::DateTime<chrono::Utc>> = c.get("locked_after");
         let tls: Option<f64> = c.get("time_limit_seconds");
         let now = chrono::Utc::now();
+        contest_ended = now > end_time;
+
+        let reg = sqlx::query(
+            "SELECT is_virtual, spectate, is_disqualified, virtual_start_time, participation_start_time FROM contest_registrations WHERE contest_id = $1 AND user_id = $2",
+        )
+        .bind(cid)
+        .bind(user.id)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten();
+
+        if let Some(ref reg_row) = reg {
+            resolved_is_virtual = reg_row.get("is_virtual");
+        }
 
         if !is_curator_or_tester {
             if let Some(la) = locked_after
@@ -3770,16 +3839,6 @@ async fn create_submission_inner(
                 )
                     .into_response();
             }
-
-            let reg = sqlx::query(
-                "SELECT is_virtual, spectate, is_disqualified, virtual_start_time, participation_start_time FROM contest_registrations WHERE contest_id = $1 AND user_id = $2",
-            )
-            .bind(cid)
-            .bind(user.id)
-            .fetch_optional(&pool)
-            .await
-            .ok()
-            .flatten();
 
             let Some(reg_row) = reg else {
                 return (
@@ -3804,7 +3863,7 @@ async fn create_submission_inner(
                     .into_response();
             }
 
-            let is_virtual: bool = reg_row.get("is_virtual");
+            let is_virtual = resolved_is_virtual;
             let eff_start = reg_row
                 .get::<Option<chrono::DateTime<chrono::Utc>>, _>("participation_start_time")
                 .or_else(|| reg_row.get::<Option<chrono::DateTime<chrono::Utc>>, _>("virtual_start_time"))
@@ -3883,6 +3942,27 @@ async fn create_submission_inner(
         });
     }
 
+    let policy = if resolved_contest_id.is_some() {
+        let has_pretests = problem_has_pretests(&pool, problem_id).await;
+        resolve_submission_grading_policy(GradingPolicyInput {
+            in_contest: true,
+            is_virtual: resolved_is_virtual,
+            contest_ended,
+            contest_enable_pretests,
+            problem_is_pretested,
+            contest_count_pretest_points,
+            problem_has_pretests: has_pretests,
+            is_system_test: false,
+        })
+    } else {
+        GradingPolicyDecision {
+            grading_phase: "full",
+            include_pretest_points: true,
+        }
+    };
+    let resolved_grading_phase = policy.grading_phase;
+    let resolved_include_pretest_points = policy.include_pretest_points;
+
     let mut prebuilt_job = build_submission_job(
         &pool,
         0,
@@ -3890,18 +3970,26 @@ async fn create_submission_inner(
         &payload.problem_code,
         &payload.language,
         &payload.source_code,
-        contest_pretest_only,
+        resolved_grading_phase,
     )
     .await;
             let total_cases = prebuilt_job.testcases.len() as i32;
-            let case_total = compute_job_case_total(&prebuilt_job.testcases);
+            let case_total = compute_policy_case_total(
+                &prebuilt_job.testcases,
+                resolved_grading_phase,
+                resolved_include_pretest_points,
+            );
             let max_points = problem_points;
             let generated_public_id = generate_submission_public_id();
 
     let insert_res = sqlx::query(
         r#"
-        INSERT INTO submissions (public_id, user_id, problem_id, contest_id, language, source_code, verdict, points, total_cases, passed_cases, max_points, case_points, case_total, compile_error)
-        VALUES ($1, $2, $3, $4, $5, $6, 'QU', 0.0, $7, 0, $8, 0.0, $9, '')
+        INSERT INTO submissions (
+            public_id, user_id, problem_id, contest_id, language, source_code, verdict,
+            points, total_cases, passed_cases, max_points, case_points, case_total,
+            compile_error, grading_phase, include_pretest_points, is_virtual
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, 'QU', 0.0, $7, 0, $8, 0.0, $9, '', $10, $11, $12)
         RETURNING id, public_id, submitted_at
         "#,
     )
@@ -3914,6 +4002,9 @@ async fn create_submission_inner(
     .bind(total_cases)
     .bind(max_points)
     .bind(case_total)
+    .bind(resolved_grading_phase)
+    .bind(resolved_include_pretest_points)
+    .bind(resolved_is_virtual)
     .fetch_one(&pool)
     .await;
 
@@ -3976,6 +4067,10 @@ async fn create_submission_inner(
                     time_ms: 0.0,
                     memory_kb: 0,
                     compile_error: String::new(),
+                    grading_phase: resolved_grading_phase.to_string(),
+                    pretest_passed: None,
+                    include_pretest_points: resolved_include_pretest_points,
+                    is_virtual: resolved_is_virtual,
                 };
                 crate::realtime::emit_submission_progress(&pool, &queued_progress).await;
 
@@ -4001,6 +4096,10 @@ async fn create_submission_inner(
                         "short_id": sub_short_id,
                         "verdict": "QU",
                         "result": serde_json::Value::Null,
+                        "grading_phase": resolved_grading_phase,
+                        "pretest_passed": serde_json::Value::Null,
+                        "include_pretest_points": resolved_include_pretest_points,
+                        "is_virtual": resolved_is_virtual,
                         "current_case": 0,
                         "total_cases": total_cases,
                         "passed_cases": 0,
@@ -4043,6 +4142,10 @@ async fn create_submission_inner(
                 } else {
                     DispatchOutcome {
                         verdict: "QU".to_string(),
+                        grading_phase: resolved_grading_phase.to_string(),
+                        pretest_passed: None,
+                        include_pretest_points: resolved_include_pretest_points,
+                        is_virtual: resolved_is_virtual,
                         time_s: 0.0,
                         memory_kb: 0,
                         points: 0.0,
@@ -4057,6 +4160,10 @@ async fn create_submission_inner(
             } else {
                 DispatchOutcome {
                     verdict: "QU".to_string(),
+                    grading_phase: resolved_grading_phase.to_string(),
+                    pretest_passed: None,
+                    include_pretest_points: resolved_include_pretest_points,
+                    is_virtual: resolved_is_virtual,
                     time_s: 0.0,
                     memory_kb: 0,
                     points: 0.0,
@@ -4080,6 +4187,10 @@ async fn create_submission_inner(
                     "short_id": sub_short_id,
                     "verdict": outcome.verdict,
                     "result": sync_result,
+                    "grading_phase": outcome.grading_phase,
+                    "pretest_passed": outcome.pretest_passed,
+                    "include_pretest_points": outcome.include_pretest_points,
+                    "is_virtual": outcome.is_virtual,
                     "current_case": outcome.total_cases,
                     "total_cases": outcome.total_cases,
                     "passed_cases": outcome.passed_cases,
@@ -4237,6 +4348,7 @@ async fn get_submission_inner(
                c.is_frozen AS contest_is_frozen, c.freeze_time AS contest_freeze_time,
                s.language, s.verdict, s.points, s.time_taken, s.memory_taken,
                s.total_cases, s.passed_cases, s.max_points, s.case_points, s.case_total,
+               s.grading_phase, s.pretest_passed, s.include_pretest_points, s.is_virtual,
                s.compile_error, s.judge_name, s.submitted_at, s.rejudged_at
         FROM submissions s
         JOIN users u ON s.user_id = u.id
@@ -4398,6 +4510,7 @@ async fn get_submission_inner(
                     r#"
                     SELECT st.testcase_id, st.case_number, st.batch_id,
                            COALESCE(pt.batch_number, 0) AS pt_batch_number,
+                           COALESCE(st.is_pretest, COALESCE(pt.is_pretest, FALSE)) AS tc_is_pretest,
                            st.verdict, st.points, st.max_points,
                            st.time_taken, st.memory_taken, st.stdout, st.stderr,
                            st.checker_feedback, st.input_preview,
@@ -4450,6 +4563,7 @@ async fn get_submission_inner(
                 let raw_batch_id: i32 = tc.get("batch_id");
                 let pt_batch: i32 = tc.get("pt_batch_number");
                 let batch_id = if raw_batch_id > 0 { raw_batch_id } else { pt_batch };
+                let tc_is_pretest: bool = tc.get("tc_is_pretest");
                 let tc_verdict: String = tc.get("verdict");
                 let tc_points: f64 = tc.get("points");
                 let tc_max_points: f64 = tc.get("max_points");
@@ -4491,6 +4605,7 @@ async fn get_submission_inner(
                     tc_id,
                     case_number,
                     batch_id,
+                    tc_is_pretest,
                     tc_verdict,
                     tc_points,
                     tc_max_points,
@@ -4556,6 +4671,7 @@ async fn get_submission_inner(
                             tc_id,
                             case_number,
                             batch_id,
+                            tc_is_pretest,
                             tc_verdict,
                             tc_points,
                             tc_max_points,
@@ -4574,6 +4690,7 @@ async fn get_submission_inner(
                                 "testcase_id": tc_id,
                                 "case_number": case_number,
                                 "batch_id": batch_id,
+                                "is_pretest": tc_is_pretest,
                                 "verdict": tc_verdict,
                                 "status": status_norm,
                                 "points": tc_points,
@@ -4606,7 +4723,7 @@ async fn get_submission_inner(
                         false
                     } else {
                         let has_ac = matches!(
-                            sqlx::query("SELECT 1 FROM submissions WHERE user_id = $1 AND problem_id = $2 AND verdict = 'AC' LIMIT 1")
+                            sqlx::query("SELECT 1 FROM submissions WHERE user_id = $1 AND problem_id = $2 AND verdict = 'AC' AND COALESCE(grading_phase, 'full') = 'full' LIMIT 1")
                                 .bind(u.id)
                                 .bind(prob_id)
                                 .fetch_optional(&pool)
@@ -4762,6 +4879,33 @@ async fn get_submission_inner(
             } else {
                 db_compile_error
             };
+            let db_grading_phase: String = s.get("grading_phase");
+            let db_pretest_passed: Option<bool> = s.get("pretest_passed");
+            let db_include_pretest_points: bool = s.get("include_pretest_points");
+            let db_is_virtual: bool = s.get("is_virtual");
+            let grading_phase = if let Some(ref live) = live_opt {
+                if live.grading_phase.trim().is_empty() {
+                    db_grading_phase
+                } else {
+                    live.grading_phase.clone()
+                }
+            } else {
+                db_grading_phase
+            };
+            let pretest_passed: Option<bool> = if frozen_masked {
+                None
+            } else if let Some(ref live) = live_opt {
+                live.pretest_passed.or(db_pretest_passed)
+            } else {
+                db_pretest_passed
+            };
+            let include_pretest_points = if let Some(ref live) = live_opt {
+                live.include_pretest_points
+            } else {
+                db_include_pretest_points
+            };
+            let is_virtual = db_is_virtual;
+
             let judge_node: Option<String> = if is_admin_view && !db_judge_name.trim().is_empty() {
                 Some(db_judge_name)
             } else {
@@ -4771,46 +4915,53 @@ async fn get_submission_inner(
             let public_id: String = s.get("public_id");
             let short_id = submission_short_id(&public_id).to_string();
             let problem_code: String = s.get("problem_code");
+            let mut data_val = serde_json::json!({
+                "id": s.get::<i32, _>("id"),
+                "submission_id": s.get::<i32, _>("id") as i64,
+                "public_id": public_id,
+                "short_id": short_id,
+                "username": s.get::<String, _>("username"),
+                "avatar_url": s.get::<String, _>("avatar_url"),
+                "problem": problem_code,
+                "problem_code": problem_code,
+                "contest_key": contest_key,
+                "language": s.get::<String, _>("language"),
+                "status": status_str,
+                "result": result_val,
+                "verdict": verdict,
+                "current_case": current_case,
+                "total_cases": total_cases,
+                "passed_cases": passed_cases,
+                "points": points,
+                "max_points": max_points,
+                "case_points": case_points,
+                "case_total": case_total,
+                "time_ms": time_ms,
+                "time_taken": time_taken,
+                "memory_kb": memory_taken as i64,
+                "memory_taken": memory_taken,
+                "compile_error": compile_error,
+                "submitted_at": submitted_at,
+                "rejudged_at": rejudged_at,
+                "judge_node": judge_node,
+                "is_admin_view": is_admin_view,
+                "effective_visibility": effective_visibility,
+                "subtasks": subtasks,
+                "testcases": testcases,
+                "is_owner": is_owner,
+                "can_view_source": can_view_source,
+                "can_rejudge": can_rejudge,
+                "can_abort": can_abort,
+            });
+            if let Some(obj) = data_val.as_object_mut() {
+                obj.insert("grading_phase".into(), serde_json::json!(grading_phase));
+                obj.insert("pretest_passed".into(), serde_json::json!(pretest_passed));
+                obj.insert("include_pretest_points".into(), serde_json::json!(include_pretest_points));
+                obj.insert("is_virtual".into(), serde_json::json!(is_virtual));
+            }
             Json(serde_json::json!({
                 "status": "success",
-                "data": {
-                    "id": s.get::<i32, _>("id"),
-                    "submission_id": s.get::<i32, _>("id") as i64,
-                    "public_id": public_id,
-                    "short_id": short_id,
-                    "username": s.get::<String, _>("username"),
-                    "avatar_url": s.get::<String, _>("avatar_url"),
-                    "problem": problem_code,
-                    "problem_code": problem_code,
-                    "contest_key": contest_key,
-                    "language": s.get::<String, _>("language"),
-                    "status": status_str,
-                    "result": result_val,
-                    "verdict": verdict,
-                    "current_case": current_case,
-                    "total_cases": total_cases,
-                    "passed_cases": passed_cases,
-                    "points": points,
-                    "max_points": max_points,
-                    "case_points": case_points,
-                    "case_total": case_total,
-                    "time_ms": time_ms,
-                    "time_taken": time_taken,
-                    "memory_kb": memory_taken as i64,
-                    "memory_taken": memory_taken,
-                    "compile_error": compile_error,
-                    "submitted_at": submitted_at,
-                    "rejudged_at": rejudged_at,
-                    "judge_node": judge_node,
-                    "is_admin_view": is_admin_view,
-                    "effective_visibility": effective_visibility,
-                    "subtasks": subtasks,
-                    "testcases": testcases,
-                    "is_owner": is_owner,
-                    "can_view_source": can_view_source,
-                    "can_rejudge": can_rejudge,
-                    "can_abort": can_abort,
-                }
+                "data": data_val
             }))
             .into_response()
         }
@@ -4922,7 +5073,7 @@ async fn get_submission_source(
                 false
             } else {
                 let ac_check = sqlx::query(
-                    "SELECT 1 FROM submissions WHERE user_id = $1 AND problem_id = $2 AND verdict = 'AC' LIMIT 1",
+                    "SELECT 1 FROM submissions WHERE user_id = $1 AND problem_id = $2 AND verdict = 'AC' AND COALESCE(grading_phase, 'full') = 'full' LIMIT 1",
                 )
                 .bind(user.id)
                 .bind(problem_id)
@@ -5821,8 +5972,89 @@ async fn list_navbar(State(pool): State<PgPool>) -> impl IntoResponse {
 }
 
 
+/// Inputs required to determine whether a submission runs pretests only or full tests
+/// and whether pretest testcases contribute to the submission's final score.
+#[derive(Debug, Clone, Copy)]
+pub struct GradingPolicyInput {
+    pub in_contest: bool,
+    pub is_virtual: bool,
+    pub contest_ended: bool,
+    pub contest_enable_pretests: bool,
+    pub problem_is_pretested: bool,
+    pub contest_count_pretest_points: bool,
+    pub problem_has_pretests: bool,
+    pub is_system_test: bool,
+}
+
+/// Resolved grading phase (`"pretest"` or `"full"`) and pretest-point scoring flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GradingPolicyDecision {
+    pub grading_phase: &'static str,
+    pub include_pretest_points: bool,
+}
+
+/// Resolves deterministic grading phase and `include_pretest_points` for a submission:
+/// - Non-contest submissions ALWAYS evaluate `"full"` with `include_pretest_points = true`.
+/// - Virtual contest participants (`is_virtual == true`) ALWAYS evaluate `"full"` with
+///   `include_pretest_points = true`.
+/// - During an active official contest window when pretests are enabled and the problem has
+///   `>= 1` pretest testcase (`problem_has_pretests == true`), live submissions use `"pretest"`.
+/// - During system testing or after the contest window ends, official submissions evaluate
+///   `"full"` with `include_pretest_points = contest_count_pretest_points` (falling back to
+///   `true` if pretests were not used on that problem/contest).
+pub fn resolve_submission_grading_policy(input: GradingPolicyInput) -> GradingPolicyDecision {
+    if !input.in_contest || input.is_virtual {
+        return GradingPolicyDecision {
+            grading_phase: "full",
+            include_pretest_points: true,
+        };
+    }
+
+    let pretest_mode_enabled = input.contest_enable_pretests || input.problem_is_pretested;
+    if !input.is_system_test
+        && !input.contest_ended
+        && pretest_mode_enabled
+        && input.problem_has_pretests
+    {
+        return GradingPolicyDecision {
+            grading_phase: "pretest",
+            include_pretest_points: input.contest_count_pretest_points,
+        };
+    }
+
+    GradingPolicyDecision {
+        grading_phase: "full",
+        include_pretest_points: if pretest_mode_enabled && input.problem_has_pretests {
+            input.contest_count_pretest_points
+        } else {
+            true
+        },
+    }
+}
+
+/// Checks whether a problem currently defines at least one pretest testcase or pretest batch.
+pub async fn problem_has_pretests(pool: &PgPool, problem_id: i32) -> bool {
+    let ptc_has = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM problem_testcases WHERE problem_id = $1 AND is_pretest = TRUE)",
+    )
+    .bind(problem_id as i64)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false);
+    if ptc_has {
+        return true;
+    }
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM testcases WHERE problem_id = $1 AND is_pretest = TRUE)",
+    )
+    .bind(problem_id)
+    .fetch_one(pool)
+    .await
+    .unwrap_or(false)
+}
+
 /// Assembles a [`tyyoj_shared::bridge::SubmissionJob`] from problem metadata and testcases
-/// for both initial submissions (`submit_solution`) and administrative rejudges.
+/// for both initial submissions (`submit_solution`) and administrative rejudges / system tests.
 pub async fn build_submission_job(
     pool: &PgPool,
     sub_id: i32,
@@ -5830,7 +6062,7 @@ pub async fn build_submission_job(
     problem_code: &str,
     language: &str,
     source_code: &str,
-    contest_pretest_only: bool,
+    grading_phase: &str,
 ) -> tyyoj_shared::bridge::SubmissionJob {
     let prob_info = sqlx::query(
         "SELECT time_limit, memory_limit, short_circuit, partial_points FROM problems WHERE id = $1",
@@ -5975,9 +6207,12 @@ pub async fn build_submission_job(
         }
     }
 
-    if contest_pretest_only && testcase_jobs.iter().any(|t| t.is_pretest) {
+    let normalized_phase = if grading_phase == "pretest" && testcase_jobs.iter().any(|t| t.is_pretest) {
         testcase_jobs.retain(|t| t.is_pretest);
-    }
+        "pretest".to_string()
+    } else {
+        "full".to_string()
+    };
 
     if testcase_jobs.is_empty() {
         testcase_jobs.push(tyyoj_shared::bridge::TestCaseJob {
@@ -6014,6 +6249,7 @@ pub async fn build_submission_job(
         short_circuit,
         partial_points,
         use_problem_dir,
+        grading_phase: normalized_phase,
     }
 }
 
@@ -6022,6 +6258,14 @@ pub async fn build_submission_job(
 pub struct DispatchOutcome {
     /// Final canonical database verdict (`"AC"`, `"WA"`, `"RTE"`, `"CE"`, etc.).
     pub verdict: String,
+    /// Grading phase evaluated for this submission (`"pretest"` or `"full"`).
+    pub grading_phase: String,
+    /// Whether all pretest testcases passed (`None` if no pretests existed).
+    pub pretest_passed: Option<bool>,
+    /// Whether pretest weights count toward the problem score during `"full"` grading.
+    pub include_pretest_points: bool,
+    /// Whether the submission belongs to a virtual contest registration.
+    pub is_virtual: bool,
     /// Total elapsed runtime in seconds.
     pub time_s: f64,
     /// Peak resident memory in kibibytes.
@@ -6085,6 +6329,140 @@ pub fn compute_job_case_total(testcases: &[tyyoj_shared::bridge::TestCaseJob]) -
     total
 }
 
+/// Computes effective raw case weight denominator honoring `grading_phase` and
+/// `include_pretest_points` (safely falling back to all cases when every case is a pretest).
+pub fn compute_policy_case_total(
+    testcases: &[tyyoj_shared::bridge::TestCaseJob],
+    grading_phase: &str,
+    include_pretest_points: bool,
+) -> f64 {
+    if grading_phase == "full" && !include_pretest_points {
+        let non_pretests: Vec<_> = testcases.iter().filter(|t| !t.is_pretest).cloned().collect();
+        if !non_pretests.is_empty() {
+            let main_total = compute_job_case_total(&non_pretests);
+            if main_total > 0.0 {
+                return main_total;
+            }
+        }
+    }
+    compute_job_case_total(testcases)
+}
+
+/// Per-testcase scoring projection used to compute pretest-aware submission totals.
+#[derive(Debug, Clone)]
+pub struct ScoredCaseItem {
+    pub verdict: String,
+    pub points: f64,
+    pub is_pretest: bool,
+}
+
+/// Result of pretest-aware score calculation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PretestScoringBreakdown {
+    pub scaled_points: f64,
+    pub case_points: f64,
+    pub case_total: f64,
+    pub pretest_passed: Option<bool>,
+}
+
+/// Computes `pretest_passed`, `case_points`, `case_total`, and scaled `points` in `[0.0, problem_points]`.
+/// When `grading_phase == "full"` and `!include_pretest_points`, normalizes strictly over non-pretest
+/// testcases so solving all main cases still earns 100% of `problem_points` (with safe fallback if
+/// zero non-pretest cases exist).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_pretest_aware_points(
+    overall_verdict: &str,
+    raw_total_points: f64,
+    full_job_case_total: f64,
+    policy_case_total: f64,
+    problem_points: f64,
+    partial_points: bool,
+    grading_phase: &str,
+    include_pretest_points: bool,
+    cases: &[ScoredCaseItem],
+    judge_pretest_passed: Option<bool>,
+) -> PretestScoringBreakdown {
+    let has_pretest_cases = cases.iter().any(|c| c.is_pretest);
+    let pretest_passed = if overall_verdict == "CE" {
+        if has_pretest_cases || grading_phase == "pretest" || judge_pretest_passed.is_some() {
+            Some(false)
+        } else {
+            None
+        }
+    } else if has_pretest_cases {
+        Some(cases.iter().filter(|c| c.is_pretest).all(|c| c.verdict == "AC"))
+    } else {
+        judge_pretest_passed
+    };
+
+    if overall_verdict == "CE" {
+        let fallback_ct = if policy_case_total > 0.0 {
+            policy_case_total
+        } else if full_job_case_total > 0.0 {
+            full_job_case_total
+        } else {
+            problem_points
+        };
+        return PretestScoringBreakdown {
+            scaled_points: 0.0,
+            case_points: 0.0,
+            case_total: fallback_ct,
+            pretest_passed,
+        };
+    }
+
+    if grading_phase == "full" && !include_pretest_points && cases.iter().any(|c| !c.is_pretest) {
+        let main_case_points: f64 = cases
+            .iter()
+            .filter(|c| !c.is_pretest)
+            .map(|c| c.points.max(0.0))
+            .sum();
+        let eff_main_total = if policy_case_total > 0.0 {
+            policy_case_total
+        } else if full_job_case_total > 0.0 {
+            full_job_case_total
+        } else {
+            problem_points
+        };
+        let all_main_ac = cases
+            .iter()
+            .filter(|c| !c.is_pretest)
+            .all(|c| c.verdict == "AC");
+        let scaled = compute_scaled_submission_points(
+            main_case_points,
+            eff_main_total,
+            problem_points,
+            partial_points,
+            overall_verdict == "AC" && all_main_ac,
+        );
+        return PretestScoringBreakdown {
+            scaled_points: scaled,
+            case_points: main_case_points,
+            case_total: eff_main_total,
+            pretest_passed,
+        };
+    }
+
+    let eff_case_total = if full_job_case_total > 0.0 {
+        full_job_case_total
+    } else {
+        problem_points
+    };
+    let scaled = compute_scaled_submission_points(
+        raw_total_points,
+        eff_case_total,
+        problem_points,
+        partial_points,
+        overall_verdict == "AC",
+    );
+    PretestScoringBreakdown {
+        scaled_points: scaled,
+        case_points: raw_total_points,
+        case_total: eff_case_total,
+        pretest_passed,
+    }
+}
+
 /// Recomputes a user's `profiles.points` (sum of best scaled scores on public problems)
 /// and `profiles.performance_points` (decayed harmonic weight `0.95^k`) after grading.
 async fn recalculate_user_points_conn(conn: &mut sqlx::PgConnection, user_id: i32) {
@@ -6095,6 +6473,7 @@ async fn recalculate_user_points_conn(conn: &mut sqlx::PgConnection, user_id: i3
         JOIN problems p ON p.id = s.problem_id
         WHERE s.user_id = $1
           AND s.verdict NOT IN ('QU', 'AB', 'CI')
+          AND COALESCE(s.grading_phase, 'full') = 'full'
           AND p.is_public = TRUE
           AND p.is_organization_private = FALSE
         GROUP BY s.problem_id
@@ -6227,7 +6606,8 @@ pub async fn enqueue_or_fallback_submission(
 async fn persist_submission_internal_error(pool: &PgPool, sub_id: i32, err_msg: &str) -> DispatchOutcome {
     let meta = sqlx::query(
         r#"
-        SELECT s.user_id, s.total_cases, s.max_points, s.case_total,
+        SELECT s.user_id, s.contest_id, s.total_cases, s.max_points, s.case_total,
+               s.grading_phase, s.include_pretest_points, s.is_virtual,
                c.key AS contest_key, p.points::double precision AS problem_points
         FROM submissions s
         JOIN problems p ON p.id = s.problem_id
@@ -6255,7 +6635,21 @@ async fn persist_submission_internal_error(pool: &PgPool, sub_id: i32, err_msg: 
         .map(|r| r.get::<i32, _>("total_cases"))
         .unwrap_or(0);
     let user_id: Option<i32> = meta.as_ref().map(|r| r.get("user_id"));
+    let contest_id: Option<i32> = meta.as_ref().and_then(|r| r.get("contest_id"));
     let contest_key: Option<String> = meta.as_ref().and_then(|r| r.get("contest_key"));
+    let grading_phase = meta
+        .as_ref()
+        .map(|r| r.get::<String, _>("grading_phase"))
+        .unwrap_or_else(|| "full".to_string());
+    let include_pretest_points = meta
+        .as_ref()
+        .map(|r| r.get::<bool, _>("include_pretest_points"))
+        .unwrap_or(true);
+    let is_virtual = meta
+        .as_ref()
+        .map(|r| r.get::<bool, _>("is_virtual"))
+        .unwrap_or(false);
+    let ie_pretest_passed = if grading_phase == "pretest" { Some(false) } else { None };
     let msg = truncate_compile_error(err_msg);
 
     if let Ok(mut tx) = pool.begin().await {
@@ -6263,7 +6657,8 @@ async fn persist_submission_internal_error(pool: &PgPool, sub_id: i32, err_msg: 
             r#"
             UPDATE submissions
             SET verdict = 'IE', points = 0.0, case_points = 0.0, passed_cases = 0,
-                max_points = $2, compile_error = $3
+                max_points = $2, compile_error = $3,
+                pretest_passed = CASE WHEN grading_phase = 'pretest' THEN FALSE ELSE pretest_passed END
             WHERE id = $1 AND verdict = 'QU'
             "#,
         )
@@ -6303,9 +6698,16 @@ async fn persist_submission_internal_error(pool: &PgPool, sub_id: i32, err_msg: 
     )
     .await;
     crate::realtime::emit_submission_by_id(pool, sub_id).await;
+    if let Some(cid) = contest_id {
+        super::contests::on_contest_submission_finished(pool, cid).await;
+    }
 
     DispatchOutcome {
         verdict: "IE".to_string(),
+        grading_phase,
+        pretest_passed: ie_pretest_passed,
+        include_pretest_points,
+        is_virtual,
         time_s: 0.0,
         memory_kb: 0,
         points: 0.0,
@@ -6329,7 +6731,8 @@ async fn dispatch_and_persist_submission_inner(
 ) -> (DispatchOutcome, bool) {
     let sub_meta = sqlx::query(
         r#"
-        SELECT s.user_id, p.points::double precision AS problem_points, p.partial_points
+        SELECT s.user_id, s.contest_id, s.grading_phase, s.include_pretest_points, s.is_virtual,
+               p.points::double precision AS problem_points, p.partial_points
         FROM submissions s
         JOIN problems p ON p.id = s.problem_id
         WHERE s.id = $1
@@ -6342,6 +6745,26 @@ async fn dispatch_and_persist_submission_inner(
     .flatten();
 
     let sub_user_id: Option<i32> = sub_meta.as_ref().map(|r| r.get("user_id"));
+    let sub_contest_id: Option<i32> = sub_meta.as_ref().and_then(|r| r.get("contest_id"));
+    let eff_grading_phase = sub_meta
+        .as_ref()
+        .map(|r| r.get::<String, _>("grading_phase"))
+        .filter(|s| s == "pretest" || s == "full")
+        .unwrap_or_else(|| {
+            if job.grading_phase == "pretest" {
+                "pretest".to_string()
+            } else {
+                "full".to_string()
+            }
+        });
+    let eff_include_pretest_points = sub_meta
+        .as_ref()
+        .map(|r| r.get::<bool, _>("include_pretest_points"))
+        .unwrap_or(true);
+    let eff_is_virtual = sub_meta
+        .as_ref()
+        .map(|r| r.get::<bool, _>("is_virtual"))
+        .unwrap_or(false);
     let problem_points = sub_meta
         .as_ref()
         .map(|r| r.get::<f64, _>("problem_points"))
@@ -6354,14 +6777,23 @@ async fn dispatch_and_persist_submission_inner(
 
     let job_total_cases = job.testcases.len() as i32;
     let job_case_total = compute_job_case_total(&job.testcases);
+    let policy_case_total = compute_policy_case_total(
+        &job.testcases,
+        &eff_grading_phase,
+        eff_include_pretest_points,
+    );
     let mut outcome = DispatchOutcome {
         verdict: "QU".to_string(),
+        grading_phase: eff_grading_phase.clone(),
+        pretest_passed: None,
+        include_pretest_points: eff_include_pretest_points,
+        is_virtual: eff_is_virtual,
         time_s: 0.0,
         memory_kb: 0,
         points: 0.0,
         max_points: problem_points,
         case_points: 0.0,
-        case_total: job_case_total,
+        case_total: policy_case_total,
         total_cases: job_total_cases,
         passed_cases: 0,
         compile_error: String::new(),
@@ -6389,10 +6821,14 @@ async fn dispatch_and_persist_submission_inner(
         points: 0.0,
         max_points: problem_points,
         case_points: 0.0,
-        case_total: job_case_total,
+        case_total: policy_case_total,
         time_ms: 0.0,
         memory_kb: 0,
         compile_error: String::new(),
+        grading_phase: eff_grading_phase.clone(),
+        pretest_passed: None,
+        include_pretest_points: eff_include_pretest_points,
+        is_virtual: eff_is_virtual,
     };
     crate::realtime::emit_submission_progress(pool, &initial_progress).await;
 
@@ -6543,6 +6979,11 @@ async fn dispatch_and_persist_submission_inner(
         }
     });
 
+    let job_case_is_pretest: std::collections::HashMap<i32, bool> = job
+        .testcases
+        .iter()
+        .map(|t| (t.id, t.is_pretest))
+        .collect();
     let dispatch_start = std::time::Instant::now();
     let dispatch_res = dispatcher
         .dispatch_with_progress(job, timeout, progress_tx)
@@ -6566,27 +7007,44 @@ async fn dispatch_and_persist_submission_inner(
                 .unwrap_or_default();
 
             let raw_case_points = if res.verdict == "CE" { 0.0 } else { res.points };
-            let final_case_total = if job_case_total > 0.0 {
-                job_case_total
-            } else {
-                problem_points
-            };
-            let scaled_points = compute_scaled_submission_points(
+            let scored_items: Vec<ScoredCaseItem> = res
+                .testcases
+                .iter()
+                .map(|tc| ScoredCaseItem {
+                    verdict: tc.verdict.clone(),
+                    points: tc.points,
+                    is_pretest: tc.is_pretest
+                        || job_case_is_pretest
+                            .get(&tc.testcase_id)
+                            .copied()
+                            .unwrap_or(false),
+                })
+                .collect();
+            let breakdown = compute_pretest_aware_points(
+                &res.verdict,
                 raw_case_points,
-                final_case_total,
+                job_case_total,
+                policy_case_total,
                 problem_points,
                 problem_partial,
-                res.verdict == "AC",
+                &eff_grading_phase,
+                eff_include_pretest_points,
+                &scored_items,
+                res.pretest_passed,
             );
 
             outcome = DispatchOutcome {
                 verdict: res.verdict.clone(),
+                grading_phase: eff_grading_phase.clone(),
+                pretest_passed: breakdown.pretest_passed,
+                include_pretest_points: eff_include_pretest_points,
+                is_virtual: eff_is_virtual,
                 time_s: final_time,
                 memory_kb: final_memory,
-                points: scaled_points,
+                points: breakdown.scaled_points,
                 max_points: problem_points,
-                case_points: raw_case_points,
-                case_total: final_case_total,
+                case_points: breakdown.case_points,
+                case_total: breakdown.case_total,
                 total_cases: total_cases_db,
                 passed_cases: passed_cases_db,
                 compile_error: compile_err_db.clone(),
@@ -6599,21 +7057,25 @@ async fn dispatch_and_persist_submission_inner(
                     SET verdict = $1, points = $2, time_taken = $3, memory_taken = $4,
                         total_cases = $5, passed_cases = $6, max_points = $7,
                         case_points = $8, case_total = $9, compile_error = $10,
-                        judge_name = $11
-                    WHERE id = $12
+                        judge_name = $11, grading_phase = $12, pretest_passed = $13,
+                        include_pretest_points = $14
+                    WHERE id = $15
                     "#,
                 )
                 .bind(&res.verdict)
-                .bind(scaled_points)
+                .bind(breakdown.scaled_points)
                 .bind(final_time)
                 .bind(final_memory)
                 .bind(total_cases_db)
                 .bind(passed_cases_db)
                 .bind(problem_points)
-                .bind(raw_case_points)
-                .bind(final_case_total)
+                .bind(breakdown.case_points)
+                .bind(breakdown.case_total)
                 .bind(&compile_err_db)
                 .bind(&res.judge_name)
+                .bind(&eff_grading_phase)
+                .bind(breakdown.pretest_passed)
+                .bind(eff_include_pretest_points)
                 .bind(sub_id)
                 .execute(&mut *tx)
                 .await;
@@ -6623,15 +7085,16 @@ async fn dispatch_and_persist_submission_inner(
                     .execute(&mut *tx)
                     .await;
 
-                for tc in res.testcases {
+                for (tc, sc) in res.testcases.into_iter().zip(scored_items) {
                     let _ = sqlx::query(
                         r#"
                         INSERT INTO submission_testcases (
                             submission_id, testcase_id, case_number, batch_id, verdict,
                             points, max_points, time_taken, memory_taken, stdout, stderr,
-                            checker_feedback, input_preview, expected_preview, output_preview
+                            checker_feedback, input_preview, expected_preview, output_preview,
+                            is_pretest
                         )
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
                         "#,
                     )
                     .bind(sub_id)
@@ -6649,6 +7112,7 @@ async fn dispatch_and_persist_submission_inner(
                     .bind(&tc.input_preview)
                     .bind(&tc.expected_preview)
                     .bind(&tc.output_preview)
+                    .bind(sc.is_pretest)
                     .execute(&mut *tx)
                     .await;
                 }
@@ -6696,6 +7160,9 @@ async fn dispatch_and_persist_submission_inner(
                 .await;
             }
             crate::realtime::emit_submission_by_id(pool, sub_id).await;
+            if let Some(cid) = sub_contest_id {
+                super::contests::on_contest_submission_finished(pool, cid).await;
+            }
         }
         Err(err) => {
             crate::middleware::error_logger::persist_error_log(
@@ -6856,12 +7323,11 @@ pub fn spawn_priority_job_scheduler(pool: PgPool) {
             let meta_row = match sqlx::query(
                 r#"
                 SELECT s.problem_id, p.code AS problem_code, s.language, s.source_code,
-                       s.verdict, c.key AS contest_key,
-                       (COALESCE(c.run_pretests_only, FALSE) OR COALESCE(cp.is_pretested, FALSE)) AS contest_pretest_only
+                       s.verdict, COALESCE(s.grading_phase, 'full') AS grading_phase,
+                       c.key AS contest_key
                 FROM submissions s
                 JOIN problems p ON p.id = s.problem_id
                 LEFT JOIN contests c ON c.id = s.contest_id AND c.deleted_at IS NULL
-                LEFT JOIN contest_problems cp ON cp.contest_id = s.contest_id AND cp.problem_id = s.problem_id
                 WHERE s.id = $1
                 "#,
             )
@@ -6896,7 +7362,7 @@ pub fn spawn_priority_job_scheduler(pool: PgPool) {
             let language: String = m.get("language");
             let source_code: String = m.get("source_code");
             let contest_key: Option<String> = m.get("contest_key");
-            let pretest_only: bool = m.get("contest_pretest_only");
+            let grading_phase: String = m.get("grading_phase");
 
             IN_FLIGHT_DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let task_pool = pool.clone();
@@ -6909,7 +7375,7 @@ pub fn spawn_priority_job_scheduler(pool: PgPool) {
                     &problem_code,
                     &language,
                     &source_code,
-                    pretest_only,
+                    &grading_phase,
                 )
                 .await;
                 let timeout = resolve_submission_timeout(&job);
@@ -7282,5 +7748,191 @@ mod tests {
             resolve_effective_testcase_visibility(Some(7), Some("full_detail"), "summary_only", "hidden"),
             "full_detail"
         );
+    }
+
+    #[test]
+    fn resolve_submission_grading_policy_enforces_pretest_virtual_and_system_test_rules() {
+        // Standalone practice: always full & include pretest points
+        assert_eq!(
+            resolve_submission_grading_policy(GradingPolicyInput {
+                in_contest: false,
+                is_virtual: false,
+                contest_ended: false,
+                contest_enable_pretests: true,
+                problem_is_pretested: true,
+                contest_count_pretest_points: false,
+                problem_has_pretests: true,
+                is_system_test: false,
+            }),
+            GradingPolicyDecision {
+                grading_phase: "full",
+                include_pretest_points: true,
+            }
+        );
+
+        // Virtual participant in active pretest contest: always full & include pretest points
+        assert_eq!(
+            resolve_submission_grading_policy(GradingPolicyInput {
+                in_contest: true,
+                is_virtual: true,
+                contest_ended: false,
+                contest_enable_pretests: true,
+                problem_is_pretested: false,
+                contest_count_pretest_points: false,
+                problem_has_pretests: true,
+                is_system_test: false,
+            }),
+            GradingPolicyDecision {
+                grading_phase: "full",
+                include_pretest_points: true,
+            }
+        );
+
+        // Official live submission with pretests enabled and >=1 pretest testcase
+        assert_eq!(
+            resolve_submission_grading_policy(GradingPolicyInput {
+                in_contest: true,
+                is_virtual: false,
+                contest_ended: false,
+                contest_enable_pretests: true,
+                problem_is_pretested: false,
+                contest_count_pretest_points: false,
+                problem_has_pretests: true,
+                is_system_test: false,
+            }),
+            GradingPolicyDecision {
+                grading_phase: "pretest",
+                include_pretest_points: false,
+            }
+        );
+
+        // Fallback to full if problem has 0 pretest cases
+        assert_eq!(
+            resolve_submission_grading_policy(GradingPolicyInput {
+                in_contest: true,
+                is_virtual: false,
+                contest_ended: false,
+                contest_enable_pretests: true,
+                problem_is_pretested: true,
+                contest_count_pretest_points: false,
+                problem_has_pretests: false,
+                is_system_test: false,
+            }),
+            GradingPolicyDecision {
+                grading_phase: "full",
+                include_pretest_points: true,
+            }
+        );
+
+        // System testing: always full, honors count_pretest_points
+        assert_eq!(
+            resolve_submission_grading_policy(GradingPolicyInput {
+                in_contest: true,
+                is_virtual: false,
+                contest_ended: true,
+                contest_enable_pretests: true,
+                problem_is_pretested: false,
+                contest_count_pretest_points: false,
+                problem_has_pretests: true,
+                is_system_test: true,
+            }),
+            GradingPolicyDecision {
+                grading_phase: "full",
+                include_pretest_points: false,
+            }
+        );
+        assert_eq!(
+            resolve_submission_grading_policy(GradingPolicyInput {
+                in_contest: true,
+                is_virtual: false,
+                contest_ended: true,
+                contest_enable_pretests: true,
+                problem_is_pretested: false,
+                contest_count_pretest_points: true,
+                problem_has_pretests: true,
+                is_system_test: true,
+            }),
+            GradingPolicyDecision {
+                grading_phase: "full",
+                include_pretest_points: true,
+            }
+        );
+    }
+
+    #[test]
+    fn compute_pretest_aware_points_handles_included_excluded_and_all_pretest_fallback() {
+        let make_job_tc = |id: i32, pts: f64, is_pretest: bool| tyyoj_shared::bridge::TestCaseJob {
+            id,
+            input_data: String::new(),
+            output_data: String::new(),
+            points: pts,
+            case_type: "normal".to_string(),
+            input_file: String::new(),
+            output_file: String::new(),
+            batch_number: 0,
+            batch_points: 0.0,
+            is_pretest,
+            batch_short_circuit: false,
+        };
+
+        // 1 pretest (10 raw) + 2 main cases (45 raw each) = 100 total raw weight
+        let job_tcs = vec![
+            make_job_tc(1, 10.0, true),
+            make_job_tc(2, 45.0, false),
+            make_job_tc(3, 45.0, false),
+        ];
+        let full_ct = compute_job_case_total(&job_tcs);
+        let excl_ct = compute_policy_case_total(&job_tcs, "full", false);
+        assert_eq!(full_ct, 100.0);
+        assert_eq!(excl_ct, 90.0);
+
+        // Pretest AC, Main #1 AC, Main #2 WA -> 10 + 45 = 55 raw
+        let partial_cases = vec![
+            ScoredCaseItem { verdict: "AC".into(), points: 10.0, is_pretest: true },
+            ScoredCaseItem { verdict: "AC".into(), points: 45.0, is_pretest: false },
+            ScoredCaseItem { verdict: "WA".into(), points: 0.0, is_pretest: false },
+        ];
+
+        // With count_pretest_points = true: (10 + 45) / 100 * 100 = 55.0
+        let incl = compute_pretest_aware_points(
+            "WA", 55.0, full_ct, full_ct, 100.0, true, "full", true, &partial_cases, Some(true),
+        );
+        assert_eq!(incl.scaled_points, 55.0);
+        assert_eq!(incl.pretest_passed, Some(true));
+
+        // With count_pretest_points = false: 45 / 90 * 100 = 50.0 (pretest excluded!)
+        let excl = compute_pretest_aware_points(
+            "WA", 55.0, full_ct, excl_ct, 100.0, true, "full", false, &partial_cases, Some(true),
+        );
+        assert_eq!(excl.scaled_points, 50.0);
+        assert_eq!(excl.case_points, 45.0);
+        assert_eq!(excl.case_total, 90.0);
+        assert_eq!(excl.pretest_passed, Some(true));
+
+        // All cases AC + count_pretest_points = false -> still 100.0 (100%)
+        let all_ac_cases = vec![
+            ScoredCaseItem { verdict: "AC".into(), points: 10.0, is_pretest: true },
+            ScoredCaseItem { verdict: "AC".into(), points: 45.0, is_pretest: false },
+            ScoredCaseItem { verdict: "AC".into(), points: 45.0, is_pretest: false },
+        ];
+        let full_excl = compute_pretest_aware_points(
+            "AC", 100.0, full_ct, excl_ct, 100.0, true, "full", false, &all_ac_cases, Some(true),
+        );
+        assert_eq!(full_excl.scaled_points, 100.0);
+        assert_eq!(full_excl.pretest_passed, Some(true));
+
+        // Division-by-zero safety: all cases are pretest, count_pretest_points = false
+        let all_pretest_jobs = vec![make_job_tc(1, 50.0, true), make_job_tc(2, 50.0, true)];
+        let fallback_ct = compute_policy_case_total(&all_pretest_jobs, "full", false);
+        assert_eq!(fallback_ct, 100.0);
+        let all_pretest_cases = vec![
+            ScoredCaseItem { verdict: "AC".into(), points: 50.0, is_pretest: true },
+            ScoredCaseItem { verdict: "WA".into(), points: 0.0, is_pretest: true },
+        ];
+        let safe_fb = compute_pretest_aware_points(
+            "WA", 50.0, 100.0, fallback_ct, 100.0, true, "full", false, &all_pretest_cases, Some(false),
+        );
+        assert_eq!(safe_fb.scaled_points, 50.0);
+        assert_eq!(safe_fb.pretest_passed, Some(false));
     }
 }

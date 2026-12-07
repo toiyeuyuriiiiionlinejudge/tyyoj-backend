@@ -329,6 +329,13 @@ pub fn parse_archive_structure(
     sorted_files.sort_by(|a, b| natural_cmp(a, b));
 
     let xml_rel = find_problem_xml(&sorted_files);
+    if requested_format == "auto"
+        && let Some(init_rel) = find_init_yml(&sorted_files)
+        && let Some(parsed) = parse_init_manifest_archive(dest_dir, &init_rel, &sorted_files, xml_rel.as_deref())
+    {
+        return parsed;
+    }
+
     let format = match requested_format {
         "themis" => "themis".to_string(),
         "codeforces" => "codeforces".to_string(),
@@ -340,6 +347,155 @@ pub fn parse_archive_structure(
     } else {
         parse_themis_archive(&sorted_files)
     }
+}
+
+fn find_init_yml(files: &[String]) -> Option<String> {
+    files
+        .iter()
+        .find(|f| f.eq_ignore_ascii_case("init.yml"))
+        .or_else(|| {
+            files.iter().find(|f| {
+                let lower = f.to_ascii_lowercase();
+                lower.ends_with("/init.yml") && lower.matches('/').count() == 1
+            })
+        })
+        .cloned()
+}
+
+fn parse_init_manifest_archive(
+    dest_dir: &Path,
+    init_rel: &str,
+    files: &[String],
+    xml_rel: Option<&str>,
+) -> Option<ParsedArchiveResult> {
+    let yaml_str = fs::read_to_string(dest_dir.join(init_rel)).ok()?;
+    let manifest = ProblemInitManifest::from_yaml(&yaml_str).ok()?;
+    if manifest.test_cases.is_empty() {
+        return None;
+    }
+    let prefix = match init_rel.rfind('/') {
+        Some(pos) => &init_rel[..pos],
+        None => "",
+    };
+
+    let mut rows = Vec::new();
+    let mut order = 1i32;
+    let mut next_batch = 1i32;
+
+    for entry in manifest.test_cases {
+        match entry {
+            InitTestCaseEntry::Single {
+                input,
+                out,
+                points,
+                is_pretest,
+            } => {
+                let in_res = resolve_archive_path(files, prefix, &input).unwrap_or(input);
+                let out_res = resolve_archive_path(files, prefix, &out).unwrap_or(out);
+                rows.push(ProblemTestcaseRow {
+                    id: 0,
+                    order_index: order,
+                    case_type: "normal".to_string(),
+                    input_file: in_res,
+                    output_file: out_res,
+                    points: if points.is_finite() && points >= 0.0 { points } else { 1.0 },
+                    is_pretest,
+                    batch_number: 0,
+                });
+                order += 1;
+            }
+            InitTestCaseEntry::Batched {
+                batched,
+                points,
+                batch_number,
+                is_pretest,
+                ..
+            } => {
+                if batched.is_empty() {
+                    continue;
+                }
+                let bnum = batch_number.unwrap_or(next_batch);
+                next_batch = (bnum + 1).max(next_batch + 1);
+                rows.push(ProblemTestcaseRow {
+                    id: 0,
+                    order_index: order,
+                    case_type: "batch_start".to_string(),
+                    input_file: String::new(),
+                    output_file: String::new(),
+                    points: if points.is_finite() && points >= 0.0 { points } else { 1.0 },
+                    is_pretest,
+                    batch_number: bnum,
+                });
+                order += 1;
+                for sub in batched {
+                    let in_res = resolve_archive_path(files, prefix, &sub.input).unwrap_or(sub.input);
+                    let out_res = resolve_archive_path(files, prefix, &sub.out).unwrap_or(sub.out);
+                    rows.push(ProblemTestcaseRow {
+                        id: 0,
+                        order_index: order,
+                        case_type: "normal".to_string(),
+                        input_file: in_res,
+                        output_file: out_res,
+                        points: 0.0,
+                        is_pretest: is_pretest || sub.is_pretest,
+                        batch_number: bnum,
+                    });
+                    order += 1;
+                }
+                rows.push(ProblemTestcaseRow {
+                    id: 0,
+                    order_index: order,
+                    case_type: "batch_end".to_string(),
+                    input_file: String::new(),
+                    output_file: String::new(),
+                    points: 0.0,
+                    is_pretest: false,
+                    batch_number: bnum,
+                });
+                order += 1;
+            }
+        }
+    }
+
+    if rows.is_empty() {
+        return None;
+    }
+
+    let suggested_io_method = validate_io_method(&manifest.io_method).ok();
+    let suggested_io_input_file = if suggested_io_method.as_deref() == Some("file")
+        && !manifest.io_input_file.trim().is_empty()
+    {
+        Some(manifest.io_input_file.trim().to_string())
+    } else {
+        None
+    };
+    let suggested_io_output_file = if suggested_io_method.as_deref() == Some("file")
+        && !manifest.io_output_file.trim().is_empty()
+    {
+        Some(manifest.io_output_file.trim().to_string())
+    } else {
+        None
+    };
+    let suggested_checker = validate_checker(&manifest.checker).ok();
+    let suggested_custom_checker_file = if !manifest.custom_checker_file.trim().is_empty() {
+        resolve_archive_path(files, prefix, manifest.custom_checker_file.trim())
+            .or_else(|| Some(manifest.custom_checker_file.trim().to_string()))
+    } else {
+        None
+    };
+
+    Some(ParsedArchiveResult {
+        detected_format: detect_archive_format(files, xml_rel),
+        archive_files: files.to_vec(),
+        testcases: rows,
+        suggested_io_method,
+        suggested_io_input_file,
+        suggested_io_output_file,
+        suggested_checker,
+        suggested_custom_checker_file,
+        suggested_time_limit: None,
+        suggested_memory_limit_kb: None,
+    })
 }
 
 fn find_problem_xml(files: &[String]) -> Option<String> {
@@ -1030,10 +1186,12 @@ pub fn normalize_and_synthesize_yaml(
                 row.output_file = out_clean.clone();
                 if in_batch {
                     row.batch_number = batch_num;
+                    let sub_pretest = batch_pretest || row.is_pretest;
+                    row.is_pretest = sub_pretest;
                     batch_cases.push(InitBatchSubcase {
                         input: in_clean,
                         out: out_clean,
-                        is_pretest: row.is_pretest,
+                        is_pretest: sub_pretest,
                     });
                 } else {
                     row.batch_number = 0;

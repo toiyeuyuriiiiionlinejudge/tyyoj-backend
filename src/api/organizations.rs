@@ -1310,6 +1310,7 @@ pub async fn list_org_submissions(
         r#"
         SELECT s.id, s.public_id, s.user_id, u.username, p.code AS problem_code, p.name AS problem_name,
                s.language, s.verdict, s.points, s.time_taken, s.memory_taken, s.submitted_at,
+               s.grading_phase, s.pretest_passed, s.include_pretest_points, s.is_virtual,
                (c.id IS NOT NULL AND (
                    c.is_frozen = TRUE
                    OR (COALESCE(c.frozen_last_minutes, 0) > 0 AND c.end_time IS NOT NULL AND NOW() >= c.end_time - (c.frozen_last_minutes * INTERVAL '1 minute') AND NOW() <= c.end_time)
@@ -1350,6 +1351,10 @@ pub async fn list_org_submissions(
                         "problem_name": s.get::<String, _>("problem_name"),
                         "language": s.get::<String, _>("language"),
                         "verdict": if mask { "?".to_string() } else { s.get::<String, _>("verdict") },
+                        "grading_phase": s.get::<String, _>("grading_phase"),
+                        "pretest_passed": if mask { None } else { s.get::<Option<bool>, _>("pretest_passed") },
+                        "include_pretest_points": s.get::<bool, _>("include_pretest_points"),
+                        "is_virtual": s.get::<bool, _>("is_virtual"),
                         "points": if mask { 0.0 } else { s.get::<f64, _>("points") },
                         "time_taken": if mask { 0.0 } else { s.get::<f64, _>("time_taken") },
                         "memory_taken": if mask { 0 } else { s.get::<i32, _>("memory_taken") },

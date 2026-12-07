@@ -416,6 +416,15 @@ CREATE TABLE IF NOT EXISTS contests (
     points_precision SMALLINT NOT NULL DEFAULT 3,
     is_rated BOOLEAN DEFAULT TRUE NOT NULL,
     run_pretests_only BOOLEAN NOT NULL DEFAULT FALSE,
+    enable_pretests BOOLEAN NOT NULL DEFAULT FALSE,
+    auto_system_test BOOLEAN NOT NULL DEFAULT TRUE,
+    system_test_pretest_passed_only BOOLEAN NOT NULL DEFAULT TRUE,
+    count_pretest_points BOOLEAN NOT NULL DEFAULT TRUE,
+    system_test_status VARCHAR(24) NOT NULL DEFAULT 'idle',
+    system_test_started_at TIMESTAMPTZ NULL,
+    system_test_finished_at TIMESTAMPTZ NULL,
+    system_test_total INTEGER NOT NULL DEFAULT 0,
+    system_test_completed INTEGER NOT NULL DEFAULT 0,
     show_resource_usage BOOLEAN NOT NULL DEFAULT TRUE,
     use_clarifications BOOLEAN NOT NULL DEFAULT TRUE,
     enable_team_formation BOOLEAN NOT NULL DEFAULT FALSE,
@@ -453,7 +462,8 @@ CREATE TABLE IF NOT EXISTS contests (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT chk_contests_scoreboard_visibility CHECK (scoreboard_visibility IN ('contest', 'public', 'users')),
-    CONSTRAINT chk_contests_points_precision CHECK (points_precision >= 0 AND points_precision <= 6)
+    CONSTRAINT chk_contests_points_precision CHECK (points_precision >= 0 AND points_precision <= 6),
+    CONSTRAINT chk_contests_system_test_status CHECK (system_test_status IN ('idle', 'pending', 'running', 'completed', 'failed'))
 );
 
 CREATE TABLE IF NOT EXISTS judge_contesttranslation (
@@ -585,7 +595,12 @@ CREATE TABLE IF NOT EXISTS submissions (
     points DOUBLE PRECISION DEFAULT 0.0 NOT NULL,
     time_taken DOUBLE PRECISION DEFAULT 0.0 NOT NULL,
     memory_taken INT DEFAULT 0 NOT NULL,
-    submitted_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+    grading_phase VARCHAR(16) NOT NULL DEFAULT 'full',
+    pretest_passed BOOLEAN NULL,
+    include_pretest_points BOOLEAN NOT NULL DEFAULT TRUE,
+    is_virtual BOOLEAN NOT NULL DEFAULT FALSE,
+    submitted_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+    CONSTRAINT chk_submissions_grading_phase CHECK (grading_phase IN ('pretest', 'full'))
 );
 
 CREATE TABLE IF NOT EXISTS submission_testcases (
@@ -596,6 +611,7 @@ CREATE TABLE IF NOT EXISTS submission_testcases (
     points DOUBLE PRECISION DEFAULT 0.0 NOT NULL,
     time_taken DOUBLE PRECISION DEFAULT 0.0 NOT NULL,
     memory_taken INT DEFAULT 0 NOT NULL,
+    is_pretest BOOLEAN NOT NULL DEFAULT FALSE,
     stdout TEXT,
     stderr TEXT
 );
@@ -920,6 +936,12 @@ CREATE INDEX IF NOT EXISTS idx_org_quota_grants_org_id ON organization_quota_gra
 CREATE INDEX IF NOT EXISTS idx_contests_org_id ON contests(organization_id);
 CREATE UNIQUE INDEX IF NOT EXISTS contests_key_active_uidx ON contests(key) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_contests_active_start ON contests(deleted_at, start_time DESC);
+CREATE INDEX IF NOT EXISTS idx_contests_auto_system_test
+    ON contests(end_time, system_test_status)
+    WHERE deleted_at IS NULL AND enable_pretests = TRUE AND auto_system_test = TRUE;
+CREATE INDEX IF NOT EXISTS idx_submissions_contest_sys_test
+    ON submissions(contest_id, is_virtual, grading_phase, pretest_passed)
+    WHERE contest_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_contest_announcements_cid ON contest_announcements(contest_id, date DESC);
 CREATE INDEX IF NOT EXISTS idx_contest_clarifications_cid ON contest_clarifications(contest_id, created_at DESC);
 
