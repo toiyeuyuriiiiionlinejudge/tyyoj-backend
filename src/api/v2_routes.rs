@@ -1508,6 +1508,10 @@ async fn get_judge_status(
         u.is_superuser || matches!(u.admin_tier.as_str(), "owner" | "super_admin")
     });
 
+    if is_priv_admin {
+        super::judge_watchdog::reconcile_online_judge_crash_states(&pool).await;
+    }
+
     let rows = sqlx::query(
         r#"
         SELECT id, name, is_blocked, online, start_time, ping_ms, load, description,
@@ -1527,13 +1531,22 @@ async fn get_judge_status(
                 .into_iter()
                 .map(|j| {
                     let name: String = j.get("name");
+                    let online: bool = j.get("online");
                     if is_priv_admin {
                         let cname: String = j.get("container_name");
                         let effective = super::judge_watchdog::resolve_effective_container_name(&cname, &name);
+                        let (disabled_by_crash, last_crash_at, last_crash_reason, last_crash_error_id) =
+                            super::judge_watchdog::sanitize_crash_fields_for_online(
+                                online,
+                                j.get::<bool, _>("auto_start_disabled_by_crash"),
+                                j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_crash_at"),
+                                j.get::<String, _>("last_crash_reason"),
+                                j.get::<String, _>("last_crash_error_id"),
+                            );
                         serde_json::json!({
                             "id": j.get::<i32, _>("id"),
                             "name": name,
-                            "online": j.get::<bool, _>("online"),
+                            "online": online,
                             "ping_ms": j.get::<f64, _>("ping_ms"),
                             "load": j.get::<f64, _>("load"),
                             "start_time": j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("start_time"),
@@ -1545,11 +1558,11 @@ async fn get_judge_status(
                             "auto_start": j.get::<bool, _>("auto_start"),
                             "container_name": cname,
                             "effective_container_name": effective,
-                            "auto_start_disabled_by_crash": j.get::<bool, _>("auto_start_disabled_by_crash"),
+                            "auto_start_disabled_by_crash": disabled_by_crash,
                             "last_auto_start_at": j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_auto_start_at"),
-                            "last_crash_at": j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_crash_at"),
-                            "last_crash_reason": j.get::<String, _>("last_crash_reason"),
-                            "last_crash_error_id": j.get::<String, _>("last_crash_error_id"),
+                            "last_crash_at": last_crash_at,
+                            "last_crash_reason": last_crash_reason,
+                            "last_crash_error_id": last_crash_error_id,
                         })
                     } else {
                         // Strict role-based redaction for regular users & guests:

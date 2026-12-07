@@ -1602,12 +1602,21 @@ macro_rules! judge_admin_cols {
 fn judge_row_to_json(j: &sqlx::postgres::PgRow) -> serde_json::Value {
     let name: String = j.get("name");
     let cname: String = j.get("container_name");
+    let online: bool = j.get("online");
     let effective = super::judge_watchdog::resolve_effective_container_name(&cname, &name);
+    let (disabled_by_crash, last_crash_at, last_crash_reason, last_crash_error_id) =
+        super::judge_watchdog::sanitize_crash_fields_for_online(
+            online,
+            j.get::<bool, _>("auto_start_disabled_by_crash"),
+            j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_crash_at"),
+            j.get::<String, _>("last_crash_reason"),
+            j.get::<String, _>("last_crash_error_id"),
+        );
     serde_json::json!({
         "id": j.get::<i32, _>("id"),
         "name": name,
         "is_blocked": j.get::<bool, _>("is_blocked"),
-        "online": j.get::<bool, _>("online"),
+        "online": online,
         "ping_ms": j.get::<f64, _>("ping_ms"),
         "load": j.get::<f64, _>("load"),
         "description": j.get::<String, _>("description"),
@@ -1617,11 +1626,11 @@ fn judge_row_to_json(j: &sqlx::postgres::PgRow) -> serde_json::Value {
         "auto_start": j.get::<bool, _>("auto_start"),
         "container_name": cname,
         "effective_container_name": effective,
-        "auto_start_disabled_by_crash": j.get::<bool, _>("auto_start_disabled_by_crash"),
+        "auto_start_disabled_by_crash": disabled_by_crash,
         "last_auto_start_at": j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_auto_start_at"),
-        "last_crash_at": j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_crash_at"),
-        "last_crash_reason": j.get::<String, _>("last_crash_reason"),
-        "last_crash_error_id": j.get::<String, _>("last_crash_error_id"),
+        "last_crash_at": last_crash_at,
+        "last_crash_reason": last_crash_reason,
+        "last_crash_error_id": last_crash_error_id,
     })
 }
 
@@ -1682,6 +1691,8 @@ async fn list_judges(user: AuthUser, State(pool): State<PgPool>) -> impl IntoRes
             "Owner or super_admin privileges required to view judge diagnostics and controls.",
         );
     }
+
+    super::judge_watchdog::reconcile_online_judge_crash_states(&pool).await;
 
     let rows = sqlx::query(concat!(
         "SELECT ",
@@ -1950,8 +1961,20 @@ async fn update_admin_judge(
         " auto_start = COALESCE($6, auto_start),",
         " container_name = COALESCE($7, container_name),",
         " auto_start_disabled_by_crash = CASE",
-        "     WHEN $6 = TRUE THEN FALSE",
+        "     WHEN ($6 = TRUE) OR ($7 IS NOT NULL AND auto_start = TRUE) THEN FALSE",
         "     ELSE auto_start_disabled_by_crash",
+        " END,",
+        " last_crash_at = CASE",
+        "     WHEN ($6 = TRUE) OR ($7 IS NOT NULL AND auto_start = TRUE) THEN NULL",
+        "     ELSE last_crash_at",
+        " END,",
+        " last_crash_reason = CASE",
+        "     WHEN ($6 = TRUE) OR ($7 IS NOT NULL AND auto_start = TRUE) THEN ''",
+        "     ELSE last_crash_reason",
+        " END,",
+        " last_crash_error_id = CASE",
+        "     WHEN ($6 = TRUE) OR ($7 IS NOT NULL AND auto_start = TRUE) THEN ''",
+        "     ELSE last_crash_error_id",
         " END",
         " WHERE id = $1 RETURNING ",
         judge_admin_cols!()
@@ -2014,6 +2037,18 @@ async fn update_judge_auto_start(
         " auto_start_disabled_by_crash = CASE",
         "     WHEN $2 = TRUE THEN FALSE",
         "     ELSE auto_start_disabled_by_crash",
+        " END,",
+        " last_crash_at = CASE",
+        "     WHEN $2 = TRUE THEN NULL",
+        "     ELSE last_crash_at",
+        " END,",
+        " last_crash_reason = CASE",
+        "     WHEN $2 = TRUE THEN ''",
+        "     ELSE last_crash_reason",
+        " END,",
+        " last_crash_error_id = CASE",
+        "     WHEN $2 = TRUE THEN ''",
+        "     ELSE last_crash_error_id",
         " END",
         " WHERE id = $1 RETURNING ",
         judge_admin_cols!()

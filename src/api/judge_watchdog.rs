@@ -120,6 +120,51 @@ pub fn validate_container_name(raw: &str) -> Result<String, &'static str> {
     Ok(trimmed.to_string())
 }
 
+/// Clears active crash alert state on currently online judges while preserving historical `system_error_logs`.
+pub async fn reconcile_online_judge_crash_states(pool: &PgPool) {
+    if let Err(e) = sqlx::query(
+        r#"
+        UPDATE judge_judge
+        SET auto_start_disabled_by_crash = FALSE,
+            last_crash_at = NULL,
+            last_crash_reason = '',
+            last_crash_error_id = ''
+        WHERE online = TRUE
+          AND (
+            auto_start_disabled_by_crash = TRUE
+            OR last_crash_at IS NOT NULL
+            OR COALESCE(last_crash_reason, '') <> ''
+            OR COALESCE(last_crash_error_id, '') <> ''
+          )
+        "#,
+    )
+    .execute(pool)
+    .await
+    {
+        warn!(error = %e, "Failed reconciling active crash state for online judges");
+    }
+}
+
+/// Normalizes serialized active crash fields so online judges never expose stale crash alerts.
+pub fn sanitize_crash_fields_for_online(
+    online: bool,
+    disabled_by_crash: bool,
+    last_crash_at: Option<chrono::DateTime<Utc>>,
+    last_crash_reason: String,
+    last_crash_error_id: String,
+) -> (bool, Option<chrono::DateTime<Utc>>, String, String) {
+    if online {
+        (false, None, String::new(), String::new())
+    } else {
+        (
+            disabled_by_crash,
+            last_crash_at,
+            last_crash_reason,
+            last_crash_error_id,
+        )
+    }
+}
+
 /// Resolves the effective Podman container name, falling back to `judge_name` when blank.
 pub fn resolve_effective_container_name(container_name: &str, judge_name: &str) -> String {
     let trimmed = container_name.trim();
@@ -897,7 +942,9 @@ pub async fn execute_judge_start_and_verify(
                     r#"
                     UPDATE judge_judge
                     SET auto_start_disabled_by_crash = FALSE,
-                        last_crash_reason = ''
+                        last_crash_at = NULL,
+                        last_crash_reason = '',
+                        last_crash_error_id = ''
                     WHERE id = $1
                     "#,
                 )
@@ -1018,6 +1065,8 @@ pub fn crash_outcome_into_response(outcome: JudgeStartOutcome) -> Response {
 }
 
 async fn run_watchdog_tick(pool: &PgPool, cfg: WatchdogConfig) {
+    reconcile_online_judge_crash_states(pool).await;
+
     let rows = match sqlx::query(
         r#"
         SELECT id, name, COALESCE(container_name, '') AS container_name, online
@@ -1103,6 +1152,7 @@ pub fn spawn_judge_watchdog(pool: PgPool) {
         "Spawning Judge Auto-Start Watchdog background task"
     );
     tokio::spawn(async move {
+        reconcile_online_judge_crash_states(&pool).await;
         tokio::time::sleep(Duration::from_secs(cfg.boot_grace_secs)).await;
         let mut interval = tokio::time::interval(Duration::from_secs(cfg.poll_interval_secs));
         loop {
@@ -1261,5 +1311,33 @@ mod tests {
             resolve_container_name_with_inventory("", "cb-watch-abc123", &inventory);
         assert!(!found4);
         assert_eq!(target4, "cb-watch-abc123");
+    }
+
+    #[test]
+    fn sanitize_crash_fields_clears_stale_alert_state_when_online() {
+        let now = Some(Utc::now());
+        let (dis, ts, reason, err_id) = sanitize_crash_fields_for_online(
+            true,
+            true,
+            now,
+            "Container not found".to_string(),
+            "ERR-20261207-A7C119".to_string(),
+        );
+        assert!(!dis);
+        assert!(ts.is_none());
+        assert!(reason.is_empty());
+        assert!(err_id.is_empty());
+
+        let (dis_off, ts_off, reason_off, err_off) = sanitize_crash_fields_for_online(
+            false,
+            true,
+            now,
+            "Container not found".to_string(),
+            "ERR-20261207-A7C119".to_string(),
+        );
+        assert!(dis_off);
+        assert_eq!(ts_off, now);
+        assert_eq!(reason_off, "Container not found");
+        assert_eq!(err_off, "ERR-20261207-A7C119");
     }
 }

@@ -85,11 +85,15 @@ pub async fn emit_judge_status_snapshot(
         let languages: serde_json::Value = j.get("languages");
         let auto_start: bool = j.get("auto_start");
         let container_name: String = j.get("container_name");
-        let auto_start_disabled_by_crash: bool = j.get("auto_start_disabled_by_crash");
+        let (auto_start_disabled_by_crash, last_crash_at, last_crash_reason, last_crash_error_id) =
+            crate::api::judge_watchdog::sanitize_crash_fields_for_online(
+                online,
+                j.get::<bool, _>("auto_start_disabled_by_crash"),
+                j.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_crash_at"),
+                j.get::<String, _>("last_crash_reason"),
+                j.get::<String, _>("last_crash_error_id"),
+            );
         let last_auto_start_at: Option<chrono::DateTime<chrono::Utc>> = j.get("last_auto_start_at");
-        let last_crash_at: Option<chrono::DateTime<chrono::Utc>> = j.get("last_crash_at");
-        let last_crash_reason: String = j.get("last_crash_reason");
-        let last_crash_error_id: String = j.get("last_crash_error_id");
 
         if changed_judge == Some(name.as_str()) {
             matched_telemetry = Some((

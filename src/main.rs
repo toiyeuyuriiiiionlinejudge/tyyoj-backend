@@ -293,9 +293,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         *count += 1;
                         let _ = sqlx::query(
                             r#"
-                            INSERT INTO judge_judge (name, auth_key, auth_key_prefix, is_blocked, online, start_time, load)
-                            VALUES ($1, '', 'env', FALSE, TRUE, NOW(), 0.0)
-                            ON CONFLICT (name) DO UPDATE SET online = TRUE, start_time = NOW(), load = 0.0
+                            INSERT INTO judge_judge (
+                                name, auth_key, auth_key_prefix, is_blocked, online, start_time, load,
+                                auto_start_disabled_by_crash, last_crash_at, last_crash_reason, last_crash_error_id
+                            )
+                            VALUES ($1, '', 'env', FALSE, TRUE, NOW(), 0.0, FALSE, NULL, '', '')
+                            ON CONFLICT (name) DO UPDATE SET
+                                online = TRUE,
+                                start_time = NOW(),
+                                load = 0.0,
+                                auto_start_disabled_by_crash = FALSE,
+                                last_crash_at = NULL,
+                                last_crash_reason = '',
+                                last_crash_error_id = ''
                             "#,
                         )
                         .bind(jname)
