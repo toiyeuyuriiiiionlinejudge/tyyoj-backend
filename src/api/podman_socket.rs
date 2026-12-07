@@ -684,6 +684,31 @@ pub async fn inspect_container(cli_bin: &str, cname: &str) -> PodmanOpResult<Opt
     }
 }
 
+/// Container summary entry returned by Podman container listing.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct PodmanContainerSummary {
+    pub name: String,
+    pub state: String,
+    pub status: String,
+    pub image: String,
+    #[serde(skip_serializing)]
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// Returns true if the Podman container entry belongs to a TYYOJ judge runtime.
+pub fn is_judge_container_summary(c: &PodmanContainerSummary) -> bool {
+    let lname = c.name.to_ascii_lowercase();
+    let limage = c.image.to_ascii_lowercase();
+    lname.starts_with("tyyoj-judge")
+        || limage.contains("tyyoj-judge")
+        || c.labels
+            .get("com.docker.compose.service")
+            .is_some_and(|s| s.to_ascii_lowercase().contains("judge"))
+        || c.labels
+            .get("tyyoj.role")
+            .is_some_and(|s| s.eq_ignore_ascii_case("judge"))
+}
+
 /// Lists container names cleanly via socket or CLI.
 pub async fn list_running_container_names(cli_bin: &str) -> Vec<String> {
     if let Some(sock) = resolve_podman_socket_path()
@@ -725,6 +750,211 @@ pub async fn list_running_container_names(cli_bin: &str) -> Vec<String> {
     })
     .await
     .unwrap_or_default()
+}
+
+fn extract_json_str(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(|val| val.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+fn parse_container_summary_item(item: &Value) -> Option<PodmanContainerSummary> {
+    let raw_name = item
+        .get("Names")
+        .and_then(|v| {
+            if let Some(arr) = v.as_array() {
+                arr.first().and_then(|n| n.as_str())
+            } else {
+                v.as_str()
+            }
+        })
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('/');
+    if raw_name.is_empty() {
+        return None;
+    }
+
+    let state = match item.get("State") {
+        Some(Value::String(s)) => s.trim().to_ascii_lowercase(),
+        Some(Value::Object(map)) => map
+            .get("Status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("unknown")
+            .trim()
+            .to_ascii_lowercase(),
+        _ => "unknown".to_string(),
+    };
+    let status = extract_json_str(item, "Status");
+    let image = extract_json_str(item, "Image");
+
+    let mut labels = std::collections::BTreeMap::new();
+    if let Some(obj) = item.get("Labels").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(vs) = v.as_str() {
+                labels.insert(k.clone(), vs.to_string());
+            }
+        }
+    }
+
+    Some(PodmanContainerSummary {
+        name: raw_name.to_string(),
+        state,
+        status,
+        image,
+        labels,
+    })
+}
+
+/// Lists all Podman containers (running + stopped/exited) via Unix socket or CLI fallback.
+pub async fn list_all_containers(cli_bin: &str) -> PodmanOpResult<Vec<PodmanContainerSummary>> {
+    if let Some(sock) = resolve_podman_socket_path() {
+        let resp = socket_http_request(
+            &sock,
+            "GET",
+            "/containers/json?all=true",
+            None,
+            "list_all_containers",
+            SOCKET_OP_TIMEOUT,
+        )
+        .await?;
+        if resp.status < 400 {
+            let items: Vec<Value> = serde_json::from_slice(&resp.body).map_err(|e| {
+                Box::new(PodmanOpError {
+                    status: StatusCode::BAD_GATEWAY,
+                    step: "list_all_containers".to_string(),
+                    exit_code: Some(i64::from(resp.status)),
+                    stderr: e.to_string(),
+                    stdout: String::new(),
+                    admin_detail: format!("Malformed JSON in Podman /containers/json?all=true response: {}", e),
+                    user_summary: "Phản hồi danh sách container Podman không hợp lệ.".to_string(),
+                    hint: "Check Podman socket health.".to_string(),
+                })
+            })?;
+            let mut list: Vec<PodmanContainerSummary> = items
+                .iter()
+                .filter_map(parse_container_summary_item)
+                .collect();
+            list.sort_by(|a, b| a.name.cmp(&b.name));
+            return Ok(list);
+        }
+        return Err(Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: "list_all_containers".to_string(),
+            exit_code: Some(i64::from(resp.status)),
+            stderr: extract_podman_error_message(&resp.body),
+            stdout: String::new(),
+            admin_detail: format!(
+                "Podman /containers/json?all=true returned HTTP {}",
+                resp.status
+            ),
+            user_summary: "Không thể liệt kê container Podman.".to_string(),
+            hint: "Check Podman socket permissions.".to_string(),
+        }));
+    }
+
+    let bin = cli_bin.to_string();
+    let out = tokio::task::spawn_blocking(move || Command::new(&bin).args(["ps", "-a", "--format", "json"]).output())
+        .await
+        .map_err(|e| {
+            Box::new(PodmanOpError {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                step: "list_all_containers".to_string(),
+                exit_code: None,
+                stderr: e.to_string(),
+                stdout: String::new(),
+                admin_detail: format!("Failed joining podman ps blocking task: {}", e),
+                user_summary: "Lỗi thực thi lệnh kiểm tra container Podman.".to_string(),
+                hint: "Retry request.".to_string(),
+            })
+        })?
+        .map_err(|e| {
+            Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: "list_all_containers".to_string(),
+                exit_code: None,
+                stderr: e.to_string(),
+                stdout: String::new(),
+                admin_detail: format!("Failed launching podman ps -a: {}", e),
+                user_summary: "Không tìm thấy Podman CLI.".to_string(),
+                hint: "Install Podman or configure PODMAN_SOCKET_PATH.".to_string(),
+            })
+        })?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: "list_all_containers".to_string(),
+            exit_code: out.status.code().map(i64::from),
+            stderr: stderr.clone(),
+            stdout: String::new(),
+            admin_detail: format!("podman ps -a failed: {}", stderr),
+            user_summary: "Không thể liệt kê container Podman.".to_string(),
+            hint: "Check rootless Podman runtime status.".to_string(),
+        }));
+    }
+
+    let items: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let mut list: Vec<PodmanContainerSummary> = items
+        .iter()
+        .filter_map(parse_container_summary_item)
+        .collect();
+    list.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(list)
+}
+
+/// Fetches the `TYYOJ_JUDGE_NAME` environment variable configured on an existing container, if readable.
+pub async fn inspect_container_judge_env(cli_bin: &str, cname: &str) -> Option<String> {
+    let raw_env: Vec<String> = if let Some(sock) = resolve_podman_socket_path() {
+        let path = format!("/containers/{}/json", percent_encode_component(cname));
+        let resp = socket_http_request(&sock, "GET", &path, None, "inspect_env", SOCKET_OP_TIMEOUT)
+            .await
+            .ok()?;
+        if resp.status >= 400 {
+            return None;
+        }
+        let body: Value = serde_json::from_slice(&resp.body).ok()?;
+        body.get("Config")
+            .and_then(|c| c.get("Env"))
+            .and_then(|e| e.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        let bin = cli_bin.to_string();
+        let name_owned = cname.to_string();
+        let out = tokio::task::spawn_blocking(move || {
+            Command::new(&bin)
+                .args(["inspect", &name_owned, "--format", "{{range .Config.Env}}{{println .}}{{end}}"])
+                .output()
+        })
+        .await
+        .ok()?
+        .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    for entry in raw_env {
+        if let Some(val) = entry.strip_prefix("TYYOJ_JUDGE_NAME=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Fetches tail container logs via Unix socket API (multiplexed frame aware) or CLI fallback.

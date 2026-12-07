@@ -80,3 +80,14 @@ Cargo.lock.bak
 TODO.md
 *.todo.md
 GITHUB_AUDIT_REPORT.md
+
+# Local AI SQLite brain, session ledgers & secrets (never committed)
+.ai_memory/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+AI_REQUIREMENTS.md.*
+.env.*
+!.env.example
+!.env.production.example

@@ -2,8 +2,10 @@
 //! container crash diagnostics collector, and automatic circuit breaker.
 
 use super::podman_socket::{
-    fetch_container_logs, inspect_container, restart_existing_container,
-    start_existing_container, verify_podman_runtime_available, InspectedContainer, PodmanOpError,
+    fetch_container_logs, inspect_container, inspect_container_judge_env,
+    is_judge_container_summary, list_all_containers, restart_existing_container,
+    start_existing_container, verify_podman_runtime_available, InspectedContainer,
+    PodmanContainerSummary, PodmanOpError,
 };
 use super::podman_util::podman_bin;
 use crate::error::{
@@ -126,6 +128,106 @@ pub fn resolve_effective_container_name(container_name: &str, judge_name: &str) 
     } else {
         judge_name.trim().to_string()
     }
+}
+
+/// Builds ordered candidate container names when `container_name` override is blank.
+pub fn candidate_container_names_for_blank_override(judge_name: &str) -> Vec<String> {
+    let trimmed = judge_name.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut cands = Vec::with_capacity(3);
+    cands.push(trimmed.to_string());
+    if !trimmed.starts_with("tyyoj-judge-") {
+        let prefixed = format!("tyyoj-judge-{}", trimmed);
+        if !cands.contains(&prefixed) {
+            cands.push(prefixed);
+        }
+    }
+    if let Some((stem, suffix)) = trimmed.rsplit_once('-')
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+        && stem.to_ascii_lowercase().starts_with("tyyoj-judge-")
+    {
+        let stripped = stem.to_string();
+        if !cands.contains(&stripped) {
+            cands.push(stripped);
+        }
+    }
+    cands
+}
+
+/// Resolves the target Podman container using discovered inventory while never overriding an explicit `container_name`.
+pub fn resolve_container_name_with_inventory(
+    configured_container_name: &str,
+    judge_name: &str,
+    inventory: &[PodmanContainerSummary],
+) -> (String, Vec<String>, bool) {
+    let available_judges: Vec<String> = inventory
+        .iter()
+        .filter(|c| is_judge_container_summary(c))
+        .map(|c| c.name.clone())
+        .collect();
+
+    let explicit = configured_container_name.trim();
+    if !explicit.is_empty() {
+        let exists = inventory.iter().any(|c| c.name == explicit);
+        return (explicit.to_string(), available_judges, exists);
+    }
+
+    let j = judge_name.trim();
+    for cand in candidate_container_names_for_blank_override(j) {
+        if inventory.iter().any(|c| c.name == cand) {
+            return (cand, available_judges, true);
+        }
+    }
+
+    if let Some(labeled) = inventory.iter().find(|c| {
+        is_judge_container_summary(c)
+            && c.labels
+                .get("tyyoj.judge_name")
+                .is_some_and(|v| v.trim() == j)
+    }) {
+        return (labeled.name.clone(), available_judges, true);
+    }
+
+    (j.to_string(), available_judges, false)
+}
+
+/// Async smart resolution that queries Podman containers (and `TYYOJ_JUDGE_NAME` env on blank override).
+pub async fn resolve_container_target_smart(
+    cli_bin: &str,
+    configured_container_name: &str,
+    judge_name: &str,
+) -> (String, Vec<String>) {
+    let inventory = tokio::time::timeout(
+        CONTAINER_INSPECT_TIMEOUT,
+        list_all_containers(cli_bin),
+    )
+    .await
+    .ok()
+    .and_then(|res| res.ok())
+    .unwrap_or_default();
+
+    let (resolved, available_judges, matched) =
+        resolve_container_name_with_inventory(configured_container_name, judge_name, &inventory);
+
+    if !matched && configured_container_name.trim().is_empty() && !available_judges.is_empty() {
+        let j = judge_name.trim();
+        for cname in &available_judges {
+            if let Ok(Some(env_jname)) = tokio::time::timeout(
+                CONTAINER_INSPECT_TIMEOUT,
+                inspect_container_judge_env(cli_bin, cname),
+            )
+            .await
+                && env_jname == j
+            {
+                return (cname.clone(), available_judges);
+            }
+        }
+    }
+
+    (resolved, available_judges)
 }
 
 /// Classifies an inspected container state as a crash if no longer running or exited abnormally.
@@ -353,7 +455,8 @@ struct CrashContext {
     exit_code: Option<i64>,
     inspected: Option<InspectedContainer>,
     logs_tail: Vec<String>,
-    hint: &'static str,
+    hint: String,
+    available_containers: Vec<String>,
     actor: StartTriggerActor,
 }
 
@@ -421,6 +524,7 @@ async fn trigger_crash_circuit_breaker(pool: &PgPool, ctx: CrashContext) -> Judg
         "podman_http_status": ctx.podman_http_status,
         "container_state": container_state_json,
         "container_logs_tail": redacted_logs,
+        "available_judge_containers": ctx.available_containers,
         "auto_start": false,
         "auto_start_disabled_by_crash": true,
     });
@@ -432,7 +536,7 @@ async fn trigger_crash_circuit_breaker(pool: &PgPool, ctx: CrashContext) -> Judg
             .or_else(|| ctx.inspected.as_ref().and_then(|i| i.exit_code)),
         stderr: stderr_joined,
         stdout: None,
-        hint: Some(ctx.hint.to_string()),
+        hint: Some(ctx.hint),
         request_id: None,
         extra: Some(extra),
     };
@@ -534,8 +638,6 @@ pub async fn execute_judge_start_and_verify(
     actor: StartTriggerActor,
     cfg: WatchdogConfig,
 ) -> JudgeStartOutcome {
-    let target_container =
-        resolve_effective_container_name(configured_container_name, judge_name);
     let cli_bin = podman_bin();
 
     let _ = sqlx::query("UPDATE judge_judge SET last_auto_start_at = NOW() WHERE id = $1")
@@ -550,24 +652,37 @@ pub async fn execute_judge_start_and_verify(
             CrashContext {
                 judge_id,
                 judge_name: judge_name.to_string(),
-                target_container,
+                target_container: resolve_effective_container_name(configured_container_name, judge_name),
                 reason: podman_err_reason("Podman socket/runtime unreachable", &err),
                 step: "connect_podman_runtime",
                 podman_http_status: err.exit_code,
                 exit_code: err.exit_code,
                 inspected: None,
                 logs_tail: Vec::new(),
-                hint: "Ensure podman.socket is running on host and mounted into backend.",
+                hint: "Ensure podman.socket is running on host and mounted into backend.".to_string(),
+                available_containers: Vec::new(),
                 actor,
             },
         )
         .await;
     }
 
+    let (target_container, available_containers) =
+        resolve_container_target_smart(&cli_bin, configured_container_name, judge_name).await;
+
     // 2. Inspect target container
     let initial_insp = match inspect_container(&cli_bin, &target_container).await {
         Ok(Some(insp)) => insp,
         Ok(None) => {
+            let hint = if available_containers.is_empty() {
+                "Verify container_name matches an existing Podman judge container.".to_string()
+            } else {
+                format!(
+                    "Container '{}' not found. Available judge containers: {}. Select the matching container in Admin -> Judges.",
+                    target_container,
+                    available_containers.join(", ")
+                )
+            };
             return trigger_crash_circuit_breaker(
                 pool,
                 CrashContext {
@@ -580,7 +695,8 @@ pub async fn execute_judge_start_and_verify(
                     exit_code: Some(404),
                     inspected: None,
                     logs_tail: Vec::new(),
-                    hint: "Verify container_name matches an existing Podman judge container.",
+                    hint,
+                    available_containers,
                     actor,
                 },
             )
@@ -599,7 +715,8 @@ pub async fn execute_judge_start_and_verify(
                     exit_code: err.exit_code,
                     inspected: None,
                     logs_tail: Vec::new(),
-                    hint: "Check Podman socket permissions and daemon state.",
+                    hint: "Check Podman socket permissions and daemon state.".to_string(),
+                    available_containers,
                     actor,
                 },
             )
@@ -631,7 +748,8 @@ pub async fn execute_judge_start_and_verify(
                     exit_code: post.as_ref().and_then(|p| p.exit_code).or(err.exit_code),
                     inspected: post,
                     logs_tail: logs,
-                    hint: "Inspect container stderr logs and bridge environment configuration.",
+                    hint: "Inspect container stderr logs and bridge environment configuration.".to_string(),
+                    available_containers,
                     actor,
                 },
             )
@@ -659,7 +777,8 @@ pub async fn execute_judge_start_and_verify(
                     exit_code: post.as_ref().and_then(|p| p.exit_code).or(err.exit_code),
                     inspected: post,
                     logs_tail: logs,
-                    hint: "Inspect stalled judge container logs and TCP bridge connectivity.",
+                    hint: "Inspect stalled judge container logs and TCP bridge connectivity.".to_string(),
+                    available_containers,
                     actor,
                 },
             )
@@ -694,7 +813,8 @@ pub async fn execute_judge_start_and_verify(
                         exit_code: Some(404),
                         inspected: None,
                         logs_tail: Vec::new(),
-                        hint: "Check container retention policy or external cleanup.",
+                        hint: "Check container retention policy or external cleanup.".to_string(),
+                        available_containers,
                         actor,
                     },
                 )
@@ -721,7 +841,8 @@ pub async fn execute_judge_start_and_verify(
                             exit_code: insp.exit_code,
                             inspected: Some(insp),
                             logs_tail: logs,
-                            hint: "Review container logs tail, exit code, and memory/OOM limits.",
+                            hint: "Review container logs tail, exit code, and memory/OOM limits.".to_string(),
+                            available_containers,
                             actor,
                         },
                     )
@@ -763,7 +884,8 @@ pub async fn execute_judge_start_and_verify(
                         exit_code: st.exit_code,
                         inspected: Some(st.clone()),
                         logs_tail: logs,
-                        hint: "Judge crashed right after handshake; inspect stderr logs.",
+                        hint: "Judge crashed right after handshake; inspect stderr logs.".to_string(),
+                        available_containers,
                         actor,
                     },
                 )
@@ -839,7 +961,8 @@ pub async fn execute_judge_start_and_verify(
             exit_code,
             inspected: final_insp,
             logs_tail: logs,
-            hint: "Verify TYYOJ_BRIDGE_HOST/PORT/AUTH_KEY env vars match the judge record.",
+            hint: "Verify TYYOJ_BRIDGE_HOST/PORT/AUTH_KEY env vars match the judge record.".to_string(),
+            available_containers,
             actor,
         },
     )
@@ -1077,5 +1200,66 @@ mod tests {
         }
         let g3 = JudgeAttemptGuard::try_acquire(jid);
         assert!(g3.is_some());
+    }
+
+    #[test]
+    fn smart_container_resolution_handles_replicas_prefixes_and_explicit_overrides() {
+        let mut prod_labels = std::collections::BTreeMap::new();
+        prod_labels.insert(
+            "com.docker.compose.service".to_string(),
+            "tyyoj-judge".to_string(),
+        );
+        let inventory = vec![
+            PodmanContainerSummary {
+                name: "tyyoj-postgres-prod".to_string(),
+                state: "running".to_string(),
+                status: "Up 2 days".to_string(),
+                image: "docker.io/library/postgres:17-alpine".to_string(),
+                labels: Default::default(),
+            },
+            PodmanContainerSummary {
+                name: "tyyoj-judge-prod".to_string(),
+                state: "running".to_string(),
+                status: "Up 5 hours".to_string(),
+                image: "localhost/tyyoj-judge:latest".to_string(),
+                labels: prod_labels,
+            },
+            PodmanContainerSummary {
+                name: "tyyoj-judge-tyyoj-judge1".to_string(),
+                state: "exited".to_string(),
+                status: "Exited (0)".to_string(),
+                image: "localhost/tyyoj-judge:latest".to_string(),
+                labels: Default::default(),
+            },
+        ];
+
+        // Non-judge infra containers must be excluded from judge inventory
+        let (target1, avail1, found1) =
+            resolve_container_name_with_inventory("", "tyyoj-judge-prod-1", &inventory);
+        assert!(found1);
+        assert_eq!(target1, "tyyoj-judge-prod");
+        assert_eq!(avail1, vec!["tyyoj-judge-prod", "tyyoj-judge-tyyoj-judge1"]);
+
+        // Prefixed auto-provisioned judge container lookup
+        let (target2, _, found2) =
+            resolve_container_name_with_inventory("", "tyyoj-judge1", &inventory);
+        assert!(found2);
+        assert_eq!(target2, "tyyoj-judge-tyyoj-judge1");
+
+        // Explicit container_name is NEVER overridden even when nonexistent
+        let (target3, avail3, found3) = resolve_container_name_with_inventory(
+            "tyyoj-nonexistent-crash-test",
+            "tyyoj-judge-prod-1",
+            &inventory,
+        );
+        assert!(!found3);
+        assert_eq!(target3, "tyyoj-nonexistent-crash-test");
+        assert_eq!(avail3.len(), 2);
+
+        // Unrelated judge name with blank override falls back cleanly to itself without guessing
+        let (target4, _, found4) =
+            resolve_container_name_with_inventory("", "cb-watch-abc123", &inventory);
+        assert!(!found4);
+        assert_eq!(target4, "cb-watch-abc123");
     }
 }

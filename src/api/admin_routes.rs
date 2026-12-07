@@ -365,6 +365,7 @@ pub fn router(pool: PgPool) -> Router {
         .route("/blog-tags/{id}", delete(super::blog::delete_admin_blog_tag))
         // Judges & Languages
         .route("/judges", get(list_judges).post(create_admin_judge))
+        .route("/judges/containers", get(list_judge_containers))
         .route(
             "/judges/{id}",
             put(update_admin_judge)
@@ -1624,6 +1625,57 @@ fn judge_row_to_json(j: &sqlx::postgres::PgRow) -> serde_json::Value {
     })
 }
 
+async fn list_judge_containers(user: AuthUser) -> impl IntoResponse {
+    if !is_privileged_judge_operator(&user) {
+        return crate::error::forbidden(
+            "Owner or super_admin privileges required to list Podman judge containers.",
+        );
+    }
+
+    let cli_bin = super::podman_util::podman_bin();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        super::podman_socket::list_all_containers(&cli_bin),
+    )
+    .await
+    {
+        Ok(Ok(all_containers)) => {
+            let judges: Vec<_> = all_containers
+                .into_iter()
+                .filter(super::podman_socket::is_judge_container_summary)
+                .map(|c| {
+                    serde_json::json!({
+                        "name": c.name,
+                        "state": c.state,
+                        "status": c.status,
+                        "image": c.image,
+                    })
+                })
+                .collect();
+            Json(serde_json::json!({
+                "status": "success",
+                "reachable": true,
+                "data": judges,
+            }))
+            .into_response()
+        }
+        Ok(Err(err)) => Json(serde_json::json!({
+            "status": "success",
+            "reachable": false,
+            "error": err.user_summary,
+            "data": [],
+        }))
+        .into_response(),
+        Err(_) => Json(serde_json::json!({
+            "status": "success",
+            "reachable": false,
+            "error": "Timed out querying Podman container inventory.",
+            "data": [],
+        }))
+        .into_response(),
+    }
+}
+
 async fn list_judges(user: AuthUser, State(pool): State<PgPool>) -> impl IntoResponse {
     if !is_privileged_judge_operator(&user) {
         return crate::error::forbidden(
@@ -1648,13 +1700,46 @@ async fn list_judges(user: AuthUser, State(pool): State<PgPool>) -> impl IntoRes
             )
             .await
             .is_ok_and(|res| res.is_ok());
+            let inventory = if runtime_reachable {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    super::podman_socket::list_all_containers(&cli_bin),
+                )
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
 
+            let mut resolved_targets: Vec<String> = Vec::with_capacity(judges.len());
             let mut set = tokio::task::JoinSet::new();
             for (idx, row) in judges.iter().enumerate() {
                 let cname: String = row.get("container_name");
                 let jname: String = row.get("name");
-                let target =
-                    super::judge_watchdog::resolve_effective_container_name(&cname, &jname);
+                let (mut target, avail, matched) =
+                    super::judge_watchdog::resolve_container_name_with_inventory(
+                        &cname,
+                        &jname,
+                        &inventory,
+                    );
+                if !matched && cname.trim().is_empty() && !avail.is_empty() {
+                    let jtrim = jname.trim();
+                    for candidate in &avail {
+                        if let Ok(Some(env_jname)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            super::podman_socket::inspect_container_judge_env(&cli_bin, candidate),
+                        )
+                        .await
+                            && env_jname == jtrim
+                        {
+                            target = candidate.clone();
+                            break;
+                        }
+                    }
+                }
+                resolved_targets.push(target.clone());
                 set.spawn(async move {
                     let snap = super::judge_watchdog::inspect_judge_runtime_best_effort(
                         &target,
@@ -1676,8 +1761,14 @@ async fn list_judges(user: AuthUser, State(pool): State<PgPool>) -> impl IntoRes
                 .enumerate()
                 .map(|(idx, row)| {
                     let mut obj = judge_row_to_json(row);
-                    if let (Some(map), Some(snap)) = (obj.as_object_mut(), &snapshots[idx]) {
-                        map.insert("container_runtime".into(), serde_json::json!(snap));
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert(
+                            "effective_container_name".into(),
+                            serde_json::json!(resolved_targets[idx]),
+                        );
+                        if let Some(snap) = &snapshots[idx] {
+                            map.insert("container_runtime".into(), serde_json::json!(snap));
+                        }
                     }
                     obj
                 })
