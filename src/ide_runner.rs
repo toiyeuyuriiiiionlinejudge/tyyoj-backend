@@ -281,7 +281,7 @@ async fn resolve_ide_limits(
 ) -> Result<(u64, u64), Box<Response>> {
     if let Some(code) = problem_code.map(str::trim).filter(|c| !c.is_empty()) {
         let p_res = sqlx::query(
-            "SELECT id, time_limit::double precision AS time_limit, memory_limit, is_public, author_id, is_organization_private, organization_id::bigint AS organization_id FROM problems WHERE code = $1",
+            "SELECT id, time_limit::double precision AS time_limit, memory_limit, is_public, author_id, is_organization_private, organization_id::bigint AS organization_id, publish_date FROM problems WHERE code = $1",
         )
         .bind(code)
         .fetch_optional(pool)
@@ -294,6 +294,7 @@ async fn resolve_ide_limits(
                 let author_id: Option<i32> = p.get("author_id");
                 let is_org_private: bool = p.get("is_organization_private");
                 let org_id: Option<i64> = p.get("organization_id");
+                let publish_date: chrono::DateTime<chrono::Utc> = p.get("publish_date");
 
                 if crate::api::problem_meta::is_user_banned_from_problem(pool, prob_id, user.id)
                     .await
@@ -314,6 +315,7 @@ async fn resolve_ide_limits(
                     author_id,
                     is_org_private,
                     org_id,
+                    publish_date,
                     Some(user),
                 )
                 .await

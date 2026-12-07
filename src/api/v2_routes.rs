@@ -1653,8 +1653,10 @@ async fn fetch_problem_counts_summary(
             OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_authors pa2 WHERE pa2.problem_id = p.id AND pa2.user_id = $3))
             OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_curators pc2 WHERE pc2.problem_id = p.id AND pc2.user_id = $3))
             OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_testers pt2 WHERE pt2.problem_id = p.id AND pt2.user_id = $3))
-            OR ($3 > 0 AND p.is_organization_private = TRUE AND p.organization_id IS NOT NULL AND EXISTS(
-                SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3
+            OR ($3 > 0 AND p.is_organization_private = TRUE AND p.organization_id IS NOT NULL AND (
+                (p.publish_date <= NOW() AND EXISTS(SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3))
+                OR EXISTS(SELECT 1 FROM organization_admins oa WHERE oa.organization_id = p.organization_id::int AND oa.user_id = $3)
+                OR EXISTS(SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3 AND om.is_admin = TRUE)
             ))
         )
         "#,
@@ -1916,8 +1918,10 @@ async fn list_problems(
             OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_authors pa2 WHERE pa2.problem_id = p.id AND pa2.user_id = $3))
             OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_curators pc2 WHERE pc2.problem_id = p.id AND pc2.user_id = $3))
             OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_testers pt2 WHERE pt2.problem_id = p.id AND pt2.user_id = $3))
-            OR ($3 > 0 AND p.is_organization_private = TRUE AND p.organization_id IS NOT NULL AND EXISTS(
-                SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3
+            OR ($3 > 0 AND p.is_organization_private = TRUE AND p.organization_id IS NOT NULL AND (
+                (p.publish_date <= NOW() AND EXISTS(SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3))
+                OR EXISTS(SELECT 1 FROM organization_admins oa WHERE oa.organization_id = p.organization_id::int AND oa.user_id = $3)
+                OR EXISTS(SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3 AND om.is_admin = TRUE)
             ))
         )
         AND ($4::text IS NULL OR p.code ILIKE $4 ESCAPE '\' OR COALESCE(pt.name, p.name) ILIKE $4 ESCAPE '\')
@@ -2396,7 +2400,6 @@ async fn get_problem_inner(
             let is_org_private: bool = p.get("is_organization_private");
             let organization_id: Option<i64> = p.get("organization_id");
             let publish_date: chrono::DateTime<chrono::Utc> = p.get("publish_date");
-            let not_published_yet = publish_date > chrono::Utc::now();
 
             if let Some(ref ckey) = contest_key_opt {
                 let Some(u) = auth.0.as_ref() else {
@@ -2566,39 +2569,31 @@ async fn get_problem_inner(
                 .into_response();
             }
 
-            // Check object-level authorization for private / org-restricted / scheduled problems
-            if !is_public || is_org_private || not_published_yet {
-                let can_view_standalone = if !not_published_yet {
-                    can_user_view_problem(
-                        &pool,
-                        prob_id,
-                        is_public,
-                        author_id,
-                        is_org_private,
-                        organization_id,
-                        auth.0.as_ref(),
-                    )
-                    .await
-                } else {
-                    match auth.0.as_ref() {
-                        Some(u) => can_user_edit_problem(&pool, prob_id, author_id, u).await,
-                        None => false,
-                    }
-                };
-                if !can_view_standalone {
-                    if auth.0.is_none() {
-                        return crate::error::sanitized_error(
-                            StatusCode::UNAUTHORIZED,
-                            "Unauthenticated guest attempted access to restricted problem",
-                        )
-                        .into_response();
-                    }
+            // Check unified standalone object-level authorization (public/scheduled/org-private/private)
+            if !can_user_view_problem(
+                &pool,
+                prob_id,
+                is_public,
+                author_id,
+                is_org_private,
+                organization_id,
+                publish_date,
+                auth.0.as_ref(),
+            )
+            .await
+            {
+                if auth.0.is_none() {
                     return crate::error::sanitized_error(
-                        StatusCode::FORBIDDEN,
-                        "Unauthorized access to restricted problem",
+                        StatusCode::UNAUTHORIZED,
+                        "Unauthenticated guest attempted access to restricted problem",
                     )
                     .into_response();
                 }
+                return crate::error::sanitized_error(
+                    StatusCode::FORBIDDEN,
+                    "Unauthorized access to restricted problem",
+                )
+                .into_response();
             }
 
             let can_edit = match auth.0.as_ref() {
@@ -2661,20 +2656,17 @@ async fn get_my_last_submission(
     let org_id: Option<i64> = prob.get("organization_id");
     let publish_date: chrono::DateTime<chrono::Utc> = prob.get("publish_date");
 
-    let allowed = if publish_date <= chrono::Utc::now() {
-        can_user_view_problem(
-            &pool,
-            prob_id,
-            is_public,
-            author_id,
-            is_org_private,
-            org_id,
-            Some(&user),
-        )
-        .await
-    } else {
-        can_user_edit_problem(&pool, prob_id, author_id, &user).await
-    };
+    let allowed = can_user_view_problem(
+        &pool,
+        prob_id,
+        is_public,
+        author_id,
+        is_org_private,
+        org_id,
+        publish_date,
+        Some(&user),
+    )
+    .await;
     if !allowed {
         return crate::error::sanitized_error(
             StatusCode::FORBIDDEN,
@@ -2916,6 +2908,10 @@ async fn create_problem(
                 "code": saved.code,
                 "difficulty_rating": saved.difficulty_rating,
                 "difficulty_tier": saved.difficulty_tier,
+                "publish_date": saved.publish_date,
+                "visibility_status": saved.visibility_status,
+                "effective_public": saved.effective_public,
+                "publish_in_seconds": saved.publish_in_seconds,
             })),
         )
             .into_response(),
@@ -2963,6 +2959,10 @@ async fn update_problem(
                     "code": saved.code,
                     "difficulty_rating": saved.difficulty_rating,
                     "difficulty_tier": saved.difficulty_tier,
+                    "publish_date": saved.publish_date,
+                    "visibility_status": saved.visibility_status,
+                    "effective_public": saved.effective_public,
+                    "publish_in_seconds": saved.publish_in_seconds,
                 }))
                 .into_response(),
                 Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
@@ -3221,8 +3221,10 @@ async fn list_submissions(
               OR (
                   (
                       (p.is_public = TRUE AND p.is_organization_private = FALSE AND p.publish_date <= NOW())
-                      OR ($6 > 0 AND p.is_organization_private = TRUE AND p.organization_id IS NOT NULL AND EXISTS(
-                          SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $6
+                      OR ($6 > 0 AND p.is_organization_private = TRUE AND p.organization_id IS NOT NULL AND (
+                          (p.publish_date <= NOW() AND EXISTS(SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $6))
+                          OR EXISTS(SELECT 1 FROM organization_admins oa WHERE oa.organization_id = p.organization_id::int AND oa.user_id = $6)
+                          OR EXISTS(SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $6 AND om.is_admin = TRUE)
                       ))
                   )
                   AND (
@@ -3611,7 +3613,7 @@ async fn create_submission_inner(
     }
 
     let prob = sqlx::query(
-        "SELECT id, is_public, author_id, is_organization_private, organization_id::bigint AS organization_id, allowed_languages, points::double precision AS problem_points FROM problems WHERE code = $1",
+        "SELECT id, is_public, author_id, is_organization_private, organization_id::bigint AS organization_id, publish_date, allowed_languages, points::double precision AS problem_points FROM problems WHERE code = $1",
     )
     .bind(&payload.problem_code)
     .fetch_optional(&pool)
@@ -3626,6 +3628,7 @@ async fn create_submission_inner(
             let author_id: Option<i32> = p.get("author_id");
             let is_org_private: bool = p.get("is_organization_private");
             let organization_id: Option<i64> = p.get("organization_id");
+            let publish_date: chrono::DateTime<chrono::Utc> = p.get("publish_date");
             let allowed_languages: Vec<String> = p.get("allowed_languages");
 
             if is_user_banned_from_problem(&pool, pid, user.id).await {
@@ -3651,6 +3654,7 @@ async fn create_submission_inner(
                     author_id,
                     is_org_private,
                     organization_id,
+                    publish_date,
                     Some(&user),
                 )
                 .await
@@ -4430,17 +4434,17 @@ async fn get_submission_inner(
 
             let mut allowed = is_owner || is_global_sub_admin || is_prob_editor || is_contest_staff;
             if !allowed {
-                let standalone_ok = publish_date <= chrono::Utc::now()
-                    && can_user_view_problem(
-                        &pool,
-                        prob_id,
-                        is_public,
-                        author_id,
-                        is_org_private,
-                        org_id,
-                        viewer,
-                    )
-                    .await;
+                let standalone_ok = can_user_view_problem(
+                    &pool,
+                    prob_id,
+                    is_public,
+                    author_id,
+                    is_org_private,
+                    org_id,
+                    publish_date,
+                    viewer,
+                )
+                .await;
                 let contest_ok = if let Some(ref ckey) = contest_key {
                     super::contests::can_user_view_problem_in_contest(&pool, ckey, prob_id, viewer).await
                 } else {
@@ -4766,6 +4770,7 @@ async fn get_submission_inner(
                             author_id,
                             is_org_private,
                             org_id,
+                            publish_date,
                             Some(u),
                         )
                         .await;
@@ -5086,7 +5091,6 @@ async fn get_submission_source(
             let allowed = if is_privileged {
                 true
             } else if contest_end.map(|end_ts| chrono::Utc::now() < end_ts).unwrap_or(false)
-                || publish_date > chrono::Utc::now()
                 || is_user_banned_from_problem(&pool, problem_id, user.id).await
                 || !can_user_view_problem(
                     &pool,
@@ -5095,6 +5099,7 @@ async fn get_submission_source(
                     author_id,
                     is_org_private,
                     org_id,
+                    publish_date,
                     Some(&user),
                 )
                 .await
@@ -5449,8 +5454,10 @@ async fn list_comments(
                   OR EXISTS(SELECT 1 FROM problem_authors pa WHERE pa.problem_id = p.id AND pa.user_id = $3)
                   OR EXISTS(SELECT 1 FROM problem_curators pc WHERE pc.problem_id = p.id AND pc.user_id = $3)
                   OR EXISTS(SELECT 1 FROM problem_testers pt WHERE pt.problem_id = p.id AND pt.user_id = $3)
-                  OR (p.is_organization_private = TRUE AND p.organization_id IS NOT NULL AND EXISTS(
-                      SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3
+                  OR (p.is_organization_private = TRUE AND p.organization_id IS NOT NULL AND (
+                      (p.publish_date <= NOW() AND EXISTS(SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3))
+                      OR EXISTS(SELECT 1 FROM organization_admins oa WHERE oa.organization_id = p.organization_id::int AND oa.user_id = $3)
+                      OR EXISTS(SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3 AND om.is_admin = TRUE)
                   ))
               ))
           )
@@ -5505,7 +5512,7 @@ async fn create_comment(
     let mut problem_id: Option<i32> = None;
     if let Some(code) = payload.problem_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let prob = sqlx::query(
-            "SELECT id, is_public, author_id, is_organization_private, organization_id::bigint AS organization_id FROM problems WHERE code = $1",
+            "SELECT id, is_public, author_id, is_organization_private, organization_id::bigint AS organization_id, publish_date FROM problems WHERE code = $1",
         )
         .bind(code)
         .fetch_optional(&pool)
@@ -5517,6 +5524,7 @@ async fn create_comment(
                 let author_id: Option<i32> = p.get("author_id");
                 let is_org_private: bool = p.get("is_organization_private");
                 let organization_id: Option<i64> = p.get("organization_id");
+                let publish_date: chrono::DateTime<chrono::Utc> = p.get("publish_date");
                 if is_user_banned_from_problem(&pool, pid, user.id).await
                     || !can_user_view_problem(
                         &pool,
@@ -5525,6 +5533,7 @@ async fn create_comment(
                         author_id,
                         is_org_private,
                         organization_id,
+                        publish_date,
                         Some(&user),
                     )
                     .await

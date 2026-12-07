@@ -4,7 +4,7 @@
 use crate::error::deserialize_double_option;
 use crate::permissions::AuthUser;
 use axum::http::StatusCode;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use std::collections::HashSet;
@@ -39,7 +39,10 @@ pub struct FullProblemPayload {
     #[serde(default)]
     pub difficulty: Option<i16>,
     pub is_manually_managed: Option<bool>,
-    pub publish_date: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub publish_date: Option<Option<String>>,
+    #[serde(default)]
+    pub publish_timezone_offset_minutes: Option<i32>,
     pub is_organization_private: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub organization_id: Option<Option<i64>>,
@@ -93,6 +96,52 @@ pub fn normalize_db_difficulty_rating(raw: Option<i32>) -> Option<i32> {
     }
 }
 
+/// Effective problem visibility classification for admin UI & telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProblemVisibilityStatus {
+    Public,
+    Scheduled,
+    OrgPrivate,
+    Private,
+}
+
+/// Classifies standalone visibility from database flags and `publish_date` against `now`.
+pub fn compute_problem_visibility_status(
+    is_public: bool,
+    is_organization_private: bool,
+    publish_date: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> ProblemVisibilityStatus {
+    if is_organization_private {
+        ProblemVisibilityStatus::OrgPrivate
+    } else if !is_public {
+        ProblemVisibilityStatus::Private
+    } else if publish_date > now {
+        ProblemVisibilityStatus::Scheduled
+    } else {
+        ProblemVisibilityStatus::Public
+    }
+}
+
+/// Returns `(visibility_status, effective_public, publish_in_seconds)` for admin DTOs.
+pub fn visibility_summary(
+    is_public: bool,
+    is_organization_private: bool,
+    publish_date: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> (ProblemVisibilityStatus, bool, i64) {
+    let status =
+        compute_problem_visibility_status(is_public, is_organization_private, publish_date, now);
+    let effective_public = status == ProblemVisibilityStatus::Public;
+    let publish_in_seconds = if status == ProblemVisibilityStatus::Scheduled {
+        (publish_date - now).num_seconds().max(0)
+    } else {
+        0
+    };
+    (status, effective_public, publish_in_seconds)
+}
+
 /// Metadata returned after persisting a problem record.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProblemSaveResult {
@@ -100,6 +149,10 @@ pub struct ProblemSaveResult {
     pub code: String,
     pub difficulty_rating: Option<i32>,
     pub difficulty_tier: &'static str,
+    pub publish_date: DateTime<Utc>,
+    pub visibility_status: ProblemVisibilityStatus,
+    pub effective_public: bool,
+    pub publish_in_seconds: i64,
 }
 
 /// Resolves whether the payload specifies a rating update and what value to store.
@@ -171,23 +224,79 @@ pub fn validate_testcase_result_vis(val: &str) -> Result<String, &'static str> {
 }
 
 pub fn parse_publish_date(raw: &str) -> Result<DateTime<Utc>, &'static str> {
+    parse_publish_date_with_offset(raw, None)
+}
+
+/// Parses an RFC3339 / ISO-8601 timestamp with timezone offset to UTC.
+/// Naive timestamps require an explicit `tz_offset_minutes` so UTC+7 inputs are
+/// never silently interpreted as UTC future timestamps.
+pub fn parse_publish_date_with_offset(
+    raw: &str,
+    tz_offset_minutes: Option<i32>,
+) -> Result<DateTime<Utc>, &'static str> {
     let s = raw.trim();
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Ok(dt.with_timezone(&Utc));
     }
     for fmt in &[
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%dT%H:%M",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d %H:%M:%S%:z",
+        "%Y-%m-%d %H:%M:%S%z",
+        "%Y-%m-%dT%H:%M:%S%z",
+        "%Y-%m-%dT%H:%M:%S%:z",
+        "%Y-%m-%dT%H:%M%:z",
+        "%Y-%m-%dT%H:%M%z",
+        "%Y-%m-%d %H:%M%:z",
+        "%Y-%m-%d %H:%M%z",
     ] {
-        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
-            return Ok(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
+        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
+            return Ok(dt.with_timezone(&Utc));
         }
     }
-    if let Ok(nd) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-        let ndt = nd.and_hms_opt(0, 0, 0).unwrap();
-        return Ok(DateTime::<Utc>::from_naive_utc_and_offset(ndt, Utc));
+    if let Some(mins) = tz_offset_minutes {
+        if !(-840..=840).contains(&mins) {
+            return Err("Timezone offset minutes out of range (-840..=840).");
+        }
+        let offset = FixedOffset::east_opt(mins * 60).ok_or("Invalid timezone offset minutes.")?;
+        for fmt in &[
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%dT%H:%M",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d %H:%M",
+        ] {
+            if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+                return offset
+                    .from_local_datetime(&ndt)
+                    .single()
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .ok_or("Ambiguous local publish date.");
+            }
+        }
+        if let Ok(nd) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+            let ndt = nd.and_hms_opt(0, 0, 0).unwrap();
+            return offset
+                .from_local_datetime(&ndt)
+                .single()
+                .map(|dt| dt.with_timezone(&Utc))
+                .ok_or("Ambiguous local publish date.");
+        }
+    } else {
+        for fmt in &[
+            "%Y-%m-%dT%H:%M:%S",
+            "%Y-%m-%dT%H:%M",
+            "%Y-%m-%d %H:%M:%S",
+            "%Y-%m-%d %H:%M",
+        ] {
+            if NaiveDateTime::parse_from_str(s, fmt).is_ok() {
+                return Err(
+                    "Publish date must include an explicit timezone offset (e.g. Z or +07:00).",
+                );
+            }
+        }
+        if NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok() {
+            return Err(
+                "Publish date must include an explicit time and timezone offset (e.g. T00:00:00Z or +07:00).",
+            );
+        }
     }
     Err("Invalid publish date format.")
 }
@@ -224,10 +333,11 @@ pub fn validate_payload_fields(payload: &FullProblemPayload) -> Result<(), &'sta
     if let Some(ref tcrv) = payload.testcase_result_visibility {
         validate_testcase_result_vis(tcrv)?;
     }
-    if let Some(ref pd) = payload.publish_date
-        && !pd.trim().is_empty() {
-            parse_publish_date(pd)?;
-        }
+    if let Some(Some(ref pd)) = payload.publish_date
+        && !pd.trim().is_empty()
+    {
+        parse_publish_date_with_offset(pd, payload.publish_timezone_offset_minutes)?;
+    }
     Ok(())
 }
 
@@ -443,6 +553,7 @@ pub async fn is_user_banned_from_problem(pool: &PgPool, problem_id: i32, user_id
     .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn can_user_view_problem(
     pool: &PgPool,
     problem_id: i32,
@@ -450,9 +561,11 @@ pub async fn can_user_view_problem(
     author_id: Option<i32>,
     is_organization_private: bool,
     organization_id: Option<i64>,
+    publish_date: DateTime<Utc>,
     user_opt: Option<&AuthUser>,
 ) -> bool {
-    if is_public && !is_organization_private {
+    let now = Utc::now();
+    if is_public && !is_organization_private && publish_date <= now {
         return true;
     }
 
@@ -475,6 +588,7 @@ pub async fn can_user_view_problem(
     }
 
     let org_id_i32 = organization_id.and_then(|v| i32::try_from(v).ok());
+    let is_released = publish_date <= now;
 
     sqlx::query_scalar(
         r#"
@@ -482,8 +596,16 @@ pub async fn can_user_view_problem(
             EXISTS(SELECT 1 FROM problem_authors WHERE problem_id = $1 AND user_id = $2)
             OR EXISTS(SELECT 1 FROM problem_curators WHERE problem_id = $1 AND user_id = $2)
             OR EXISTS(SELECT 1 FROM problem_testers WHERE problem_id = $1 AND user_id = $2)
-            OR ($3 = TRUE AND $4::int IS NOT NULL AND EXISTS(
-                SELECT 1 FROM organization_members WHERE organization_id = $4::int AND user_id = $2
+            OR ($3 = TRUE AND $4::int IS NOT NULL AND (
+                ($5 = TRUE AND EXISTS(
+                    SELECT 1 FROM organization_members WHERE organization_id = $4::int AND user_id = $2
+                ))
+                OR EXISTS(
+                    SELECT 1 FROM organization_admins WHERE organization_id = $4::int AND user_id = $2
+                )
+                OR EXISTS(
+                    SELECT 1 FROM organization_members WHERE organization_id = $4::int AND user_id = $2 AND is_admin = TRUE
+                )
             ))
         )
         "#,
@@ -492,6 +614,7 @@ pub async fn can_user_view_problem(
     .bind(user.id)
     .bind(is_organization_private)
     .bind(org_id_i32)
+    .bind(is_released)
     .fetch_one(pool)
     .await
     .unwrap_or(false)
@@ -574,8 +697,15 @@ pub async fn create_full_problem(
     let points = payload.points.unwrap_or(100);
     let is_public = payload.is_public.unwrap_or(false);
     let is_manually_managed = payload.is_manually_managed.unwrap_or(false);
-    let publish_date = match payload.publish_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(pd) => parse_publish_date(pd).map_err(|m| (StatusCode::BAD_REQUEST, m))?,
+    let publish_date = match payload
+        .publish_date
+        .as_ref()
+        .and_then(|opt| opt.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(pd) => parse_publish_date_with_offset(pd, payload.publish_timezone_offset_minutes)
+            .map_err(|m| (StatusCode::BAD_REQUEST, m))?,
         None => Utc::now(),
     };
     let is_organization_private = payload.is_organization_private.unwrap_or(false);
@@ -637,7 +767,7 @@ pub async fn create_full_problem(
             $20, $21, $22, $23, $24,
             $25, $26, $27, $28
         )
-        RETURNING id, difficulty_rating
+        RETURNING id, difficulty_rating, is_public, is_organization_private, publish_date
         "#,
     )
     .bind(&code)
@@ -675,6 +805,11 @@ pub async fn create_full_problem(
         Ok(r) => {
             let prob_id: i32 = r.get("id");
             let saved_rating = normalize_db_difficulty_rating(r.get("difficulty_rating"));
+            let saved_public: bool = r.get("is_public");
+            let saved_org_priv: bool = r.get("is_organization_private");
+            let saved_pub_date: DateTime<Utc> = r.get("publish_date");
+            let (visibility_status, effective_public, publish_in_seconds) =
+                visibility_summary(saved_public, saved_org_priv, saved_pub_date, Utc::now());
             sync_problem_relations(
                 pool,
                 prob_id,
@@ -691,6 +826,10 @@ pub async fn create_full_problem(
                 code,
                 difficulty_rating: saved_rating,
                 difficulty_tier: difficulty_tier_opt(saved_rating),
+                publish_date: saved_pub_date,
+                visibility_status,
+                effective_public,
+                publish_in_seconds,
             })
         }
         Err(e) => {
@@ -714,9 +853,34 @@ pub async fn update_full_problem(
     let difficulty_set = difficulty_action.is_some();
     let difficulty_val = difficulty_action.flatten();
 
-    let publish_date = match payload.publish_date.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(pd) => Some(parse_publish_date(pd).map_err(|m| (StatusCode::BAD_REQUEST, m))?),
-        None => None,
+    let existing = sqlx::query("SELECT is_public FROM problems WHERE code = $1")
+        .bind(code)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "Failed to query existing problem state");
+            (StatusCode::INTERNAL_SERVER_ERROR, "Internal database error.")
+        })?;
+    let Some(existing_row) = existing else {
+        return Err((StatusCode::NOT_FOUND, "The requested resource could not be found."));
+    };
+    let prev_is_public: bool = existing_row.get("is_public");
+
+    let publish_date = match payload.publish_date.as_ref() {
+        Some(Some(pd)) if !pd.trim().is_empty() => Some(
+            parse_publish_date_with_offset(pd, payload.publish_timezone_offset_minutes)
+                .map_err(|m| (StatusCode::BAD_REQUEST, m))?,
+        ),
+        // Explicit `null` or empty string clears scheduled publish delays and publishes immediately.
+        Some(None) | Some(Some(_)) => Some(Utc::now()),
+        // Omitted `publish_date`: transitioning `false -> true` defaults safely to NOW().
+        None => {
+            if !prev_is_public && payload.is_public == Some(true) {
+                Some(Utc::now())
+            } else {
+                None
+            }
+        }
     };
 
     let org_set = payload.organization_id.is_some();
@@ -802,7 +966,7 @@ pub async fn update_full_problem(
             problem_tags = COALESCE($28, problem_tags),
             allowed_languages = COALESCE($29, allowed_languages)
         WHERE code = $1
-        RETURNING id, difficulty_rating
+        RETURNING id, difficulty_rating, is_public, is_organization_private, publish_date
         "#,
     )
     .bind(code)
@@ -841,6 +1005,11 @@ pub async fn update_full_problem(
         Ok(Some(r)) => {
             let prob_id: i32 = r.get("id");
             let saved_rating = normalize_db_difficulty_rating(r.get("difficulty_rating"));
+            let saved_public: bool = r.get("is_public");
+            let saved_org_priv: bool = r.get("is_organization_private");
+            let saved_pub_date: DateTime<Utc> = r.get("publish_date");
+            let (visibility_status, effective_public, publish_in_seconds) =
+                visibility_summary(saved_public, saved_org_priv, saved_pub_date, Utc::now());
             sync_problem_relations(
                 pool,
                 prob_id,
@@ -860,6 +1029,10 @@ pub async fn update_full_problem(
                 code: code.to_string(),
                 difficulty_rating: saved_rating,
                 difficulty_tier: difficulty_tier_opt(saved_rating),
+                publish_date: saved_pub_date,
+                visibility_status,
+                effective_public,
+                publish_in_seconds,
             })
         }
         Ok(None) => Err((StatusCode::NOT_FOUND, "The requested resource could not be found.")),
@@ -944,5 +1117,59 @@ mod tests {
         };
         assert_eq!(resolve_payload_difficulty_rating(&both), Ok(Some(Some(2100))));
         assert!(validate_payload_fields(&both).is_ok());
+    }
+
+    #[test]
+    fn parse_publish_date_converts_offsets_and_rejects_ambiguous_naive() {
+        let plus7 = parse_publish_date("2026-12-07T21:53:00+07:00").expect("valid +07:00 RFC3339");
+        let utc_eq = parse_publish_date("2026-12-07T14:53:00Z").expect("valid UTC RFC3339");
+        assert_eq!(plus7, utc_eq);
+
+        let no_colon = parse_publish_date("2026-12-07T21:53:00+0700").expect("valid +0700 ISO");
+        assert_eq!(no_colon, utc_eq);
+
+        // Must never silently interpret a naive local timestamp as UTC+0.
+        assert!(parse_publish_date("2026-12-07T21:53:00").is_err());
+        assert!(parse_publish_date("2026-12-07 21:53").is_err());
+        assert!(parse_publish_date("2026-12-07").is_err());
+
+        // Explicit offset parameter allows deterministic conversion of naive timestamps.
+        let with_vn_offset = parse_publish_date_with_offset("2026-12-07T21:53:00", Some(420))
+            .expect("naive with explicit +420m offset");
+        assert_eq!(with_vn_offset, utc_eq);
+    }
+
+    #[test]
+    fn compute_problem_visibility_status_classifies_all_states() {
+        let now = parse_publish_date("2026-12-07T15:00:00Z").unwrap();
+        let past = parse_publish_date("2026-12-07T14:59:00Z").unwrap();
+        let future = parse_publish_date("2026-12-07T22:43:00Z").unwrap();
+
+        assert_eq!(
+            compute_problem_visibility_status(false, false, past, now),
+            ProblemVisibilityStatus::Private
+        );
+        assert_eq!(
+            compute_problem_visibility_status(true, true, past, now),
+            ProblemVisibilityStatus::OrgPrivate
+        );
+        assert_eq!(
+            compute_problem_visibility_status(true, false, future, now),
+            ProblemVisibilityStatus::Scheduled
+        );
+        assert_eq!(
+            compute_problem_visibility_status(true, false, past, now),
+            ProblemVisibilityStatus::Public
+        );
+    }
+
+    #[test]
+    fn full_problem_payload_distinguishes_omitted_vs_null_publish_date() {
+        let omitted: FullProblemPayload = serde_json::from_str(r#"{"is_public":true}"#).unwrap();
+        assert_eq!(omitted.publish_date, None);
+
+        let cleared: FullProblemPayload =
+            serde_json::from_str(r#"{"is_public":true,"publish_date":null}"#).unwrap();
+        assert_eq!(cleared.publish_date, Some(None));
     }
 }

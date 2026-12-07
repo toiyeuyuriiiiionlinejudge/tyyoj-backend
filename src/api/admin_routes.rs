@@ -542,6 +542,16 @@ async fn get_admin_stats(
 // -------------------------------------------------------------
 fn map_admin_problem_row(p: &sqlx::postgres::PgRow) -> serde_json::Value {
     let difficulty_rating = super::problem_meta::normalize_db_difficulty_rating(p.get("difficulty_rating"));
+    let is_public: bool = p.get("is_public");
+    let is_organization_private: bool = p.get("is_organization_private");
+    let publish_date: chrono::DateTime<chrono::Utc> = p.get("publish_date");
+    let (visibility_status, effective_public, publish_in_seconds) =
+        super::problem_meta::visibility_summary(
+            is_public,
+            is_organization_private,
+            publish_date,
+            chrono::Utc::now(),
+        );
     serde_json::json!({
         "id": p.get::<i32, _>("id"),
         "code": p.get::<String, _>("code"),
@@ -550,12 +560,15 @@ fn map_admin_problem_row(p: &sqlx::postgres::PgRow) -> serde_json::Value {
         "time_limit": p.get::<f64, _>("time_limit"),
         "memory_limit": p.get::<i32, _>("memory_limit"),
         "points": p.get::<i32, _>("points"),
-        "is_public": p.get::<bool, _>("is_public"),
+        "is_public": is_public,
+        "visibility_status": visibility_status,
+        "effective_public": effective_public,
+        "publish_in_seconds": publish_in_seconds,
         "difficulty_rating": difficulty_rating,
         "difficulty_tier": tyyoj_shared::difficulty::difficulty_tier_opt(difficulty_rating),
         "is_manually_managed": p.get::<bool, _>("is_manually_managed"),
-        "publish_date": p.get::<chrono::DateTime<chrono::Utc>, _>("publish_date"),
-        "is_organization_private": p.get::<bool, _>("is_organization_private"),
+        "publish_date": publish_date,
+        "is_organization_private": is_organization_private,
         "organization_id": p.get::<Option<i64>, _>("organization_id"),
         "submission_source_visibility": p.get::<String, _>("submission_source_visibility"),
         "testcase_visibility": p.get::<String, _>("testcase_visibility"),
@@ -750,6 +763,10 @@ async fn create_admin_problem(
                     "code": saved.code,
                     "difficulty_rating": saved.difficulty_rating,
                     "difficulty_tier": saved.difficulty_tier,
+                    "publish_date": saved.publish_date,
+                    "visibility_status": saved.visibility_status,
+                    "effective_public": saved.effective_public,
+                    "publish_in_seconds": saved.publish_in_seconds,
                     "roles": roles
                 })),
             )
@@ -811,6 +828,10 @@ async fn update_admin_problem(
                 "code": saved.code,
                 "difficulty_rating": saved.difficulty_rating,
                 "difficulty_tier": saved.difficulty_tier,
+                "publish_date": saved.publish_date,
+                "visibility_status": saved.visibility_status,
+                "effective_public": saved.effective_public,
+                "publish_in_seconds": saved.publish_in_seconds,
                 "roles": roles
             }))
             .into_response()
@@ -879,6 +900,10 @@ async fn update_admin_problem_by_body(
             "code": saved.code,
             "difficulty_rating": saved.difficulty_rating,
             "difficulty_tier": saved.difficulty_tier,
+            "publish_date": saved.publish_date,
+            "visibility_status": saved.visibility_status,
+            "effective_public": saved.effective_public,
+            "publish_in_seconds": saved.publish_in_seconds,
         }))
         .into_response(),
         Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
