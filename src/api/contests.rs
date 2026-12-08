@@ -6390,6 +6390,315 @@ pub async fn rejudge_contest(
     }
 }
 
+/// Resolves standard vs file-based `input_file` / `output_file` labels for PDF export.
+pub(crate) fn resolve_export_io_files(
+    io_method: &str,
+    io_input_file: &str,
+    io_output_file: &str,
+) -> (String, String) {
+    let is_file = io_method.trim().eq_ignore_ascii_case("file");
+    let input_file = if is_file && !io_input_file.trim().is_empty() {
+        io_input_file.trim().to_string()
+    } else {
+        "stdin".to_string()
+    };
+    let output_file = if is_file && !io_output_file.trim().is_empty() {
+        io_output_file.trim().to_string()
+    } else {
+        "stdout".to_string()
+    };
+    (input_file, output_file)
+}
+
+/// Evaluates whether a caller may export full contest problem statements.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn can_export_contest_statements(
+    can_view_contest: bool,
+    is_privileged_organizer: bool,
+    needs_access_code_unlock: bool,
+    is_registered: bool,
+    is_public: bool,
+    personal_started: bool,
+    has_started: bool,
+    has_ended: bool,
+) -> bool {
+    if !can_view_contest {
+        return false;
+    }
+    if is_privileged_organizer {
+        return true;
+    }
+    if needs_access_code_unlock {
+        return false;
+    }
+    (has_started || personal_started) && (is_registered || has_ended || is_public)
+}
+
+/// `GET /api/v2/contest/{key}/export-statements`: Exports ordered contest metadata & statements
+/// (without editorials) in one authorized packet for Olympiad/LaTeX-style A4 vector PDF export.
+pub async fn export_contest_statements(
+    OptionalAuthUser(auth_user): OptionalAuthUser,
+    State(pool): State<PgPool>,
+    headers: HeaderMap,
+    Query(params): Query<ListContestsQuery>,
+    Path(key): Path<String>,
+) -> impl IntoResponse {
+    let lang = resolve_lang(
+        params.lang.as_deref(),
+        &OptionalAuthUser(auth_user.clone()),
+        &headers,
+    );
+
+    let row = sqlx::query(
+        r#"
+        SELECT c.id, c.key,
+               COALESCE(ct.name, c.name) AS localized_name,
+               COALESCE(ct.description, c.description) AS localized_description,
+               COALESCE(ct.rules, '') AS localized_rules,
+               c.start_time, c.end_time,
+               c.format, c.format_name, c.is_rated, c.run_pretests_only, c.enable_pretests,
+               c.is_public, c.is_private, c.is_private_users, c.is_organization_private,
+               c.organization_id::bigint AS organization_id, c.access_code,
+               o.name AS org_name
+        FROM contests c
+        LEFT JOIN judge_contesttranslation ct ON ct.contest_id = c.id AND ct.lang = $2
+        LEFT JOIN organizations o ON o.id = c.organization_id
+        WHERE c.key = $1 AND c.deleted_at IS NULL
+        "#,
+    )
+    .bind(&key)
+    .bind(&lang)
+    .fetch_optional(&pool)
+    .await;
+
+    let c = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return not_found("Contest not found"),
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let cid: i32 = c.get("id");
+    let is_public: bool = c.get("is_public");
+    let is_private: bool = c.get("is_private");
+    let is_private_users: bool = c.get("is_private_users");
+    let is_organization_private: bool = c.get("is_organization_private");
+    let org_id: Option<i64> = c.get("organization_id");
+    let access_code: String = c.get("access_code");
+
+    let can_view = can_user_view_contest(
+        &pool,
+        cid,
+        is_public,
+        is_private,
+        is_private_users,
+        is_organization_private,
+        org_id,
+        &access_code,
+        auth_user.as_ref(),
+        false,
+    )
+    .await;
+
+    let can_edit = match auth_user.as_ref() {
+        Some(u) => can_user_edit_contest(&pool, cid, org_id, u).await,
+        None => false,
+    };
+    let is_tester = match auth_user.as_ref() {
+        Some(u) => sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM contest_testers WHERE contest_id = $1 AND user_id = $2)",
+        )
+        .bind(cid as i64)
+        .bind(u.id as i64)
+        .fetch_one(&pool)
+        .await
+        .unwrap_or(false),
+        None => false,
+    };
+    let is_privileged_organizer = auth_user
+        .as_ref()
+        .is_some_and(|u| can_edit || is_tester || is_contest_site_admin(u));
+
+    let my_reg = match auth_user.as_ref() {
+        Some(u) => sqlx::query(
+            "SELECT participation_start_time FROM contest_registrations WHERE contest_id = $1 AND user_id = $2",
+        )
+        .bind(cid)
+        .bind(u.id)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten(),
+        None => None,
+    };
+    let is_registered = auth_user.is_some() && my_reg.is_some();
+    let needs_access_code_unlock =
+        !access_code.is_empty() && !can_edit && !is_tester && !is_registered;
+
+    let start_time: DateTime<Utc> = c.get("start_time");
+    let end_time: DateTime<Utc> = c.get("end_time");
+    let now = Utc::now();
+    let personal_started = my_reg
+        .as_ref()
+        .and_then(|r| r.get::<Option<DateTime<Utc>>, _>("participation_start_time"))
+        .is_some_and(|ps| now >= ps);
+
+    if !can_export_contest_statements(
+        can_view,
+        is_privileged_organizer,
+        needs_access_code_unlock,
+        is_registered,
+        is_public,
+        personal_started,
+        now >= start_time,
+        now >= end_time,
+    ) {
+        return forbidden("Contest statements are not available for export yet.");
+    }
+
+    let p_rows = sqlx::query(
+        r#"
+        SELECT cp.problem_id, cp.letter, cp.label, cp.order_index, cp.points, cp.partial,
+               p.code, p.name AS base_name, p.description AS base_description,
+               p.time_limit, p.memory_limit, p.pdf_url, p.testcase_visibility,
+               p.allow_full_markdown
+        FROM contest_problems cp
+        JOIN problems p ON cp.problem_id = p.id
+        WHERE cp.contest_id = $1
+        ORDER BY cp.order_index ASC, cp.problem_id ASC
+        "#,
+    )
+    .bind(cid)
+    .fetch_all(&pool)
+    .await;
+
+    let p_rows = match p_rows {
+        Ok(rows) => rows,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+
+    let mut problems_out = Vec::with_capacity(p_rows.len());
+    for (idx, p) in p_rows.into_iter().enumerate() {
+        let pid: i32 = p.get("problem_id");
+        let code: String = p.get("code");
+        let p_label: String = p.get("label");
+        let p_letter: String = p.get("letter");
+        let eff_label = if !p_label.trim().is_empty() {
+            p_label
+        } else if !p_letter.trim().is_empty() {
+            p_letter
+        } else {
+            format!("{}", idx + 1)
+        };
+
+        let trans_rows = sqlx::query(
+            r#"
+            SELECT lang, name, description, input_format, output_format, constraints, notes
+            FROM judge_problemtranslation
+            WHERE problem_id = $1
+            "#,
+        )
+        .bind(pid)
+        .fetch_all(&pool)
+        .await
+        .unwrap_or_default();
+
+        let mut active_trans: Option<&sqlx::postgres::PgRow> = None;
+        let mut fallback_trans: Option<&sqlx::postgres::PgRow> = None;
+        for tr in &trans_rows {
+            if tr.get::<String, _>("lang") == lang {
+                active_trans = Some(tr);
+                break;
+            }
+            if fallback_trans.is_none() {
+                fallback_trans = Some(tr);
+            }
+        }
+        let chosen = active_trans.or(fallback_trans);
+
+        let name: String = chosen
+            .map(|r| r.get::<String, _>("name"))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| p.get("base_name"));
+        let statement: String = chosen
+            .map(|r| r.get::<String, _>("description"))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| p.get("base_description"));
+        let input_format: String = chosen
+            .map(|r| r.get::<String, _>("input_format"))
+            .unwrap_or_default();
+        let output_format: String = chosen
+            .map(|r| r.get::<String, _>("output_format"))
+            .unwrap_or_default();
+        let constraints: String = chosen
+            .map(|r| r.get::<String, _>("constraints"))
+            .unwrap_or_default();
+        let notes: String = chosen
+            .map(|r| r.get::<String, _>("notes"))
+            .unwrap_or_default();
+
+        let (io_method, io_input_file, io_output_file) =
+            super::v2_routes::fetch_problem_io_info(&pool, pid).await;
+        let (input_file, output_file) =
+            resolve_export_io_files(&io_method, &io_input_file, &io_output_file);
+        let tc_vis: String = p.get("testcase_visibility");
+        let samples = super::v2_routes::load_problem_samples(&pool, pid, &code, &tc_vis).await;
+
+        problems_out.push(serde_json::json!({
+            "label": eff_label,
+            "order_index": p.get::<i32, _>("order_index"),
+            "code": code,
+            "name": name,
+            "points": p.get::<f64, _>("points"),
+            "partial_points": p.get::<bool, _>("partial"),
+            "time_limit": p.get::<f64, _>("time_limit"),
+            "memory_limit": p.get::<i32, _>("memory_limit"),
+            "io_method": io_method,
+            "input_file": input_file,
+            "output_file": output_file,
+            "statement": statement,
+            "description": statement,
+            "input_format": input_format,
+            "output_format": output_format,
+            "constraints": constraints,
+            "notes": notes,
+            "samples": samples,
+            "pdf_url": p.get::<String, _>("pdf_url"),
+            "allow_full_markdown": p.get::<bool, _>("allow_full_markdown"),
+        }));
+    }
+
+    let duration_minutes = ((end_time - start_time).num_seconds().max(0) / 60).max(1);
+    let site_name = super::admin_routes::current_site_name();
+    let org_name: Option<String> = c.get("org_name");
+    let format_raw: String = c.get("format");
+    let format_name_raw: String = c.get("format_name");
+    let format_display = if !format_name_raw.trim().is_empty() && format_name_raw != "default" {
+        format_name_raw
+    } else {
+        format_raw
+    };
+
+    Json(serde_json::json!({
+        "status": "success",
+        "contest": {
+            "key": c.get::<String, _>("key"),
+            "name": c.get::<String, _>("localized_name"),
+            "description": c.get::<String, _>("localized_description"),
+            "start_time": start_time,
+            "end_time": end_time,
+            "duration_minutes": duration_minutes,
+            "format_name": format_display,
+            "organization_name": org_name,
+            "site_name": site_name,
+            "rules_markdown": c.get::<String, _>("localized_rules"),
+            "is_rated": c.get::<bool, _>("is_rated"),
+            "run_pretests_only": c.get::<bool, _>("run_pretests_only") || c.get::<bool, _>("enable_pretests"),
+        },
+        "problems": problems_out,
+    }))
+    .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6432,5 +6741,32 @@ mod tests {
 
         let done_empty = build_system_test_status_json("c1", "completed", None, None, 0, 0, 3);
         assert_eq!(done_empty["progress_percent"], 100);
+    }
+
+    #[test]
+    fn export_statements_authorization_and_io_file_resolution() {
+        assert_eq!(
+            resolve_export_io_files("file", "OVUONG.INP", "OVUONG.OUT"),
+            ("OVUONG.INP".to_string(), "OVUONG.OUT".to_string())
+        );
+        assert_eq!(
+            resolve_export_io_files("standard", "IGNORED.INP", "IGNORED.OUT"),
+            ("stdin".to_string(), "stdout".to_string())
+        );
+        assert_eq!(
+            resolve_export_io_files("file", "", ""),
+            ("stdin".to_string(), "stdout".to_string())
+        );
+
+        // Private / inaccessible contest is always denied.
+        assert!(!can_export_contest_statements(false, true, false, true, true, true, true, false));
+        // Organizer can export ahead of start_time.
+        assert!(can_export_contest_statements(true, true, false, false, false, false, false, false));
+        // Regular user / guest cannot export before start_time or while locked behind access code.
+        assert!(!can_export_contest_statements(true, false, false, true, true, false, false, false));
+        assert!(!can_export_contest_statements(true, false, true, false, true, true, true, false));
+        // Registered user or live public contest can export once started.
+        assert!(can_export_contest_statements(true, false, false, true, false, false, true, false));
+        assert!(can_export_contest_statements(true, false, false, false, true, false, true, false));
     }
 }

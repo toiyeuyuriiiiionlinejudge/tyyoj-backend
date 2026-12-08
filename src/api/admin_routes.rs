@@ -49,6 +49,21 @@ static SITE_CONFIG: LazyLock<Mutex<SiteConfig>> = LazyLock::new(|| {
     })
 });
 
+/// Returns the configured platform display name (`SITE_CONFIG.site_name`).
+pub fn current_site_name() -> String {
+    SITE_CONFIG
+        .lock()
+        .map(|cfg| {
+            let trimmed = cfg.site_name.trim();
+            if trimmed.is_empty() {
+                "Toi Yêu Yuri Online Judge".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .unwrap_or_else(|_| "Toi Yêu Yuri Online Judge".to_string())
+}
+
 /// Resolves the dynamic system `BASE_URL` stored in `misc_config('base_url')`,
 /// falling back to `BASE_URL` / `TYYOJ_PUBLIC_URL` env or `http://localhost:7729`.
 pub async fn get_dynamic_base_url(pool: &PgPool) -> (String, String) {

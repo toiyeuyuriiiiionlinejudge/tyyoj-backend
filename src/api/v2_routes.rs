@@ -296,7 +296,7 @@ async fn fetch_user_last_submission(
     })
 }
 
-async fn fetch_problem_io_info(pool: &PgPool, problem_id: i32) -> (String, String, String) {
+pub(super) async fn fetch_problem_io_info(pool: &PgPool, problem_id: i32) -> (String, String, String) {
     let row = sqlx::query(
         "SELECT io_method, io_input_file, io_output_file FROM problem_data WHERE problem_id = $1",
     )
@@ -375,7 +375,7 @@ pub struct ProblemSampleDto {
     pub output: String,
 }
 
-async fn load_problem_samples(
+pub(super) async fn load_problem_samples(
     pool: &PgPool,
     problem_id: i32,
     problem_code: &str,
@@ -767,6 +767,14 @@ pub fn router(pool: PgPool) -> Router {
         .route(
             "/contest/{key}/statistics",
             get(super::contests::get_contest_statistics),
+        )
+        .route(
+            "/contest/{key}/export-statements",
+            get(super::contests::export_contest_statements),
+        )
+        .route(
+            "/contests/{key}/export-statements",
+            get(super::contests::export_contest_statements),
         )
         .route(
             "/contest/{key}/submissions",
