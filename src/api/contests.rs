@@ -2043,6 +2043,134 @@ pub async fn get_contest(
         .await
         .unwrap_or_default();
 
+        let problem_ids: Vec<i32> = p_rows.iter().map(|p| p.get::<i32, _>("problem_id")).collect();
+
+        #[derive(Clone, Default)]
+        struct ContestProblemUserProgress {
+            my_best_score: f64,
+            my_attempts: i64,
+            has_pretest_ac: bool,
+            has_full_ac: bool,
+            user_best_score: f64,
+            user_has_attempted: bool,
+            user_best_submission_id: Option<String>,
+        }
+
+        let mut progress_by_pid: std::collections::HashMap<i32, ContestProblemUserProgress> =
+            std::collections::HashMap::new();
+        if let Some(ref u) = auth_user
+            && !problem_ids.is_empty()
+        {
+            let srows = sqlx::query(
+                r#"
+                WITH base_subs AS (
+                    SELECT
+                        s.id,
+                        s.problem_id,
+                        s.public_id,
+                        s.verdict,
+                        s.points,
+                        s.max_points,
+                        COALESCE(s.grading_phase, 'full') AS grading_phase,
+                        s.submitted_at,
+                        CASE
+                            WHEN NOT cp.partial THEN
+                                CASE WHEN s.verdict = 'AC' THEN cp.points ELSE 0.0 END
+                            WHEN p.points > 0 AND ABS(cp.points - p.points::double precision) > 1e-9 THEN
+                                LEAST(GREATEST((s.points / p.points::double precision) * cp.points, 0.0), cp.points)
+                            WHEN p.points <= 0 AND s.max_points > 0 AND ABS(cp.points - s.max_points) > 1e-9 THEN
+                                LEAST(GREATEST((s.points / s.max_points) * cp.points, 0.0), cp.points)
+                            WHEN cp.points > 0.0 THEN
+                                LEAST(GREATEST(s.points, 0.0), cp.points)
+                            ELSE
+                                GREATEST(s.points, 0.0)
+                        END AS scaled_pts
+                    FROM submissions s
+                    JOIN contest_problems cp ON cp.contest_id = $1 AND cp.problem_id = s.problem_id
+                    JOIN problems p ON p.id = s.problem_id
+                    WHERE s.contest_id = $1
+                      AND s.user_id = $2
+                      AND s.problem_id = ANY($3)
+                ),
+                agg_all AS (
+                    SELECT
+                        problem_id,
+                        COUNT(*)::bigint AS cnt,
+                        COALESCE(MAX(points), 0.0)::double precision AS max_pts,
+                        BOOL_OR(verdict = 'AC' AND grading_phase = 'pretest') AS has_pretest_ac,
+                        BOOL_OR(verdict = 'AC' AND grading_phase = 'full') AS has_full_ac
+                    FROM base_subs
+                    GROUP BY problem_id
+                ),
+                full_best AS (
+                    SELECT DISTINCT ON (problem_id)
+                        problem_id,
+                        scaled_pts AS user_best_score,
+                        public_id AS user_best_submission_id
+                    FROM base_subs
+                    WHERE grading_phase = 'full'
+                      AND verdict NOT IN ('QU', 'P', 'D')
+                    ORDER BY
+                        problem_id,
+                        scaled_pts DESC,
+                        (CASE WHEN verdict = 'AC' THEN 1 ELSE 0 END) DESC,
+                        submitted_at DESC,
+                        id DESC
+                )
+                SELECT
+                    aa.problem_id,
+                    aa.cnt,
+                    aa.max_pts,
+                    COALESCE(aa.has_pretest_ac, FALSE) AS has_pretest_ac,
+                    COALESCE(aa.has_full_ac, FALSE) AS has_full_ac,
+                    COALESCE(fb.user_best_score, 0.0)::double precision AS user_best_score,
+                    (fb.user_best_submission_id IS NOT NULL) AS user_has_attempted,
+                    fb.user_best_submission_id
+                FROM agg_all aa
+                LEFT JOIN full_best fb ON fb.problem_id = aa.problem_id
+                "#,
+            )
+            .bind(cid)
+            .bind(u.id)
+            .bind(&problem_ids)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
+
+            for sr in srows {
+                let pid: i32 = sr.get("problem_id");
+                progress_by_pid.insert(
+                    pid,
+                    ContestProblemUserProgress {
+                        my_best_score: sr.get("max_pts"),
+                        my_attempts: sr.get("cnt"),
+                        has_pretest_ac: sr.get("has_pretest_ac"),
+                        has_full_ac: sr.get("has_full_ac"),
+                        user_best_score: sr.get("user_best_score"),
+                        user_has_attempted: sr.get("user_has_attempted"),
+                        user_best_submission_id: sr.get("user_best_submission_id"),
+                    },
+                );
+            }
+        }
+
+        let mut authors_by_pid: std::collections::HashMap<i32, Vec<String>> =
+            std::collections::HashMap::new();
+        if !(hide_problem_authors && !can_edit) && !problem_ids.is_empty() {
+            let arows = sqlx::query(
+                "SELECT pa.problem_id, u.username FROM problem_authors pa JOIN users u ON u.id = pa.user_id WHERE pa.problem_id = ANY($1) ORDER BY pa.problem_id ASC, u.username ASC",
+            )
+            .bind(&problem_ids)
+            .fetch_all(&pool)
+            .await
+            .unwrap_or_default();
+            for ar in arows {
+                let pid: i32 = ar.get("problem_id");
+                let uname: String = ar.get("username");
+                authors_by_pid.entry(pid).or_default().push(uname);
+            }
+        }
+
         for (idx, p) in p_rows.into_iter().enumerate() {
             let pid: i32 = p.get("problem_id");
             let p_label: String = p.get("label");
@@ -2054,36 +2182,36 @@ pub async fn get_contest(
             } else {
                 format!("{}", idx + 1)
             };
+            let cp_points: f64 = p.get("points");
 
-            let (my_best_score, my_attempts, is_solved, is_pretest_passed) = if let Some(ref u) = auth_user {
-                let srow = sqlx::query(
-                    r#"
-                    SELECT COALESCE(MAX(points), 0.0) AS max_pts,
-                           COUNT(*) AS cnt,
-                           BOOL_OR(verdict = 'AC' AND COALESCE(grading_phase, 'full') = 'full') AS has_ac,
-                           BOOL_OR(verdict = 'AC' AND COALESCE(grading_phase, 'full') = 'pretest') AS has_pretest_ac
-                    FROM submissions
-                    WHERE contest_id = $1 AND problem_id = $2 AND user_id = $3
-                    "#,
-                )
-                .bind(cid)
-                .bind(pid)
-                .bind(u.id)
-                .fetch_one(&pool)
-                .await
-                .ok();
-                if let Some(sr) = srow {
+            let (
+                my_best_score,
+                my_attempts,
+                is_solved,
+                is_pretest_passed,
+                user_best_score,
+                user_is_solved,
+                user_has_attempted,
+                user_best_submission_id,
+            ) = if is_authenticated {
+                if let Some(prog) = progress_by_pid.get(&pid) {
+                    let clean_best = clean_contest_progress_score(prog.user_best_score);
+                    let solved = is_contest_problem_solved(prog.has_full_ac, clean_best, cp_points);
                     (
-                        sr.get::<f64, _>("max_pts"),
-                        sr.get::<i64, _>("cnt"),
-                        sr.get::<Option<bool>, _>("has_ac").unwrap_or(false),
-                        sr.get::<Option<bool>, _>("has_pretest_ac").unwrap_or(false),
+                        prog.my_best_score,
+                        prog.my_attempts,
+                        solved,
+                        prog.has_pretest_ac,
+                        Some(clean_best),
+                        solved,
+                        prog.user_has_attempted,
+                        prog.user_best_submission_id.clone(),
                     )
                 } else {
-                    (0.0, 0, false, false)
+                    (0.0, 0, false, false, Some(0.0), false, false, None)
                 }
             } else {
-                (0.0, 0, false, false)
+                (0.0, 0, false, false, None, false, false, None)
             };
 
             let p_tags: Vec<String> = if hide_problem_tags && !can_edit {
@@ -2094,13 +2222,7 @@ pub async fn get_contest(
             let p_authors: Vec<String> = if hide_problem_authors && !can_edit {
                 vec![]
             } else {
-                sqlx::query_scalar::<_, String>(
-                    "SELECT u.username FROM problem_authors pa JOIN users u ON u.id = pa.user_id WHERE pa.problem_id = $1 ORDER BY u.username ASC",
-                )
-                .bind(pid)
-                .fetch_all(&pool)
-                .await
-                .unwrap_or_default()
+                authors_by_pid.remove(&pid).unwrap_or_default()
             };
 
             let difficulty_rating =
@@ -2112,7 +2234,7 @@ pub async fn get_contest(
                 "letter": eff_label,
                 "label": eff_label,
                 "order_index": p.get::<i32, _>("order_index"),
-                "points": p.get::<f64, _>("points"),
+                "points": cp_points,
                 "partial": p.get::<bool, _>("partial"),
                 "is_pretested": p.get::<bool, _>("is_pretested"),
                 "max_submissions": p.get::<Option<i32>, _>("max_submissions"),
@@ -2126,6 +2248,10 @@ pub async fn get_contest(
                 "my_attempts": my_attempts,
                 "is_solved": is_solved,
                 "is_pretest_passed": is_pretest_passed,
+                "user_best_score": user_best_score,
+                "user_is_solved": user_is_solved,
+                "user_has_attempted": user_has_attempted,
+                "user_best_submission_id": user_best_submission_id,
             }));
         }
     }
@@ -6859,6 +6985,15 @@ pub async fn export_contest_statements(
     .into_response()
 }
 
+fn clean_contest_progress_score(score: f64) -> f64 {
+    let rounded = (score * 1_000_000.0).round() / 1_000_000.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+fn is_contest_problem_solved(has_full_ac: bool, best_score: f64, max_points: f64) -> bool {
+    has_full_ac || (max_points > 0.0 && best_score + 1e-9 >= max_points)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6928,5 +7063,16 @@ mod tests {
         // Registered user or live public contest can export once started.
         assert!(can_export_contest_statements(true, false, false, true, false, false, true, false));
         assert!(can_export_contest_statements(true, false, false, false, true, false, true, false));
+    }
+
+    #[test]
+    fn contest_problem_progress_score_and_solved_logic() {
+        assert_eq!(clean_contest_progress_score(-0.0), 0.0);
+        assert_eq!(clean_contest_progress_score(3.500000001), 3.5);
+        assert!(!is_contest_problem_solved(false, 0.0, 0.0));
+        assert!(is_contest_problem_solved(true, 0.0, 0.0));
+        assert!(!is_contest_problem_solved(false, 3.5, 7.0));
+        assert!(is_contest_problem_solved(false, 7.0, 7.0));
+        assert!(is_contest_problem_solved(true, 3.5, 7.0));
     }
 }

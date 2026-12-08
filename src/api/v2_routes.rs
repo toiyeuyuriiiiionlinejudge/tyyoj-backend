@@ -35,6 +35,8 @@ pub struct PaginationQuery {
     pub search: Option<String>,
     pub order_by: Option<String>,
     pub sort: Option<String>,
+    pub order: Option<String>,
+    pub progress_status: Option<String>,
     pub min_rating: Option<i32>,
     pub max_rating: Option<i32>,
     pub unrated: Option<bool>,
@@ -104,23 +106,44 @@ pub enum ProblemSortOrder {
     PointsDesc,
     RatingAsc,
     RatingDesc,
+    ProgressAsc,
+    ProgressDesc,
 }
 
 impl ProblemSortOrder {
-    /// Parses a problem list `order_by` query parameter into a canonical sort variant.
+    /// Parses a problem list `sort` / `order_by` query parameter into a canonical sort variant.
+    #[cfg(test)]
     pub fn parse(s: Option<&str>) -> Result<Self, &'static str> {
-        match s.map(|v| v.trim()).filter(|v| !v.is_empty()) {
-            None | Some("code_asc") | Some("code") => Ok(ProblemSortOrder::CodeAsc),
+        Self::parse_with_order(s, None)
+    }
+
+    /// Parses problem list `sort` / `order_by` together with optional `order` (`asc` | `desc`).
+    pub fn parse_with_order(s: Option<&str>, order: Option<&str>) -> Result<Self, &'static str> {
+        let dir_desc = match order.map(str::trim).filter(|v| !v.is_empty()).map(str::to_ascii_lowercase).as_deref() {
+            None => None,
+            Some("asc") => Some(false),
+            Some("desc") => Some(true),
+            _ => return Err("Invalid order parameter. Allowed values: asc, desc"),
+        };
+
+        match s.map(str::trim).filter(|v| !v.is_empty()).map(str::to_ascii_lowercase).as_deref() {
+            None => Ok(ProblemSortOrder::CodeAsc),
+            Some("code") => Ok(if dir_desc == Some(true) { ProblemSortOrder::CodeDesc } else { ProblemSortOrder::CodeAsc }),
+            Some("code_asc") => Ok(ProblemSortOrder::CodeAsc),
             Some("code_desc") => Ok(ProblemSortOrder::CodeDesc),
-            Some("name_asc") | Some("name") => Ok(ProblemSortOrder::NameAsc),
+            Some("name") => Ok(if dir_desc == Some(true) { ProblemSortOrder::NameDesc } else { ProblemSortOrder::NameAsc }),
+            Some("name_asc") => Ok(ProblemSortOrder::NameAsc),
             Some("name_desc") => Ok(ProblemSortOrder::NameDesc),
-            Some("points_asc") | Some("points") => Ok(ProblemSortOrder::PointsAsc),
+            Some("points") => Ok(if dir_desc == Some(true) { ProblemSortOrder::PointsDesc } else { ProblemSortOrder::PointsAsc }),
+            Some("points_asc") => Ok(ProblemSortOrder::PointsAsc),
             Some("points_desc") => Ok(ProblemSortOrder::PointsDesc),
-            Some("rating_asc") | Some("rating") | Some("difficulty_asc") | Some("difficulty") => {
-                Ok(ProblemSortOrder::RatingAsc)
-            }
+            Some("rating") | Some("difficulty") => Ok(if dir_desc == Some(true) { ProblemSortOrder::RatingDesc } else { ProblemSortOrder::RatingAsc }),
+            Some("rating_asc") | Some("difficulty_asc") => Ok(ProblemSortOrder::RatingAsc),
             Some("rating_desc") | Some("difficulty_desc") => Ok(ProblemSortOrder::RatingDesc),
-            _ => Err("Invalid sort parameter. Allowed values: code_asc, code_desc, name_asc, name_desc, points_asc, points_desc, rating_asc, rating_desc"),
+            Some("progress") => Ok(if dir_desc == Some(false) { ProblemSortOrder::ProgressAsc } else { ProblemSortOrder::ProgressDesc }),
+            Some("progress_asc") => Ok(ProblemSortOrder::ProgressAsc),
+            Some("progress_desc") => Ok(ProblemSortOrder::ProgressDesc),
+            _ => Err("Invalid sort parameter. Allowed values: code_asc, code_desc, name_asc, name_desc, points_asc, points_desc, rating_asc, rating_desc, progress_asc, progress_desc"),
         }
     }
 
@@ -135,6 +158,40 @@ impl ProblemSortOrder {
             ProblemSortOrder::PointsDesc => "points_desc",
             ProblemSortOrder::RatingAsc => "rating_asc",
             ProblemSortOrder::RatingDesc => "rating_desc",
+            ProblemSortOrder::ProgressAsc => "progress_asc",
+            ProblemSortOrder::ProgressDesc => "progress_desc",
+        }
+    }
+}
+
+/// Filter pill selector for authenticated users' problem solving progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProblemProgressFilter {
+    All,
+    Untried,
+    Partial,
+    Solved,
+}
+
+impl ProblemProgressFilter {
+    /// Parses `progress_status` query parameter (`all` | `untried` | `partial` | `solved`).
+    pub fn parse(raw: Option<&str>) -> Result<Self, &'static str> {
+        match raw.map(str::trim).filter(|v| !v.is_empty()).map(str::to_ascii_lowercase).as_deref() {
+            None | Some("all") => Ok(Self::All),
+            Some("untried") => Ok(Self::Untried),
+            Some("partial") | Some("in_progress") => Ok(Self::Partial),
+            Some("solved") => Ok(Self::Solved),
+            _ => Err("Invalid progress_status parameter. Allowed values: all, untried, partial, solved"),
+        }
+    }
+
+    /// Canonical filter identifier used in SQL queries and cache keys.
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Untried => "untried",
+            Self::Partial => "partial",
+            Self::Solved => "solved",
         }
     }
 }
@@ -1591,8 +1648,23 @@ async fn get_judge_status(
     }
 }
 
-fn map_problem_list_row(p: &sqlx::postgres::PgRow) -> serde_json::Value {
+fn round_clean_score(score: f64) -> f64 {
+    let rounded = (score * 1_000_000.0).round() / 1_000_000.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
+}
+
+fn map_problem_list_row(p: &sqlx::postgres::PgRow, include_progress: bool) -> serde_json::Value {
     let difficulty_rating = normalize_db_difficulty_rating(p.get("difficulty_rating"));
+    let (user_best_score, user_is_solved, user_has_attempted, user_best_submission_id) =
+        if include_progress {
+            let raw_score: f64 = p.get("user_best_score");
+            let solved: bool = p.get("user_is_solved");
+            let attempted: bool = p.get("user_has_attempted");
+            let best_sub: Option<String> = p.get("user_best_submission_id");
+            (Some(round_clean_score(raw_score)), solved, attempted, best_sub)
+        } else {
+            (None, false, false, None)
+        };
     serde_json::json!({
         "code": p.get::<String, _>("code"),
         "name": p.get::<String, _>("name"),
@@ -1607,6 +1679,10 @@ fn map_problem_list_row(p: &sqlx::postgres::PgRow) -> serde_json::Value {
         "problem_types": p.get::<Vec<String>, _>("problem_types"),
         "problem_tags": p.get::<Vec<String>, _>("problem_tags"),
         "authors": p.get::<Vec<String>, _>("authors"),
+        "user_best_score": user_best_score,
+        "user_is_solved": user_is_solved,
+        "user_has_attempted": user_has_attempted,
+        "user_best_submission_id": user_best_submission_id,
     })
 }
 
@@ -1621,6 +1697,7 @@ struct ProblemCountsFilter<'a> {
     filter_type: Option<&'a str>,
     filter_group: Option<&'a str>,
     filter_tag: Option<&'a str>,
+    progress_status: &'a str,
 }
 
 async fn fetch_problem_counts_summary(
@@ -1629,6 +1706,47 @@ async fn fetch_problem_counts_summary(
 ) -> serde_json::Value {
     let row = sqlx::query(
         r#"
+        WITH ranked_subs AS (
+            SELECT
+                s.problem_id,
+                s.public_id,
+                s.verdict,
+                LEAST(
+                    GREATEST(s.points, 0.0),
+                    CASE
+                        WHEN p2.points > 0 THEN p2.points::double precision
+                        ELSE GREATEST(s.points, 0.0)
+                    END
+                ) AS eff_points,
+                s.submitted_at,
+                s.id
+            FROM submissions s
+            JOIN problems p2 ON p2.id = s.problem_id
+            WHERE $3 > 0
+              AND $11 <> 'all'
+              AND s.user_id = $3
+              AND COALESCE(s.grading_phase, 'full') = 'full'
+              AND s.verdict NOT IN ('QU', 'P', 'D')
+        ),
+        user_ac AS (
+            SELECT problem_id, TRUE AS has_ac
+            FROM ranked_subs
+            WHERE verdict = 'AC'
+            GROUP BY problem_id
+        ),
+        user_best AS (
+            SELECT DISTINCT ON (problem_id)
+                problem_id,
+                eff_points AS best_score,
+                public_id AS best_submission_id
+            FROM ranked_subs
+            ORDER BY
+                problem_id,
+                eff_points DESC,
+                (CASE WHEN verdict = 'AC' THEN 1 ELSE 0 END) DESC,
+                submitted_at DESC,
+                id DESC
+        )
         SELECT
             COUNT(*) FILTER (WHERE p.difficulty_rating IS NULL)::bigint AS unrated_cnt,
             COUNT(*) FILTER (WHERE p.difficulty_rating IS NOT NULL AND p.difficulty_rating <= 1199)::bigint AS intro_cnt,
@@ -1651,9 +1769,25 @@ async fn fetch_problem_counts_summary(
                 AND ($7::text IS NULL OR $7 = ANY(p.problem_types))
                 AND ($8::text IS NULL OR p.problem_group = $8)
                 AND ($9::text IS NULL OR $9 = ANY(p.problem_tags))
+                AND (
+                    $11 = 'all'
+                    OR ($3 <= 0 AND $11 = 'untried')
+                    OR ($3 > 0 AND (
+                        ($11 = 'untried'
+                            AND ub.best_submission_id IS NULL
+                            AND NOT (COALESCE(uac.has_ac, FALSE) OR (p.points > 0 AND COALESCE(ub.best_score, 0.0) + 1e-9 >= p.points::double precision)))
+                        OR ($11 = 'partial'
+                            AND ub.best_submission_id IS NOT NULL
+                            AND NOT (COALESCE(uac.has_ac, FALSE) OR (p.points > 0 AND COALESCE(ub.best_score, 0.0) + 1e-9 >= p.points::double precision)))
+                        OR ($11 = 'solved'
+                            AND (COALESCE(uac.has_ac, FALSE) OR (p.points > 0 AND COALESCE(ub.best_score, 0.0) + 1e-9 >= p.points::double precision)))
+                    ))
+                )
             )::bigint AS filtered_total
         FROM problems p
         LEFT JOIN judge_problemtranslation pt ON p.id = pt.problem_id AND pt.lang = $1
+        LEFT JOIN user_best ub ON ub.problem_id = p.id
+        LEFT JOIN user_ac uac ON uac.problem_id = p.id
         WHERE (
             $2 = TRUE
             OR (p.is_public = TRUE AND p.is_organization_private = FALSE AND p.publish_date <= NOW())
@@ -1679,6 +1813,7 @@ async fn fetch_problem_counts_summary(
     .bind(filter.filter_group)
     .bind(filter.filter_tag)
     .bind(filter.unrated_only)
+    .bind(filter.progress_status)
     .fetch_optional(pool)
     .await
     .ok()
@@ -1726,11 +1861,16 @@ async fn list_problems(
     Query(params): Query<PaginationQuery>,
 ) -> impl IntoResponse {
     let resolved_lang = resolve_lang(params.lang.as_deref(), &auth, &headers);
-    let sort = match ProblemSortOrder::parse(params.sort_param()) {
+    let sort = match ProblemSortOrder::parse_with_order(params.sort_param(), params.order.as_deref()) {
         Ok(s) => s,
         Err(err) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
     };
+    let progress_filter = match ProblemProgressFilter::parse(params.progress_status.as_deref()) {
+        Ok(pf) => pf,
+        Err(err) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
+    };
     let sort_key = sort.as_key();
+    let progress_key = progress_filter.as_key();
     let unrated_only = params.unrated.unwrap_or(false);
     let (min_rating, max_rating) =
         match resolve_rating_filter(params.min_rating, params.max_rating, params.difficulty) {
@@ -1766,7 +1906,7 @@ async fn list_problems(
 
     if auth.0.is_none() {
         let filter_sig = format!(
-            "{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}",
             search_clean.unwrap_or(""),
             min_rating.map(|v| v.to_string()).unwrap_or_default(),
             max_rating.map(|v| v.to_string()).unwrap_or_default(),
@@ -1774,6 +1914,7 @@ async fn list_problems(
             filter_group.as_deref().unwrap_or(""),
             filter_tag.as_deref().unwrap_or(""),
             unrated_only,
+            progress_key,
         );
         let cache_key = format!(
             "{}{}:{}:{}:{}:{}",
@@ -1824,6 +1965,7 @@ async fn list_problems(
                 AND ($5::text IS NULL OR $5 = ANY(p.problem_types))
                 AND ($6::text IS NULL OR p.problem_group = $6)
                 AND ($7::text IS NULL OR $7 = ANY(p.problem_tags))
+                AND ($12 NOT IN ('partial', 'solved'))
                 ORDER BY
                     (CASE WHEN $8 = 'code_asc' THEN p.code END) ASC,
                     (CASE WHEN $8 = 'code_desc' THEN p.code END) DESC,
@@ -1848,6 +1990,7 @@ async fn list_problems(
             .bind(fetch_limit)
             .bind(offset)
             .bind(unrated_only)
+            .bind(progress_key)
             .fetch_all(pool_ref)
             .await;
 
@@ -1855,7 +1998,7 @@ async fn list_problems(
                 Ok(mut problems) => {
                     let has_next = (problems.len() as i64) > limit;
                     problems.truncate(limit as usize);
-                    let data: Vec<_> = problems.iter().map(map_problem_list_row).collect();
+                    let data: Vec<_> = problems.iter().map(|r| map_problem_list_row(r, false)).collect();
                     let counts = fetch_problem_counts_summary(
                         pool_ref,
                         &ProblemCountsFilter {
@@ -1869,6 +2012,7 @@ async fn list_problems(
                             filter_type: ft_ref.as_deref(),
                             filter_group: fg_ref.as_deref(),
                             filter_tag: ftag_ref.as_deref(),
+                            progress_status: progress_key,
                         },
                     )
                     .await;
@@ -1899,56 +2043,125 @@ async fn list_problems(
 
     let rows = sqlx::query(
         r#"
-        SELECT p.code,
-               COALESCE(pt.name, p.name) AS name,
-               p.points,
-               p.time_limit,
-               p.memory_limit,
-               p.is_public,
-               p.is_organization_private,
-               p.difficulty_rating,
-               p.problem_group,
-               p.problem_types,
-               p.problem_tags,
-               ARRAY(
-                   SELECT u2.username
-                   FROM problem_authors pa
-                   JOIN users u2 ON pa.user_id = u2.id
-                   WHERE pa.problem_id = p.id
-                   ORDER BY u2.username ASC
-               ) AS authors
-        FROM problems p
-        LEFT JOIN judge_problemtranslation pt ON p.id = pt.problem_id AND pt.lang = $1
-        WHERE (
-            $2 = TRUE
-            OR (p.is_public = TRUE AND p.is_organization_private = FALSE AND p.publish_date <= NOW())
-            OR ($3 > 0 AND p.author_id = $3)
-            OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_authors pa2 WHERE pa2.problem_id = p.id AND pa2.user_id = $3))
-            OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_curators pc2 WHERE pc2.problem_id = p.id AND pc2.user_id = $3))
-            OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_testers pt2 WHERE pt2.problem_id = p.id AND pt2.user_id = $3))
-            OR ($3 > 0 AND p.is_organization_private = TRUE AND p.organization_id IS NOT NULL AND (
-                (p.publish_date <= NOW() AND EXISTS(SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3))
-                OR EXISTS(SELECT 1 FROM organization_admins oa WHERE oa.organization_id = p.organization_id::int AND oa.user_id = $3)
-                OR EXISTS(SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3 AND om.is_admin = TRUE)
-            ))
+        WITH ranked_subs AS (
+            SELECT
+                s.problem_id,
+                s.public_id,
+                s.verdict,
+                LEAST(
+                    GREATEST(s.points, 0.0),
+                    CASE
+                        WHEN p2.points > 0 THEN p2.points::double precision
+                        ELSE GREATEST(s.points, 0.0)
+                    END
+                ) AS eff_points,
+                s.submitted_at,
+                s.id
+            FROM submissions s
+            JOIN problems p2 ON p2.id = s.problem_id
+            WHERE $3 > 0
+              AND s.user_id = $3
+              AND COALESCE(s.grading_phase, 'full') = 'full'
+              AND s.verdict NOT IN ('QU', 'P', 'D')
+        ),
+        user_ac AS (
+            SELECT problem_id, TRUE AS has_ac
+            FROM ranked_subs
+            WHERE verdict = 'AC'
+            GROUP BY problem_id
+        ),
+        user_best AS (
+            SELECT DISTINCT ON (problem_id)
+                problem_id,
+                eff_points AS best_score,
+                public_id AS best_submission_id
+            FROM ranked_subs
+            ORDER BY
+                problem_id,
+                eff_points DESC,
+                (CASE WHEN verdict = 'AC' THEN 1 ELSE 0 END) DESC,
+                submitted_at DESC,
+                id DESC
+        ),
+        enriched AS (
+            SELECT p.code,
+                   COALESCE(pt.name, p.name) AS name,
+                   p.points,
+                   p.time_limit,
+                   p.memory_limit,
+                   p.is_public,
+                   p.is_organization_private,
+                   p.difficulty_rating,
+                   p.problem_group,
+                   p.problem_types,
+                   p.problem_tags,
+                   ARRAY(
+                       SELECT u2.username
+                       FROM problem_authors pa
+                       JOIN users u2 ON pa.user_id = u2.id
+                       WHERE pa.problem_id = p.id
+                       ORDER BY u2.username ASC
+                   ) AS authors,
+                   COALESCE(ub.best_score, 0.0)::double precision AS user_best_score,
+                   (COALESCE(uac.has_ac, FALSE) OR (p.points > 0 AND COALESCE(ub.best_score, 0.0) + 1e-9 >= p.points::double precision)) AS user_is_solved,
+                   (ub.best_submission_id IS NOT NULL) AS user_has_attempted,
+                   ub.best_submission_id AS user_best_submission_id,
+                   CASE
+                       WHEN (COALESCE(uac.has_ac, FALSE) OR (p.points > 0 AND COALESCE(ub.best_score, 0.0) + 1e-9 >= p.points::double precision)) THEN 1.0::double precision
+                       WHEN p.points > 0 THEN LEAST(1.0::double precision, GREATEST(0.0::double precision, COALESCE(ub.best_score, 0.0) / p.points::double precision))
+                       ELSE 0.0::double precision
+                   END AS progress_ratio
+            FROM problems p
+            LEFT JOIN judge_problemtranslation pt ON p.id = pt.problem_id AND pt.lang = $1
+            LEFT JOIN user_best ub ON ub.problem_id = p.id
+            LEFT JOIN user_ac uac ON uac.problem_id = p.id
+            WHERE (
+                $2 = TRUE
+                OR (p.is_public = TRUE AND p.is_organization_private = FALSE AND p.publish_date <= NOW())
+                OR ($3 > 0 AND p.author_id = $3)
+                OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_authors pa2 WHERE pa2.problem_id = p.id AND pa2.user_id = $3))
+                OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_curators pc2 WHERE pc2.problem_id = p.id AND pc2.user_id = $3))
+                OR ($3 > 0 AND EXISTS(SELECT 1 FROM problem_testers pt2 WHERE pt2.problem_id = p.id AND pt2.user_id = $3))
+                OR ($3 > 0 AND p.is_organization_private = TRUE AND p.organization_id IS NOT NULL AND (
+                    (p.publish_date <= NOW() AND EXISTS(SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3))
+                    OR EXISTS(SELECT 1 FROM organization_admins oa WHERE oa.organization_id = p.organization_id::int AND oa.user_id = $3)
+                    OR EXISTS(SELECT 1 FROM organization_members om WHERE om.organization_id = p.organization_id::int AND om.user_id = $3 AND om.is_admin = TRUE)
+                ))
+            )
+            AND ($4::text IS NULL OR p.code ILIKE $4 ESCAPE '\' OR COALESCE(pt.name, p.name) ILIKE $4 ESCAPE '\')
+            AND ($5::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating >= $5))
+            AND ($6::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating <= $6))
+            AND ($13::bool IS FALSE OR p.difficulty_rating IS NULL)
+            AND ($7::text IS NULL OR $7 = ANY(p.problem_types))
+            AND ($8::text IS NULL OR p.problem_group = $8)
+            AND ($9::text IS NULL OR $9 = ANY(p.problem_tags))
         )
-        AND ($4::text IS NULL OR p.code ILIKE $4 ESCAPE '\' OR COALESCE(pt.name, p.name) ILIKE $4 ESCAPE '\')
-        AND ($5::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating >= $5))
-        AND ($6::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating <= $6))
-        AND ($13::bool IS FALSE OR p.difficulty_rating IS NULL)
-        AND ($7::text IS NULL OR $7 = ANY(p.problem_types))
-        AND ($8::text IS NULL OR p.problem_group = $8)
-        AND ($9::text IS NULL OR $9 = ANY(p.problem_tags))
+        SELECT *
+        FROM enriched
+        WHERE (
+            $14 = 'all'
+            OR ($14 = 'untried' AND NOT user_has_attempted AND NOT user_is_solved)
+            OR ($14 = 'partial' AND user_has_attempted AND NOT user_is_solved)
+            OR ($14 = 'solved' AND user_is_solved)
+        )
         ORDER BY
-            (CASE WHEN $10 = 'code_asc' THEN p.code END) ASC,
-            (CASE WHEN $10 = 'code_desc' THEN p.code END) DESC,
-            (CASE WHEN $10 = 'name_asc' THEN COALESCE(pt.name, p.name) END) ASC,
-            (CASE WHEN $10 = 'name_desc' THEN COALESCE(pt.name, p.name) END) DESC,
-            (CASE WHEN $10 = 'points_asc' THEN p.points END) ASC,
-            (CASE WHEN $10 = 'points_desc' THEN p.points END) DESC,
-            (CASE WHEN $10 = 'rating_asc' THEN p.difficulty_rating END) ASC NULLS LAST,
-            (CASE WHEN $10 = 'rating_desc' THEN p.difficulty_rating END) DESC NULLS LAST,
-            p.code ASC
+            (CASE WHEN $10 = 'code_asc' THEN code END) ASC,
+            (CASE WHEN $10 = 'code_desc' THEN code END) DESC,
+            (CASE WHEN $10 = 'name_asc' THEN name END) ASC,
+            (CASE WHEN $10 = 'name_desc' THEN name END) DESC,
+            (CASE WHEN $10 = 'points_asc' THEN points END) ASC,
+            (CASE WHEN $10 = 'points_desc' THEN points END) DESC,
+            (CASE WHEN $10 = 'rating_asc' THEN difficulty_rating END) ASC NULLS LAST,
+            (CASE WHEN $10 = 'rating_desc' THEN difficulty_rating END) DESC NULLS LAST,
+            (CASE WHEN $10 = 'progress_asc' THEN (CASE WHEN user_is_solved THEN 1 ELSE 0 END) END) ASC,
+            (CASE WHEN $10 = 'progress_asc' THEN progress_ratio END) ASC,
+            (CASE WHEN $10 = 'progress_asc' THEN user_best_score END) ASC,
+            (CASE WHEN $10 = 'progress_asc' THEN (CASE WHEN user_has_attempted THEN 1 ELSE 0 END) END) ASC,
+            (CASE WHEN $10 = 'progress_desc' THEN (CASE WHEN user_is_solved THEN 1 ELSE 0 END) END) DESC,
+            (CASE WHEN $10 = 'progress_desc' THEN progress_ratio END) DESC,
+            (CASE WHEN $10 = 'progress_desc' THEN user_best_score END) DESC,
+            (CASE WHEN $10 = 'progress_desc' THEN (CASE WHEN user_has_attempted THEN 1 ELSE 0 END) END) DESC,
+            code ASC
         LIMIT $11 OFFSET $12
         "#,
     )
@@ -1965,14 +2178,19 @@ async fn list_problems(
     .bind(fetch_limit)
     .bind(offset)
     .bind(unrated_only)
+    .bind(progress_key)
     .fetch_all(&pool)
     .await;
 
+    let include_progress = auth.0.is_some();
     match rows {
         Ok(mut problems) => {
             let has_next = (problems.len() as i64) > limit;
             problems.truncate(limit as usize);
-            let data: Vec<_> = problems.iter().map(map_problem_list_row).collect();
+            let data: Vec<_> = problems
+                .iter()
+                .map(|r| map_problem_list_row(r, include_progress))
+                .collect();
             let counts = fetch_problem_counts_summary(
                 &pool,
                 &ProblemCountsFilter {
@@ -1986,6 +2204,7 @@ async fn list_problems(
                     filter_type: filter_type.as_deref(),
                     filter_group: filter_group.as_deref(),
                     filter_tag: filter_tag.as_deref(),
+                    progress_status: progress_key,
                 },
             )
             .await;
@@ -7620,6 +7839,36 @@ mod tests {
         let err = ProblemSortOrder::parse(Some("unknown")).unwrap_err();
         assert!(err.contains("rating_asc"));
         assert!(err.contains("rating_desc"));
+        assert!(err.contains("progress_asc"));
+        assert!(err.contains("progress_desc"));
+
+        assert_eq!(
+            ProblemSortOrder::parse_with_order(Some("progress"), None),
+            Ok(ProblemSortOrder::ProgressDesc)
+        );
+        assert_eq!(
+            ProblemSortOrder::parse_with_order(Some("progress"), Some("asc")),
+            Ok(ProblemSortOrder::ProgressAsc)
+        );
+        assert_eq!(
+            ProblemSortOrder::parse_with_order(Some("progress"), Some("desc")),
+            Ok(ProblemSortOrder::ProgressDesc)
+        );
+        assert_eq!(
+            ProblemSortOrder::parse_with_order(Some("progress_asc"), Some("desc")),
+            Ok(ProblemSortOrder::ProgressAsc)
+        );
+        assert!(ProblemSortOrder::parse_with_order(Some("progress"), Some("sideways")).is_err());
+
+        assert_eq!(ProblemProgressFilter::parse(None), Ok(ProblemProgressFilter::All));
+        assert_eq!(ProblemProgressFilter::parse(Some("all")), Ok(ProblemProgressFilter::All));
+        assert_eq!(ProblemProgressFilter::parse(Some("UNTRIED")), Ok(ProblemProgressFilter::Untried));
+        assert_eq!(ProblemProgressFilter::parse(Some("partial")), Ok(ProblemProgressFilter::Partial));
+        assert_eq!(ProblemProgressFilter::parse(Some("in_progress")), Ok(ProblemProgressFilter::Partial));
+        assert_eq!(ProblemProgressFilter::parse(Some("solved")), Ok(ProblemProgressFilter::Solved));
+        assert!(ProblemProgressFilter::parse(Some("bogus")).is_err());
+        assert_eq!(round_clean_score(-0.0), 0.0);
+        assert_eq!(round_clean_score(3.5000000001), 3.5);
     }
 
     #[test]
