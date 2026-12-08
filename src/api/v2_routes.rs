@@ -2693,6 +2693,7 @@ async fn get_my_last_submission(
 
 async fn save_problem_translation(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path((code, lang)): Path<(String, String)>,
     crate::error::AppJson(payload): crate::error::AppJson<ProblemTranslationPayload>,
@@ -2777,6 +2778,7 @@ async fn save_problem_translation(
         Err(err) => return err.into_response(),
     };
 
+    let before_snap = super::audit_logs::snapshot_problem_translation(&pool, &code, &lang_lower).await;
     let res = sqlx::query(
         r#"
         INSERT INTO judge_problemtranslation (problem_id, lang, name, description, input_format, output_format, constraints, notes, editorial, updated_at)
@@ -2807,6 +2809,24 @@ async fn save_problem_translation(
     match res {
         Ok(_) => {
             crate::utils::redis_cache::invalidate_problem_cache(&code).await;
+            let after_snap =
+                super::audit_logs::snapshot_problem_translation(&pool, &code, &lang_lower).await;
+            let audit_action = if before_snap.is_some() { "update" } else { "create" };
+            let entity_id = format!("{}:{}", code, lang_lower);
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    audit_action,
+                    "problem_translation",
+                    entity_id.clone(),
+                    entity_id,
+                    format!("Saved {} translation for problem {}", lang_lower, code),
+                )
+                .with_snapshots(before_snap, after_snap, true),
+            )
+            .await;
             Json(serde_json::json!({
                 "status": "success",
                 "message": "Problem translation saved successfully",
@@ -2821,6 +2841,7 @@ async fn save_problem_translation(
 
 async fn delete_problem_translation(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path((code, lang)): Path<(String, String)>,
 ) -> impl IntoResponse {
@@ -2861,11 +2882,33 @@ async fn delete_problem_translation(
         .into_response();
     }
 
-    let _ = sqlx::query("DELETE FROM judge_problemtranslation WHERE problem_id = $1 AND lang = $2")
+    let before_snap =
+        super::audit_logs::snapshot_problem_translation(&pool, &code, &lang_lower).await;
+    let del_res = sqlx::query("DELETE FROM judge_problemtranslation WHERE problem_id = $1 AND lang = $2")
         .bind(prob_id)
         .bind(&lang_lower)
         .execute(&pool)
         .await;
+
+    if let Ok(r) = del_res
+        && r.rows_affected() > 0
+    {
+        let entity_id = format!("{}:{}", code, lang_lower);
+        crate::audit::record_admin_audit_best_effort(
+            &pool,
+            crate::audit::AuditLogInput::for_actor(
+                &user,
+                Some(&headers),
+                "delete",
+                "problem_translation",
+                entity_id.clone(),
+                entity_id,
+                format!("Deleted {} translation for problem {}", lang_lower, code),
+            )
+            .with_snapshots(before_snap, None, true),
+        )
+        .await;
+    }
 
     crate::utils::redis_cache::invalidate_problem_cache(&code).await;
 
@@ -2878,6 +2921,7 @@ async fn delete_problem_translation(
 
 async fn create_problem(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<FullProblemPayload>,
 ) -> impl IntoResponse {
@@ -2907,28 +2951,52 @@ async fn create_problem(
     }
 
     match create_full_problem(&pool, user.id, payload).await {
-        Ok(saved) => (
-            StatusCode::CREATED,
-            Json(serde_json::json!({
-                "status": "success",
-                "message": format!("Problem {} created successfully", saved.code),
-                "id": saved.id,
-                "code": saved.code,
-                "difficulty_rating": saved.difficulty_rating,
-                "difficulty_tier": saved.difficulty_tier,
-                "publish_date": saved.publish_date,
-                "visibility_status": saved.visibility_status,
-                "effective_public": saved.effective_public,
-                "publish_in_seconds": saved.publish_in_seconds,
-            })),
-        )
-            .into_response(),
+        Ok(saved) => {
+            let after_snap = super::audit_logs::snapshot_problem(&pool, &saved.code).await;
+            let label = after_snap
+                .as_ref()
+                .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+                .filter(|n| !n.is_empty())
+                .map(|n| format!("{} — {}", saved.code, n))
+                .unwrap_or_else(|| saved.code.clone());
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "create",
+                    "problem",
+                    saved.code.clone(),
+                    label,
+                    format!("Created problem {}", saved.code),
+                )
+                .with_snapshots(None, after_snap, true),
+            )
+            .await;
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "status": "success",
+                    "message": format!("Problem {} created successfully", saved.code),
+                    "id": saved.id,
+                    "code": saved.code,
+                    "difficulty_rating": saved.difficulty_rating,
+                    "difficulty_tier": saved.difficulty_tier,
+                    "publish_date": saved.publish_date,
+                    "visibility_status": saved.visibility_status,
+                    "effective_public": saved.effective_public,
+                    "publish_in_seconds": saved.publish_in_seconds,
+                })),
+            )
+                .into_response()
+        }
         Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
 
 async fn update_problem(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(code): Path<String>,
     crate::error::AppJson(payload): crate::error::AppJson<FullProblemPayload>,
@@ -2959,20 +3027,44 @@ async fn update_problem(
                 )
                 .into_response();
             }
+            let before_snap = super::audit_logs::snapshot_problem(&pool, &code).await;
             match update_full_problem(&pool, &code, payload).await {
-                Ok(saved) => Json(serde_json::json!({
-                    "status": "success",
-                    "message": format!("Problem {} updated successfully", saved.code),
-                    "id": saved.id,
-                    "code": saved.code,
-                    "difficulty_rating": saved.difficulty_rating,
-                    "difficulty_tier": saved.difficulty_tier,
-                    "publish_date": saved.publish_date,
-                    "visibility_status": saved.visibility_status,
-                    "effective_public": saved.effective_public,
-                    "publish_in_seconds": saved.publish_in_seconds,
-                }))
-                .into_response(),
+                Ok(saved) => {
+                    let after_snap = super::audit_logs::snapshot_problem(&pool, &saved.code).await;
+                    let label = after_snap
+                        .as_ref()
+                        .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+                        .filter(|n| !n.is_empty())
+                        .map(|n| format!("{} — {}", saved.code, n))
+                        .unwrap_or_else(|| saved.code.clone());
+                    crate::audit::record_admin_audit_best_effort(
+                        &pool,
+                        crate::audit::AuditLogInput::for_actor(
+                            &user,
+                            Some(&headers),
+                            "update",
+                            "problem",
+                            saved.code.clone(),
+                            label,
+                            format!("Updated problem {}", saved.code),
+                        )
+                        .with_snapshots(before_snap, after_snap, true),
+                    )
+                    .await;
+                    Json(serde_json::json!({
+                        "status": "success",
+                        "message": format!("Problem {} updated successfully", saved.code),
+                        "id": saved.id,
+                        "code": saved.code,
+                        "difficulty_rating": saved.difficulty_rating,
+                        "difficulty_tier": saved.difficulty_tier,
+                        "publish_date": saved.publish_date,
+                        "visibility_status": saved.visibility_status,
+                        "effective_public": saved.effective_public,
+                        "publish_in_seconds": saved.publish_in_seconds,
+                    }))
+                    .into_response()
+                }
                 Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
             }
         }

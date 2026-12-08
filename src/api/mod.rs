@@ -3,6 +3,7 @@
 
 pub mod admin_routes;
 pub mod admin_users;
+pub mod audit_logs;
 pub mod auth_routes;
 pub mod avatars;
 pub mod backgrounds;

@@ -1554,6 +1554,7 @@ async fn sync_blog_translations(
 async fn perform_create_blog(
     pool: &PgPool,
     user: &AuthUser,
+    headers: Option<&HeaderMap>,
     payload: BlogUpsertPayload,
     force_admin_privileges: bool,
 ) -> Response {
@@ -1714,6 +1715,22 @@ async fn perform_create_blog(
 
     invalidate_blog_cache().await;
 
+    let after_snap = super::audit_logs::snapshot_blog(pool, &slug).await;
+    crate::audit::record_admin_audit_best_effort(
+        pool,
+        crate::audit::AuditLogInput::for_actor(
+            user,
+            headers,
+            "create",
+            "blog",
+            blog_id.to_string(),
+            format!("{} ({})", clean_title, slug),
+            format!("Created blog post '{}'", slug),
+        )
+        .with_snapshots(None, after_snap, true),
+    )
+    .await;
+
     match fetch_blog_detail_value(pool, &slug, "vi", Some(user), true).await {
         Ok(mut detail) => {
             if let Some(obj) = detail.as_object_mut() {
@@ -1735,10 +1752,12 @@ async fn perform_create_blog(
 async fn perform_update_blog(
     pool: &PgPool,
     user: &AuthUser,
+    headers: Option<&HeaderMap>,
     id_or_slug: &str,
     payload: BlogUpsertPayload,
     force_admin_privileges: bool,
 ) -> Response {
+    let before_snap = super::audit_logs::snapshot_blog(pool, id_or_slug).await;
     let existing = sqlx::query(
         r#"
         SELECT id, user_id, slug, title, summary, content, organization_id::bigint AS organization_id,
@@ -1962,6 +1981,27 @@ async fn perform_update_blog(
 
     invalidate_blog_cache().await;
 
+    let after_snap = super::audit_logs::snapshot_blog(pool, &next_slug).await;
+    let label = after_snap
+        .as_ref()
+        .and_then(|v| v.get("title").and_then(|t| t.as_str()))
+        .map(|t| format!("{} ({})", t, next_slug))
+        .unwrap_or_else(|| next_slug.clone());
+    crate::audit::record_admin_audit_best_effort(
+        pool,
+        crate::audit::AuditLogInput::for_actor(
+            user,
+            headers,
+            "update",
+            "blog",
+            blog_id.to_string(),
+            label,
+            format!("Updated blog post '{}'", next_slug),
+        )
+        .with_snapshots(before_snap, after_snap, true),
+    )
+    .await;
+
     match fetch_blog_detail_value(pool, &next_slug, "vi", Some(user), true).await {
         Ok(mut detail) => {
             if let Some(obj) = detail.as_object_mut() {
@@ -1980,9 +2020,11 @@ async fn perform_update_blog(
 async fn perform_delete_blog(
     pool: &PgPool,
     user: &AuthUser,
+    headers: Option<&HeaderMap>,
     id_or_slug: &str,
     force_admin_privileges: bool,
 ) -> Response {
+    let before_snap = super::audit_logs::snapshot_blog(pool, id_or_slug).await;
     let existing = sqlx::query(
         r#"
         SELECT id, user_id, organization_id::bigint AS organization_id
@@ -2029,6 +2071,31 @@ async fn perform_delete_blog(
     match res {
         Ok(_) => {
             invalidate_blog_cache().await;
+            let after_snap = super::audit_logs::snapshot_blog(pool, &blog_id.to_string()).await;
+            let slug = before_snap
+                .as_ref()
+                .and_then(|v| v.get("slug").and_then(|s| s.as_str()))
+                .unwrap_or(id_or_slug)
+                .to_string();
+            let title = before_snap
+                .as_ref()
+                .and_then(|v| v.get("title").and_then(|t| t.as_str()))
+                .unwrap_or(&slug)
+                .to_string();
+            crate::audit::record_admin_audit_best_effort(
+                pool,
+                crate::audit::AuditLogInput::for_actor(
+                    user,
+                    headers,
+                    "delete",
+                    "blog",
+                    blog_id.to_string(),
+                    format!("{} ({})", title, slug),
+                    format!("Deleted blog post '{}'", slug),
+                )
+                .with_snapshots(before_snap, after_snap, true),
+            )
+            .await;
             (
                 StatusCode::OK,
                 Json(json!({ "status": "success", "message": "Blog post deleted" })),
@@ -2042,60 +2109,66 @@ async fn perform_delete_blog(
 /// Creates a new blog post via public/author studio endpoints (`POST /api/v2/blog`).
 pub async fn create_blog(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Json(payload): Json<BlogUpsertPayload>,
 ) -> impl IntoResponse {
-    perform_create_blog(&pool, &user, payload, false).await
+    perform_create_blog(&pool, &user, Some(&headers), payload, false).await
 }
 
 /// Updates an existing blog post via public/author studio endpoints (`PUT /api/v2/blog/{id}`).
 pub async fn update_blog(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(id_or_slug): Path<String>,
     Json(payload): Json<BlogUpsertPayload>,
 ) -> impl IntoResponse {
-    perform_update_blog(&pool, &user, &id_or_slug, payload, false).await
+    perform_update_blog(&pool, &user, Some(&headers), &id_or_slug, payload, false).await
 }
 
 /// Soft-deletes a blog post (`DELETE /api/v2/blog/{id}`).
 pub async fn delete_blog(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(id_or_slug): Path<String>,
 ) -> impl IntoResponse {
-    perform_delete_blog(&pool, &user, &id_or_slug, false).await
+    perform_delete_blog(&pool, &user, Some(&headers), &id_or_slug, false).await
 }
 
 /// Admin Blog Studio endpoint creating a blog post (global bypass restricted to global editors).
 pub async fn create_admin_blog(
     admin: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Json(payload): Json<BlogUpsertPayload>,
 ) -> impl IntoResponse {
     let bypass = is_blog_global_editor(&admin);
-    perform_create_blog(&pool, &admin, payload, bypass).await
+    perform_create_blog(&pool, &admin, Some(&headers), payload, bypass).await
 }
 
 /// Admin Blog Studio endpoint updating a blog post (global bypass restricted to global editors).
 pub async fn update_admin_blog(
     admin: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(id_or_slug): Path<String>,
     Json(payload): Json<BlogUpsertPayload>,
 ) -> impl IntoResponse {
     let bypass = is_blog_global_editor(&admin);
-    perform_update_blog(&pool, &admin, &id_or_slug, payload, bypass).await
+    perform_update_blog(&pool, &admin, Some(&headers), &id_or_slug, payload, bypass).await
 }
 
 /// Admin Blog Studio endpoint deleting a blog post (global bypass restricted to global editors).
 pub async fn delete_admin_blog(
     admin: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(id_or_slug): Path<String>,
 ) -> impl IntoResponse {
     let bypass = is_blog_global_editor(&admin);
-    perform_delete_blog(&pool, &admin, &id_or_slug, bypass).await
+    perform_delete_blog(&pool, &admin, Some(&headers), &id_or_slug, bypass).await
 }
 
 /// Lists comments for a visible blog article ordered oldest-first.

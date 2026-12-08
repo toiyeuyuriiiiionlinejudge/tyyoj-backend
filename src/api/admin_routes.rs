@@ -49,6 +49,32 @@ static SITE_CONFIG: LazyLock<Mutex<SiteConfig>> = LazyLock::new(|| {
     })
 });
 
+/// Returns a clone of the current in-memory [`SiteConfig`] snapshot.
+pub fn get_site_config_in_memory() -> SiteConfig {
+    SITE_CONFIG
+        .lock()
+        .map(|cfg| cfg.clone())
+        .unwrap_or_else(|_| SiteConfig {
+            site_name: "Toi Yêu Yuri Online Judge".to_string(),
+            site_code: "TYYOJ".to_string(),
+            default_time_limit: 2.0,
+            default_memory_limit: 256,
+            registration_open: true,
+            submissions_open: true,
+            theme_default: "system".to_string(),
+            max_submission_size_kb: 64,
+            media_base_url: Some(String::new()),
+            base_url: Some(String::new()),
+        })
+}
+
+/// Overwrites the in-memory [`SiteConfig`] snapshot (used by config updates and audit reverts).
+pub fn set_site_config_in_memory(next: SiteConfig) {
+    if let Ok(mut cfg) = SITE_CONFIG.lock() {
+        *cfg = next;
+    }
+}
+
 /// Returns the configured platform display name (`SITE_CONFIG.site_name`).
 pub fn current_site_name() -> String {
     SITE_CONFIG
@@ -428,6 +454,17 @@ pub fn router(pool: PgPool) -> Router {
         .route("/logs/prune", delete(super::system_logs::prune_admin_logs))
         .route("/logs/{id}", get(super::system_logs::get_admin_log_detail))
         .route("/logs/{id}/resolve", post(super::system_logs::resolve_admin_log))
+        // Immutable Admin Audit Logs, Diff Preview & Safe Revert (strictly owner / super_admin)
+        .route("/audit-logs", get(super::audit_logs::list_audit_logs))
+        .route("/audit-logs/{id}", get(super::audit_logs::get_audit_log_detail))
+        .route(
+            "/audit-logs/{id}/revert-preview",
+            get(super::audit_logs::get_audit_revert_preview),
+        )
+        .route(
+            "/audit-logs/{id}/revert",
+            post(super::audit_logs::revert_audit_log),
+        )
         .with_state(pool)
 }
 
@@ -747,6 +784,7 @@ async fn get_admin_problem(
 
 async fn create_admin_problem(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<FullProblemPayload>,
 ) -> impl IntoResponse {
@@ -769,6 +807,27 @@ async fn create_admin_problem(
     match create_full_problem(&pool, user.id, payload).await {
         Ok(saved) => {
             let roles = fetch_problem_roles(&pool, saved.id).await;
+            let after_snap = super::audit_logs::snapshot_problem(&pool, &saved.code).await;
+            let label = after_snap
+                .as_ref()
+                .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+                .filter(|n| !n.is_empty())
+                .map(|n| format!("{} — {}", saved.code, n))
+                .unwrap_or_else(|| saved.code.clone());
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "create",
+                    "problem",
+                    saved.code.clone(),
+                    label,
+                    format!("Created problem {}", saved.code),
+                )
+                .with_snapshots(None, after_snap, true),
+            )
+            .await;
             (
                 StatusCode::CREATED,
                 Json(serde_json::json!({
@@ -793,6 +852,7 @@ async fn create_admin_problem(
 
 async fn update_admin_problem(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(code): Path<String>,
     crate::error::AppJson(payload): crate::error::AppJson<FullProblemPayload>,
@@ -833,9 +893,31 @@ async fn update_admin_problem(
         }
     }
 
+    let before_snap = super::audit_logs::snapshot_problem(&pool, &code).await;
     match update_full_problem(&pool, &code, payload).await {
         Ok(saved) => {
             let roles = fetch_problem_roles(&pool, saved.id).await;
+            let after_snap = super::audit_logs::snapshot_problem(&pool, &saved.code).await;
+            let label = after_snap
+                .as_ref()
+                .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+                .filter(|n| !n.is_empty())
+                .map(|n| format!("{} — {}", saved.code, n))
+                .unwrap_or_else(|| saved.code.clone());
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "update",
+                    "problem",
+                    saved.code.clone(),
+                    label,
+                    format!("Updated problem {}", saved.code),
+                )
+                .with_snapshots(before_snap, after_snap, true),
+            )
+            .await;
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Problem {} updated successfully", saved.code),
@@ -857,6 +939,7 @@ async fn update_admin_problem(
 
 async fn update_admin_problem_by_body(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<FullProblemPayload>,
 ) -> impl IntoResponse {
@@ -907,20 +990,44 @@ async fn update_admin_problem_by_body(
         }
     }
 
+    let before_snap = super::audit_logs::snapshot_problem(&pool, &code).await;
     match update_full_problem(&pool, &code, payload).await {
-        Ok(saved) => Json(serde_json::json!({
-            "status": "success",
-            "message": format!("Problem {} updated successfully", saved.code),
-            "id": saved.id,
-            "code": saved.code,
-            "difficulty_rating": saved.difficulty_rating,
-            "difficulty_tier": saved.difficulty_tier,
-            "publish_date": saved.publish_date,
-            "visibility_status": saved.visibility_status,
-            "effective_public": saved.effective_public,
-            "publish_in_seconds": saved.publish_in_seconds,
-        }))
-        .into_response(),
+        Ok(saved) => {
+            let after_snap = super::audit_logs::snapshot_problem(&pool, &saved.code).await;
+            let label = after_snap
+                .as_ref()
+                .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+                .filter(|n| !n.is_empty())
+                .map(|n| format!("{} — {}", saved.code, n))
+                .unwrap_or_else(|| saved.code.clone());
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "update",
+                    "problem",
+                    saved.code.clone(),
+                    label,
+                    format!("Updated problem {}", saved.code),
+                )
+                .with_snapshots(before_snap, after_snap, true),
+            )
+            .await;
+            Json(serde_json::json!({
+                "status": "success",
+                "message": format!("Problem {} updated successfully", saved.code),
+                "id": saved.id,
+                "code": saved.code,
+                "difficulty_rating": saved.difficulty_rating,
+                "difficulty_tier": saved.difficulty_tier,
+                "publish_date": saved.publish_date,
+                "visibility_status": saved.visibility_status,
+                "effective_public": saved.effective_public,
+                "publish_in_seconds": saved.publish_in_seconds,
+            }))
+            .into_response()
+        }
         Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
@@ -1013,6 +1120,7 @@ async fn list_problem_groups(
 
 async fn delete_admin_problem(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(code): Path<String>,
 ) -> impl IntoResponse {
@@ -1049,6 +1157,7 @@ async fn delete_admin_problem(
         .into_response();
     }
 
+    let before_snap = super::audit_logs::snapshot_problem(&pool, &code).await;
     let res = sqlx::query("DELETE FROM problems WHERE code = $1")
         .bind(&code)
         .execute(&pool)
@@ -1057,6 +1166,26 @@ async fn delete_admin_problem(
     match res {
         Ok(r) if r.rows_affected() > 0 => {
             crate::utils::redis_cache::invalidate_problem_cache(&code).await;
+            let label = before_snap
+                .as_ref()
+                .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+                .filter(|n| !n.is_empty())
+                .map(|n| format!("{} — {}", code, n))
+                .unwrap_or_else(|| code.clone());
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "delete",
+                    "problem",
+                    code.clone(),
+                    label,
+                    format!("Deleted problem {}", code),
+                )
+                .with_snapshots(before_snap, None, true),
+            )
+            .await;
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Problem {} deleted successfully", code)
@@ -1155,8 +1284,35 @@ async fn list_admin_submissions(
 // -------------------------------------------------------------
 // 7. USERS & ROLES MANAGEMENT
 // -------------------------------------------------------------
+async fn audit_user_mutation(
+    pool: &PgPool,
+    actor: &AuthUser,
+    headers: &HeaderMap,
+    target_id: i32,
+    username: &str,
+    summary: String,
+    before_snap: Option<serde_json::Value>,
+) {
+    let after_snap = super::audit_logs::snapshot_user_by_id(pool, target_id).await;
+    crate::audit::record_admin_audit_best_effort(
+        pool,
+        crate::audit::AuditLogInput::for_actor(
+            actor,
+            Some(headers),
+            "update",
+            "user",
+            target_id.to_string(),
+            username.to_string(),
+            summary,
+        )
+        .with_snapshots(before_snap, after_snap, true),
+    )
+    .await;
+}
+
 async fn update_user_tier(
     RequireStaff(staff): RequireStaff,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(username): Path<String>,
     crate::error::AppJson(payload): crate::error::AppJson<UpdateAdminTierPayload>,
@@ -1237,6 +1393,8 @@ async fn update_user_tier(
         _ => (false, false),
     };
 
+    let before_snap = super::audit_logs::snapshot_user_by_id(&pool, target_id).await;
+
     if let Err(e) = sqlx::query(
         r#"
         UPDATE users
@@ -1271,6 +1429,17 @@ async fn update_user_tier(
     .execute(&pool)
     .await;
 
+    audit_user_mutation(
+        &pool,
+        &staff,
+        &headers,
+        target_id,
+        &username,
+        format!("Updated admin tier for {} to {}", username, tier),
+        before_snap,
+    )
+    .await;
+
     Json(serde_json::json!({
         "status": "success",
         "message": format!("Updated admin tier for {} to {}", username, tier),
@@ -1287,6 +1456,7 @@ async fn update_user_tier(
 
 async fn toggle_staff(
     staff: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(username): Path<String>,
 ) -> impl IntoResponse {
@@ -1313,8 +1483,9 @@ async fn toggle_staff(
         .into_response();
     }
 
+    let before_snap = super::audit_logs::snapshot_user_by_username(&pool, &username).await;
     let res = sqlx::query(
-        "UPDATE users SET is_staff = NOT is_staff WHERE username = $1 AND is_superuser = FALSE AND COALESCE(admin_tier, 'none') <> 'owner' RETURNING is_staff",
+        "UPDATE users SET is_staff = NOT is_staff WHERE username = $1 AND is_superuser = FALSE AND COALESCE(admin_tier, 'none') <> 'owner' RETURNING id, is_staff",
     )
     .bind(&username)
     .fetch_optional(&pool)
@@ -1322,7 +1493,18 @@ async fn toggle_staff(
 
     match res {
         Ok(Some(r)) => {
+            let target_id: i32 = r.get("id");
             let is_staff: bool = r.get("is_staff");
+            audit_user_mutation(
+                &pool,
+                &staff,
+                &headers,
+                target_id,
+                &username,
+                format!("Toggled staff flag for {} to {}", username, is_staff),
+                before_snap,
+            )
+            .await;
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Staff status for {} updated to {}", username, is_staff),
@@ -1342,6 +1524,7 @@ async fn toggle_staff(
 
 async fn ban_user_by_param(
     staff: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(username): Path<String>,
 ) -> impl IntoResponse {
@@ -1353,6 +1536,7 @@ async fn ban_user_by_param(
             .into_response();
     }
 
+    let before_snap = super::audit_logs::snapshot_user_by_username(&pool, &username).await;
     let res = sqlx::query(
         "UPDATE users SET is_banned = NOT is_banned WHERE username = $1 AND is_staff = FALSE AND is_superuser = FALSE AND COALESCE(admin_tier, 'none') <> 'owner' RETURNING id, is_banned",
     )
@@ -1378,6 +1562,17 @@ async fn ban_user_by_param(
             .execute(&pool)
             .await;
 
+            audit_user_mutation(
+                &pool,
+                &staff,
+                &headers,
+                target_id,
+                &username,
+                format!("Toggled ban for {} to {}", username, is_banned),
+                before_snap,
+            )
+            .await;
+
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("User {} ban status updated to {}", username, is_banned),
@@ -1397,6 +1592,7 @@ async fn ban_user_by_param(
 
 async fn mute_user_by_param(
     staff: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(username): Path<String>,
 ) -> impl IntoResponse {
@@ -1423,6 +1619,7 @@ async fn mute_user_by_param(
         .into_response();
     }
 
+    let before_snap = super::audit_logs::snapshot_user_by_username(&pool, &username).await;
     let res = sqlx::query(
         "UPDATE users SET is_muted = NOT is_muted WHERE username = $1 AND COALESCE(admin_tier, 'none') <> 'owner' RETURNING id, is_muted",
     )
@@ -1449,6 +1646,17 @@ async fn mute_user_by_param(
             .execute(&pool)
             .await;
 
+            audit_user_mutation(
+                &pool,
+                &staff,
+                &headers,
+                target_id,
+                &username,
+                format!("Toggled mute for {} to {}", username, is_muted),
+                before_snap,
+            )
+            .await;
+
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("User {} mute status updated to {}", username, is_muted),
@@ -1468,6 +1676,7 @@ async fn mute_user_by_param(
 
 async fn update_user_permissions(
     staff: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(username): Path<String>,
     crate::error::AppJson(payload): crate::error::AppJson<AdminPermissionsPayload>,
@@ -1508,6 +1717,8 @@ async fn update_user_permissions(
         .into_response();
     }
 
+    let before_snap = super::audit_logs::snapshot_user_by_id(&pool, target_id).await;
+
     // Remove existing permissions
     let _ = sqlx::query("DELETE FROM user_permissions WHERE user_id = $1")
         .bind(target_id)
@@ -1528,6 +1739,17 @@ async fn update_user_permissions(
         .execute(&pool)
         .await;
     }
+
+    audit_user_mutation(
+        &pool,
+        &staff,
+        &headers,
+        target_id,
+        &username,
+        format!("Updated {} permission(s) for user {}", payload.permissions.len(), username),
+        before_snap,
+    )
+    .await;
 
     Json(serde_json::json!({
         "status": "success",
@@ -1833,6 +2055,7 @@ async fn list_judges(user: AuthUser, State(pool): State<PgPool>) -> impl IntoRes
 
 async fn create_admin_judge(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<AdminJudgePayload>,
 ) -> impl IntoResponse {
@@ -1936,6 +2159,21 @@ async fn create_admin_judge(
                 }
             }
             crate::realtime::emit_judge_status_snapshot(&pool, Some(&name), None).await;
+            let after_snap = super::audit_logs::snapshot_judge_by_id(&pool, id).await;
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "create",
+                    "judge",
+                    id.to_string(),
+                    name.clone(),
+                    format!("Created judge server {}", name),
+                )
+                .with_snapshots(None, after_snap, true),
+            )
+            .await;
             (
                 StatusCode::CREATED,
                 Json(serde_json::json!({
@@ -1959,6 +2197,7 @@ async fn create_admin_judge(
 
 async fn update_admin_judge(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(id): Path<i32>,
     crate::error::AppJson(payload): crate::error::AppJson<UpdateAdminJudgePayload>,
@@ -1991,6 +2230,7 @@ async fn update_admin_judge(
         None => None,
     };
     let slots = payload.grading_slots.map(|v| v.clamp(1, 64));
+    let before_snap = super::audit_logs::snapshot_judge_by_id(&pool, id).await;
 
     let res = sqlx::query(concat!(
         "UPDATE judge_judge SET ",
@@ -2037,6 +2277,21 @@ async fn update_admin_judge(
                 dispatcher.disconnect_judge(&name);
             }
             crate::realtime::emit_judge_status_snapshot(&pool, Some(&name), None).await;
+            let after_snap = super::audit_logs::snapshot_judge_by_id(&pool, id).await;
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "update",
+                    "judge",
+                    id.to_string(),
+                    name.clone(),
+                    format!("Updated judge server {}", name),
+                )
+                .with_snapshots(before_snap, after_snap, true),
+            )
+            .await;
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Judge {} updated", name),
@@ -2052,6 +2307,7 @@ async fn update_admin_judge(
 
 async fn update_judge_auto_start(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(id): Path<i32>,
     crate::error::AppJson(payload): crate::error::AppJson<UpdateJudgeAutoStartPayload>,
@@ -2070,6 +2326,7 @@ async fn update_judge_auto_start(
         None => None,
     };
 
+    let before_snap = super::audit_logs::snapshot_judge_by_id(&pool, id).await;
     let res = sqlx::query(concat!(
         "UPDATE judge_judge SET ",
         " auto_start = $2,",
@@ -2103,6 +2360,21 @@ async fn update_judge_auto_start(
         Ok(Some(row)) => {
             let name: String = row.get("name");
             crate::realtime::emit_judge_status_snapshot(&pool, Some(&name), None).await;
+            let after_snap = super::audit_logs::snapshot_judge_by_id(&pool, id).await;
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "update",
+                    "judge",
+                    id.to_string(),
+                    name.clone(),
+                    format!("Set auto-start={} for judge {}", payload.auto_start, name),
+                )
+                .with_snapshots(before_snap, after_snap, true),
+            )
+            .await;
             Json(serde_json::json!({
                 "status": "success",
                 "message": if payload.auto_start {
@@ -2182,6 +2454,7 @@ async fn start_admin_judge(
 
 async fn regenerate_judge_key(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(id): Path<i32>,
 ) -> impl IntoResponse {
@@ -2224,6 +2497,24 @@ async fn regenerate_judge_key(
             let (judge_yml, outcome) =
                 provision_judge_sync(&name, &plaintext_key, had_container).await;
             crate::realtime::emit_judge_status_snapshot(&pool, Some(&name), None).await;
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "update",
+                    "judge",
+                    id.to_string(),
+                    name.clone(),
+                    format!("Rotated authentication key for judge {}", name),
+                )
+                .with_snapshots(None, None, false)
+                .with_metadata(serde_json::json!({
+                    "event": "auth_key_rotated",
+                    "key_prefix": key_prefix,
+                })),
+            )
+            .await;
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Authentication key rotated for judge {}", name),
@@ -2359,6 +2650,7 @@ async fn provision_judge_container_handler(
 
 async fn delete_admin_judge(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(id): Path<i32>,
 ) -> impl IntoResponse {
@@ -2394,6 +2686,7 @@ async fn delete_admin_judge(
         );
     }
 
+    let before_snap = super::audit_logs::snapshot_judge_by_id(&pool, id).await;
     let res = sqlx::query("DELETE FROM judge_judge WHERE id = $1 RETURNING name")
         .bind(id)
         .fetch_optional(&pool)
@@ -2412,6 +2705,20 @@ async fn delete_admin_judge(
             .await
             .unwrap_or(false);
             crate::realtime::emit_judge_status_snapshot(&pool, None, None).await;
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "delete",
+                    "judge",
+                    id.to_string(),
+                    name.clone(),
+                    format!("Deleted judge server {}", name),
+                )
+                .with_snapshots(before_snap, None, true),
+            )
+            .await;
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Judge {} deleted", name),
@@ -2427,6 +2734,7 @@ async fn delete_admin_judge(
 
 async fn toggle_block_judge(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
@@ -2436,8 +2744,9 @@ async fn toggle_block_judge(
         );
     }
 
+    let before_snap = super::audit_logs::snapshot_judge_by_name(&pool, &name).await;
     let res = sqlx::query(
-        "UPDATE judge_judge SET is_blocked = NOT is_blocked WHERE name = $1 RETURNING is_blocked",
+        "UPDATE judge_judge SET is_blocked = NOT is_blocked WHERE name = $1 RETURNING id, is_blocked",
     )
     .bind(&name)
     .fetch_optional(&pool)
@@ -2445,11 +2754,27 @@ async fn toggle_block_judge(
 
     match res {
         Ok(Some(r)) => {
+            let jid: i32 = r.get("id");
             let is_blocked: bool = r.get("is_blocked");
             if is_blocked && let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
                 dispatcher.disconnect_judge(&name);
             }
             crate::realtime::emit_judge_status_snapshot(&pool, Some(&name), None).await;
+            let after_snap = super::audit_logs::snapshot_judge_by_id(&pool, jid).await;
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "update",
+                    "judge",
+                    jid.to_string(),
+                    name.clone(),
+                    format!("Toggled block={} for judge {}", is_blocked, name),
+                )
+                .with_snapshots(before_snap, after_snap, true),
+            )
+            .await;
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Judge {} block status updated to {}", name, is_blocked),
@@ -2673,6 +2998,7 @@ async fn get_admin_config(
 
 async fn update_admin_config(
     staff: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     crate::error::AppJson(mut payload): crate::error::AppJson<SiteConfig>,
 ) -> impl IntoResponse {
@@ -2683,6 +3009,7 @@ async fn update_admin_config(
         )
         .into_response();
     }
+    let before_snap = super::audit_logs::snapshot_site_settings(&pool).await;
     let current_db_url = super::media::get_media_base_url(&pool).await;
     if let Some(ref requested_url) = payload.media_base_url {
         let trimmed = requested_url.trim().trim_end_matches('/').to_string();
@@ -2772,8 +3099,25 @@ async fn update_admin_config(
             .into_response();
     }
 
-    let mut cfg = SITE_CONFIG.lock().unwrap();
-    *cfg = payload.clone();
+    {
+        let mut cfg = SITE_CONFIG.lock().unwrap();
+        *cfg = payload.clone();
+    }
+    let after_snap = super::audit_logs::snapshot_site_settings(&pool).await;
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &staff,
+            Some(&headers),
+            "update",
+            "site_settings",
+            "global",
+            "Platform Settings",
+            "Updated site configuration",
+        )
+        .with_snapshots(Some(before_snap), Some(after_snap), true),
+    )
+    .await;
     Json(serde_json::json!({
         "status": "success",
         "message": "Configuration updated successfully",
@@ -2825,10 +3169,12 @@ async fn get_admin_settings(
 
 /// `PUT /api/v2/admin/settings`: Validates & persists global settings (`base_url`, limits, flags).
 async fn update_admin_settings(
-    RequireGlobalAdmin(_admin): RequireGlobalAdmin,
+    RequireGlobalAdmin(admin): RequireGlobalAdmin,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<AdminSettingsUpdatePayload>,
 ) -> impl IntoResponse {
+    let before_snap = super::audit_logs::snapshot_site_settings(&pool).await;
     if let Some(ref raw_base) = payload.base_url {
         let validated = match validate_system_base_url(raw_base) {
             Ok(v) => v,
@@ -2913,6 +3259,22 @@ async fn update_admin_settings(
         cfg.media_base_url = Some(media_base);
         cfg.clone()
     };
+
+    let after_snap = super::audit_logs::snapshot_site_settings(&pool).await;
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &admin,
+            Some(&headers),
+            "update",
+            "site_settings",
+            "global",
+            "Platform Settings",
+            "Updated system settings",
+        )
+        .with_snapshots(Some(before_snap), Some(after_snap), true),
+    )
+    .await;
 
     Json(serde_json::json!({
         "status": "success",
@@ -3586,6 +3948,7 @@ pub async fn abort(
 
 async fn ban_user(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<BanUserPayload>,
 ) -> impl IntoResponse {
@@ -3597,6 +3960,7 @@ async fn ban_user(
             .into_response();
     }
 
+    let before_snap = super::audit_logs::snapshot_user_by_username(&pool, &payload.username).await;
     let result = sqlx::query(
         "UPDATE users SET is_banned = TRUE WHERE username = $1 AND is_staff = FALSE AND is_superuser = FALSE AND COALESCE(admin_tier, 'none') <> 'owner' RETURNING id",
     )
@@ -3616,9 +3980,20 @@ async fn ban_user(
             .bind(target_id)
             .bind(serde_json::json!({
                 "banned_user": payload.username,
-                "reason": payload.reason.unwrap_or_else(|| "Violating site rules".into())
+                "reason": payload.reason.clone().unwrap_or_else(|| "Violating site rules".into())
             }))
             .execute(&pool)
+            .await;
+
+            audit_user_mutation(
+                &pool,
+                &user,
+                &headers,
+                target_id,
+                &payload.username,
+                format!("Banned user {}", payload.username),
+                before_snap,
+            )
             .await;
 
             Json(serde_json::json!({
@@ -3639,6 +4014,7 @@ async fn ban_user(
 
 async fn mute_user(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<MuteUserPayload>,
 ) -> impl IntoResponse {
@@ -3650,6 +4026,7 @@ async fn mute_user(
             .into_response();
     }
 
+    let before_snap = super::audit_logs::snapshot_user_by_username(&pool, &payload.username).await;
     let result = sqlx::query(
         "UPDATE users SET is_muted = TRUE WHERE username = $1 AND COALESCE(admin_tier, 'none') <> 'owner' RETURNING id",
     )
@@ -3669,9 +4046,20 @@ async fn mute_user(
             .bind(target_id)
             .bind(serde_json::json!({
                 "muted_user": payload.username,
-                "reason": payload.reason.unwrap_or_else(|| "Spam/inappropriate content".into())
+                "reason": payload.reason.clone().unwrap_or_else(|| "Spam/inappropriate content".into())
             }))
             .execute(&pool)
+            .await;
+
+            audit_user_mutation(
+                &pool,
+                &user,
+                &headers,
+                target_id,
+                &payload.username,
+                format!("Muted user {}", payload.username),
+                before_snap,
+            )
             .await;
 
             Json(serde_json::json!({

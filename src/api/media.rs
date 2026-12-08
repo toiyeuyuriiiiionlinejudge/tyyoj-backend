@@ -310,6 +310,7 @@ pub async fn update_media_base_url_handler(
         }
     };
 
+    let before_snap = super::audit_logs::snapshot_site_settings(&pool).await;
     if let Err(e) = sqlx::query(
         r#"
         INSERT INTO misc_config (key, value, updated_at)
@@ -330,6 +331,22 @@ pub async fn update_media_base_url_handler(
     .bind(user.id)
     .bind(serde_json::json!({ "media_base_url": validated }))
     .execute(&pool)
+    .await;
+
+    let after_snap = super::audit_logs::snapshot_site_settings(&pool).await;
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &user,
+            Some(&headers),
+            "update",
+            "site_settings",
+            "global",
+            "Platform Settings",
+            "Updated media_base_url",
+        )
+        .with_snapshots(Some(before_snap), Some(after_snap), true),
+    )
     .await;
 
     let effective = resolve_effective_base_url(&validated, &headers);
@@ -568,6 +585,28 @@ pub async fn store_media_bytes(
     let relative_url = format!("/media/{}", id);
     let absolute_url = format!("{}{}", effective_base, relative_url);
 
+    crate::audit::record_admin_audit_best_effort(
+        pool,
+        crate::audit::AuditLogInput::for_actor(
+            user,
+            Some(headers),
+            "create",
+            "media",
+            id.clone(),
+            original_filename.clone(),
+            format!("Uploaded media '{}' ({} bytes)", original_filename, file_size),
+        )
+        .with_snapshots(None, None, false)
+        .with_metadata(serde_json::json!({
+            "original_filename": original_filename,
+            "content_type": content_type,
+            "file_size": file_size,
+            "sha256_hash": sha256_hash,
+            "relative_url": relative_url,
+        })),
+    )
+    .await;
+
     (
         StatusCode::CREATED,
         Json(serde_json::json!({
@@ -706,6 +745,7 @@ pub async fn upload_media(
 
 pub async fn delete_media_file(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
@@ -721,15 +761,17 @@ pub async fn delete_media_file(
             .into_response();
     }
 
-    let row = sqlx::query("SELECT uploader_id, stored_path FROM media_files WHERE id = $1")
+    let row = sqlx::query("SELECT uploader_id, stored_path, original_filename, file_size FROM media_files WHERE id = $1")
         .bind(&id)
         .fetch_optional(&pool)
         .await;
 
-    let (uploader_id, stored_path) = match row {
+    let (uploader_id, stored_path, orig_name, file_size) = match row {
         Ok(Some(r)) => (
             r.get::<i64, _>("uploader_id"),
             r.get::<String, _>("stored_path"),
+            r.get::<String, _>("original_filename"),
+            r.get::<i64, _>("file_size"),
         ),
         Ok(None) => {
             return crate::error::sanitized_error(StatusCode::NOT_FOUND, "Media file not found")
@@ -758,6 +800,25 @@ pub async fn delete_media_file(
     }
 
     let _ = tokio::fs::remove_file(&stored_path).await;
+
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &user,
+            Some(&headers),
+            "delete",
+            "media",
+            id.clone(),
+            orig_name.clone(),
+            format!("Deleted media '{}' ({} bytes)", orig_name, file_size),
+        )
+        .with_snapshots(None, None, false)
+        .with_metadata(serde_json::json!({
+            "original_filename": orig_name,
+            "file_size": file_size,
+        })),
+    )
+    .await;
 
     Json(serde_json::json!({
         "status": "success",

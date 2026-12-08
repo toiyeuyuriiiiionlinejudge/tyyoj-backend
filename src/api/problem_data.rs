@@ -12,7 +12,7 @@ use crate::problems::archive_parser::{
 use axum::{
     body::Body,
     extract::{FromRequest, Multipart, Path, Request, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -71,15 +71,15 @@ fn is_supported_checker_filename(filename: &str) -> bool {
         || lower.ends_with(".pp")
 }
 
-struct CompiledCheckerSummary {
-    valid: bool,
-    status: String,
-    compile_time_ms: u64,
-    compiler_output: String,
-    checker_file: String,
+pub(crate) struct CompiledCheckerSummary {
+    pub valid: bool,
+    pub status: String,
+    pub compile_time_ms: u64,
+    pub compiler_output: String,
+    pub checker_file: String,
 }
 
-async fn compile_and_store_problem_checker(
+pub(crate) async fn compile_and_store_problem_checker(
     pool: &PgPool,
     prob: &AuthorizedProblem,
     dest_dir: &StdPath,
@@ -644,6 +644,7 @@ pub async fn download_problem_zip(
 
 pub async fn upload_problem_data_zip(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(code): Path<String>,
     mut multipart: Multipart,
@@ -744,6 +745,8 @@ pub async fn upload_problem_data_zip(
 
     process_archive_and_checker_save(
         &pool,
+        &user,
+        Some(&headers),
         &prob,
         zip_bytes,
         zip_filename,
@@ -756,6 +759,7 @@ pub async fn upload_problem_data_zip(
 
 pub async fn build_problem_data_zip(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(code): Path<String>,
     mut multipart: Multipart,
@@ -825,6 +829,8 @@ pub async fn build_problem_data_zip(
     let zip_filename = format!("{}-data.zip", prob.code);
     process_archive_and_checker_save(
         &pool,
+        &user,
+        Some(&headers),
         &prob,
         Some(zip_bytes),
         zip_filename,
@@ -835,8 +841,11 @@ pub async fn build_problem_data_zip(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn process_archive_and_checker_save(
     pool: &PgPool,
+    actor: &AuthUser,
+    headers: Option<&HeaderMap>,
     prob: &AuthorizedProblem,
     zip_bytes: Option<Vec<u8>>,
     zip_filename: String,
@@ -844,6 +853,8 @@ pub async fn process_archive_and_checker_save(
     auto_populate: bool,
     custom_checker: Option<(String, Vec<u8>)>,
 ) -> Response {
+    let had_zip_upload = zip_bytes.is_some();
+    let before_checker_snap = super::audit_logs::snapshot_problem_checker(pool, &prob.code).await;
     // Load existing state to preserve settings if partial update / auto_populate=false
     let existing = sqlx::query(
         r#"
@@ -1182,7 +1193,9 @@ pub async fn process_archive_and_checker_save(
     }
 
     let mut compile_summary: Option<CompiledCheckerSummary> = None;
+    let mut had_checker_compile = false;
     if let Some((chk_name, chk_bytes)) = compiled_checker_payload {
+        had_checker_compile = true;
         match compile_and_store_problem_checker(pool, prob, &dest_dir, &chk_name, &chk_bytes).await {
             Ok(summary) => compile_summary = Some(summary),
             Err(resp) => return *resp,
@@ -1193,6 +1206,48 @@ pub async fn process_archive_and_checker_save(
         dispatcher.notify_problem_updated(&prob.code);
     }
     crate::utils::redis_cache::invalidate_problem_cache(&prob.code).await;
+
+    let label = format!("{} — {}", prob.code, prob.name);
+    if had_zip_upload {
+        crate::audit::record_admin_audit_best_effort(
+            pool,
+            crate::audit::AuditLogInput::for_actor(
+                actor,
+                headers,
+                "update",
+                "problem_data",
+                prob.code.clone(),
+                label,
+                format!("Uploaded problem data archive '{}' for {}", cur_zip_filename, prob.code),
+            )
+            .with_snapshots(None, None, false)
+            .with_metadata(serde_json::json!({
+                "zip_filename": cur_zip_filename,
+                "zip_size": cur_zip_size,
+                "archive_format": cur_format,
+                "file_count": cur_archive_files.len(),
+                "checker": cur_checker,
+                "custom_checker_file": cur_custom_checker,
+            })),
+        )
+        .await;
+    } else if had_checker_compile {
+        let after_checker_snap = super::audit_logs::snapshot_problem_checker(pool, &prob.code).await;
+        crate::audit::record_admin_audit_best_effort(
+            pool,
+            crate::audit::AuditLogInput::for_actor(
+                actor,
+                headers,
+                "update",
+                "problem_checker",
+                prob.code.clone(),
+                label,
+                format!("Updated custom checker for problem {}", prob.code),
+            )
+            .with_snapshots(before_checker_snap, after_checker_snap, true),
+        )
+        .await;
+    }
 
     match load_problem_data_response(pool, prob).await {
         Ok(mut json) => {
@@ -1211,6 +1266,7 @@ pub async fn process_archive_and_checker_save(
 
 pub async fn save_problem_data(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(code): Path<String>,
     crate::error::AppJson(payload): crate::error::AppJson<SaveProblemDataPayload>,
@@ -1219,6 +1275,9 @@ pub async fn save_problem_data(
         Ok(p) => p,
         Err(resp) => return *resp,
     };
+    let before_checker_snap = super::audit_logs::snapshot_problem_checker(&pool, &prob.code).await;
+    let had_testcases_change = payload.testcases.is_some();
+    let requested_tc_count = payload.testcases.as_ref().map(|v| v.len()).unwrap_or(0);
 
     let validated_tc_vis = match payload.testcase_visibility.as_deref() {
         Some(v) => match super::problem_meta::validate_testcase_vis(v) {
@@ -1647,6 +1706,57 @@ pub async fn save_problem_data(
     }
     crate::utils::redis_cache::invalidate_problem_cache(&prob.code).await;
 
+    let after_checker_snap = super::audit_logs::snapshot_problem_checker(&pool, &prob.code).await;
+    let label = format!("{} — {}", prob.code, prob.name);
+    if clear_zip {
+        crate::audit::record_admin_audit_best_effort(
+            &pool,
+            crate::audit::AuditLogInput::for_actor(
+                &user,
+                Some(&headers),
+                "update",
+                "problem_data",
+                prob.code.clone(),
+                label,
+                format!("Cleared ZIP data archive for problem {}", prob.code),
+            )
+            .with_snapshots(None, None, false)
+            .with_metadata(serde_json::json!({ "clear_zip": true })),
+        )
+        .await;
+    } else if before_checker_snap != after_checker_snap {
+        crate::audit::record_admin_audit_best_effort(
+            &pool,
+            crate::audit::AuditLogInput::for_actor(
+                &user,
+                Some(&headers),
+                "update",
+                "problem_checker",
+                prob.code.clone(),
+                label,
+                format!("Updated checker & judge settings for problem {}", prob.code),
+            )
+            .with_snapshots(before_checker_snap, after_checker_snap, true),
+        )
+        .await;
+    } else if had_testcases_change {
+        crate::audit::record_admin_audit_best_effort(
+            &pool,
+            crate::audit::AuditLogInput::for_actor(
+                &user,
+                Some(&headers),
+                "update",
+                "problem_data",
+                prob.code.clone(),
+                label,
+                format!("Updated testcase configuration for problem {}", prob.code),
+            )
+            .with_snapshots(None, None, false)
+            .with_metadata(serde_json::json!({ "testcase_count": requested_tc_count })),
+        )
+        .await;
+    }
+
     match load_problem_data_response(&pool, &prob).await {
         Ok(mut json) => {
             if let (Some(obj), Some(ref sum)) = (json.as_object_mut(), compile_summary) {
@@ -1674,6 +1784,8 @@ pub async fn upload_problem_checker(
         Ok(p) => p,
         Err(resp) => return *resp,
     };
+    let req_headers = req.headers().clone();
+    let before_checker_snap = super::audit_logs::snapshot_problem_checker(&pool, &prob.code).await;
 
     let is_multipart = req
         .headers()
@@ -1944,6 +2056,28 @@ pub async fn upload_problem_checker(
         dispatcher.notify_problem_updated(&prob.code);
     }
     crate::utils::redis_cache::invalidate_problem_cache(&prob.code).await;
+
+    let after_checker_snap = super::audit_logs::snapshot_problem_checker(&pool, &prob.code).await;
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &user,
+            Some(&req_headers),
+            "update",
+            "problem_checker",
+            prob.code.clone(),
+            format!("{} — {}", prob.code, prob.name),
+            format!("Updated custom checker '{}' ({})", summary.checker_file, summary.status),
+        )
+        .with_snapshots(before_checker_snap, after_checker_snap, true)
+        .with_metadata(serde_json::json!({
+            "valid": summary.valid,
+            "status": summary.status,
+            "compile_time_ms": summary.compile_time_ms,
+            "checker_file": summary.checker_file,
+        })),
+    )
+    .await;
 
     let full_data = load_problem_data_response(&pool, &prob)
         .await

@@ -7,7 +7,7 @@ use crate::permissions::{AuthUser, RequireStaff};
 use crate::utils::sanitize::{reject_and_sanitize_rich, reject_script_injection};
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -751,6 +751,7 @@ pub async fn list_admin_users(
 /// `POST /api/v2/admin/users`: Creates a new account with profile, RBAC groups, permissions, and quota.
 pub async fn create_admin_user(
     RequireStaff(actor): RequireStaff,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     AppJson(payload): AppJson<AdminCreateUserPayload>,
 ) -> impl IntoResponse {
@@ -955,6 +956,22 @@ pub async fn create_admin_user(
     }
     crate::utils::redis_cache::invalidate_rankings_cache().await;
 
+    let after_snap = super::audit_logs::snapshot_user_by_id(&pool, new_id).await;
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &actor,
+            Some(&headers),
+            "create",
+            "user",
+            new_id.to_string(),
+            username.clone(),
+            format!("Created user account '{}' (tier: {})", username, admin_tier),
+        )
+        .with_snapshots(None, after_snap, false),
+    )
+    .await;
+
     match load_user_detail_json(&pool, new_id).await {
         Ok(Some(detail)) => (
             StatusCode::CREATED,
@@ -988,6 +1005,7 @@ pub async fn get_admin_user(
 /// `PUT /api/v2/admin/users/{id}`: Transactional update of account, profile, moderation, security, and groups/perms.
 pub async fn update_admin_user(
     RequireStaff(actor): RequireStaff,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(target_id): Path<i32>,
     AppJson(payload): AppJson<AdminUpdateUserPayload>,
@@ -995,6 +1013,8 @@ pub async fn update_admin_user(
     if let Err(resp) = ensure_user_perm(&actor, "change_user") {
         return *resp;
     }
+
+    let before_snap = super::audit_logs::snapshot_user_by_id(&pool, target_id).await;
 
     let existing = sqlx::query(
         r#"
@@ -1334,6 +1354,22 @@ pub async fn update_admin_user(
         return sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
     }
 
+    let after_snap = super::audit_logs::snapshot_user_by_id(&pool, target_id).await;
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &actor,
+            Some(&headers),
+            "update",
+            "user",
+            target_id.to_string(),
+            new_username.clone(),
+            format!("Updated user account '{}' (tier: {})", new_username, next_tier_str),
+        )
+        .with_snapshots(before_snap, after_snap, true),
+    )
+    .await;
+
     let effective_ban_reason = payload
         .ban_reason
         .as_deref()
@@ -1358,6 +1394,7 @@ pub async fn update_admin_user(
 /// `POST /api/v2/admin/users/{id}/password`: Admin password reset + immediate session revocation.
 pub async fn reset_admin_user_password(
     RequireStaff(actor): RequireStaff,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(target_id): Path<i32>,
     AppJson(payload): AppJson<AdminResetPasswordPayload>,
@@ -1414,6 +1451,22 @@ pub async fn reset_admin_user_password(
     .execute(&pool)
     .await;
 
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &actor,
+            Some(&headers),
+            "update",
+            "user",
+            target_id.to_string(),
+            username.clone(),
+            format!("Reset password and revoked sessions for user {}", username),
+        )
+        .with_snapshots(None, None, false)
+        .with_metadata(serde_json::json!({ "event": "password_reset" })),
+    )
+    .await;
+
     Json(serde_json::json!({
         "status": "success",
         "message": "Password reset cleanly and active sessions revoked.",
@@ -1424,6 +1477,7 @@ pub async fn reset_admin_user_password(
 /// `POST /api/v2/admin/users/{id}/reset-2fa`: Disables TOTP 2FA and clears secret/backup codes.
 pub async fn reset_admin_user_2fa(
     RequireStaff(actor): RequireStaff,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(target_id): Path<i32>,
 ) -> impl IntoResponse {
@@ -1463,6 +1517,29 @@ pub async fn reset_admin_user_2fa(
     .bind(actor.id)
     .bind(target_id)
     .execute(&pool)
+    .await;
+
+    let uname: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+        .bind(target_id)
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| target_id.to_string());
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &actor,
+            Some(&headers),
+            "update",
+            "user",
+            target_id.to_string(),
+            uname.clone(),
+            format!("Reset TOTP 2FA for user {}", uname),
+        )
+        .with_snapshots(None, None, false)
+        .with_metadata(serde_json::json!({ "event": "totp_2fa_reset" })),
+    )
     .await;
 
     Json(serde_json::json!({
@@ -1550,6 +1627,7 @@ pub async fn clear_admin_user_avatar(
 /// `DELETE /api/v2/admin/users/{id}`: Deletes a non-owner, non-self user account cleanly.
 pub async fn delete_admin_user(
     RequireStaff(actor): RequireStaff,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(target_id): Path<i32>,
 ) -> impl IntoResponse {
@@ -1582,6 +1660,7 @@ pub async fn delete_admin_user(
         .into_response();
     }
 
+    let before_snap = super::audit_logs::snapshot_user_by_id(&pool, target_id).await;
     revoke_all_user_sessions(&pool, target_id).await;
     if let Err(e) = sqlx::query("DELETE FROM users WHERE id = $1")
         .bind(target_id)
@@ -1598,6 +1677,20 @@ pub async fn delete_admin_user(
     .bind(target_id)
     .bind(serde_json::json!({ "username": target_username }))
     .execute(&pool)
+    .await;
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &actor,
+            Some(&headers),
+            "delete",
+            "user",
+            target_id.to_string(),
+            target_username.clone(),
+            format!("Deleted user account '{}'", target_username),
+        )
+        .with_snapshots(before_snap, None, false),
+    )
     .await;
     crate::utils::redis_cache::invalidate_rankings_cache().await;
 

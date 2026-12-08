@@ -11,7 +11,12 @@ use super::podman_util::{
 };
 use crate::error::{redact_secrets, AppError, AppJson, ErrorDiagnostics};
 use crate::permissions::RequireOwner;
-use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
@@ -1353,6 +1358,40 @@ fn to_dto(cfg: &StoredCloudflared, runtime: CloudflaredRuntimeStatus) -> Cloudfl
     }
 }
 
+fn cloudflared_audit_snapshot(cfg: &StoredCloudflared) -> serde_json::Value {
+    serde_json::json!({
+        "enabled": cfg.enabled,
+        "auth_mode": cfg.auth_mode,
+        "has_token": !cfg.tunnel_token_encrypted.is_empty(),
+        "tunnel_token": if cfg.tunnel_token_encrypted.is_empty() { "" } else { "[REDACTED]" },
+        "has_credentials": !cfg.credentials_json_encrypted.is_empty(),
+        "credentials_json": if cfg.credentials_json_encrypted.is_empty() { "" } else { "[REDACTED]" },
+        "tunnel_id": cfg.tunnel_id,
+        "protocol": cfg.protocol,
+        "edge_ip_version": cfg.edge_ip_version,
+        "ha_connections": cfg.ha_connections,
+        "loglevel": cfg.loglevel,
+        "transport_loglevel": cfg.transport_loglevel,
+        "metrics_enabled": cfg.metrics_enabled,
+        "metrics_port": cfg.metrics_port,
+        "no_autoupdate": cfg.no_autoupdate,
+        "grace_period_seconds": cfg.grace_period_seconds,
+        "retries": cfg.retries,
+        "warp_routing_enabled": cfg.warp_routing_enabled,
+        "connect_timeout_seconds": cfg.connect_timeout_seconds,
+        "tls_timeout_seconds": cfg.tls_timeout_seconds,
+        "tcp_keepalive_seconds": cfg.tcp_keepalive_seconds,
+        "keepalive_connections": cfg.keepalive_connections,
+        "keepalive_timeout_seconds": cfg.keepalive_timeout_seconds,
+        "no_tls_verify": cfg.no_tls_verify,
+        "origin_server_name": cfg.origin_server_name,
+        "http_host_header": cfg.http_host_header,
+        "disable_chunked_encoding": cfg.disable_chunked_encoding,
+        "proxy_address": cfg.proxy_address,
+        "ingress_rules": cfg.ingress_rules,
+    })
+}
+
 /// `GET /api/v2/admin/cloudflared`: Returns owner-only Cloudflare Tunnel config (secrets masked) & Podman runtime state.
 pub async fn get_cloudflared_config(
     RequireOwner(_owner): RequireOwner,
@@ -1380,7 +1419,8 @@ pub async fn get_cloudflared_config(
 
 /// `PUT /api/v2/admin/cloudflared`: Validates, encrypts secrets, persists config, writes YAML, and reconciles `tyyoj-cloudflared`.
 pub async fn update_cloudflared_config(
-    RequireOwner(_owner): RequireOwner,
+    RequireOwner(owner): RequireOwner,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     AppJson(payload): AppJson<UpdateCloudflaredPayload>,
 ) -> impl IntoResponse {
@@ -1397,6 +1437,7 @@ pub async fn update_cloudflared_config(
         }
     };
 
+    let before_snap = cloudflared_audit_snapshot(&existing);
     let (mut next, tok_override, creds_override) = match validate_and_merge(&existing, payload) {
         Ok(v) => v,
         Err(msg) => {
@@ -1520,6 +1561,26 @@ pub async fn update_cloudflared_config(
         Ok(rt) => rt,
         Err(app_err) => return app_err.into_response(),
     };
+
+    let after_snap = cloudflared_audit_snapshot(&next);
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &owner,
+            Some(&headers),
+            "update",
+            "cloudflared",
+            "tunnel",
+            "Cloudflare Tunnel Configuration",
+            if next.enabled {
+                "Updated Cloudflare Tunnel configuration (enabled)"
+            } else {
+                "Updated Cloudflare Tunnel configuration (disabled)"
+            },
+        )
+        .with_snapshots(Some(before_snap), Some(after_snap), false),
+    )
+    .await;
 
     Json(serde_json::json!({
         "status": "success",

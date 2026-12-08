@@ -2396,6 +2396,7 @@ pub async fn get_contest(
 /// and admin manager (`POST /api/v2/admin/contests`).
 pub async fn create_contest_inner(
     user: &AuthUser,
+    headers: Option<&HeaderMap>,
     pool: &PgPool,
     payload: ContestFullPayload,
     default_public: bool,
@@ -2709,6 +2710,28 @@ pub async fn create_contest_inner(
 
     crate::realtime::emit_contest_update(Some(&key), "created");
 
+    let after_snap = super::audit_logs::snapshot_contest(pool, &key).await;
+    let label = after_snap
+        .as_ref()
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(|n| format!("{} — {}", key, n))
+        .unwrap_or_else(|| key.clone());
+    crate::audit::record_admin_audit_best_effort(
+        pool,
+        crate::audit::AuditLogInput::for_actor(
+            user,
+            headers,
+            "create",
+            "contest",
+            key.clone(),
+            label,
+            format!("Created contest {}", key),
+        )
+        .with_snapshots(None, after_snap, true),
+    )
+    .await;
+
     (
         success_status,
         Json(serde_json::json!({
@@ -2724,6 +2747,7 @@ pub async fn create_contest_inner(
 /// `POST /api/v2/contests` & `POST /api/v2/contests/create` (permission/org-admin guarded user contest creation).
 pub async fn create_user_contest(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<ContestFullPayload>,
 ) -> impl IntoResponse {
@@ -2746,7 +2770,7 @@ pub async fn create_user_contest(
     }
 
     // Non-staff creators default public = false unless explicitly set; allow org admins cleanly
-    create_contest_inner(&user, &pool, payload, false, StatusCode::CREATED).await
+    create_contest_inner(&user, Some(&headers), &pool, payload, false, StatusCode::CREATED).await
 }
 
 async fn register_contest_impl(
@@ -4106,18 +4130,20 @@ pub async fn get_admin_contest(
 /// `POST /api/v2/admin/contests`
 pub async fn create_admin_contest(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<ContestFullPayload>,
 ) -> impl IntoResponse {
     if !has_admin_contest_entry(&user) {
         return forbidden("Staff or contest management permission required.");
     }
-    create_contest_inner(&user, &pool, payload, false, StatusCode::OK).await
+    create_contest_inner(&user, Some(&headers), &pool, payload, false, StatusCode::OK).await
 }
 
 /// `PUT /api/v2/admin/contests/{key}`
 pub async fn update_admin_contest(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(key): Path<String>,
     crate::error::AppJson(payload): crate::error::AppJson<ContestFullPayload>,
@@ -4147,6 +4173,7 @@ pub async fn update_admin_contest(
     if !can_user_edit_contest(&pool, cid, cur_org_id, &user).await {
         return forbidden("You do not have permission to edit this contest.");
     }
+    let before_snap = super::audit_logs::snapshot_contest(&pool, &key).await;
     if let Some(Some(new_oid)) = payload.organization_id
         && !is_org_admin_user(&pool, new_oid as i32, &user).await
     {
@@ -4489,6 +4516,28 @@ pub async fn update_admin_contest(
     let final_key = new_key.unwrap_or(key);
     crate::realtime::emit_contest_update(Some(&final_key), "updated");
 
+    let after_snap = super::audit_logs::snapshot_contest(&pool, &final_key).await;
+    let label = after_snap
+        .as_ref()
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+        .filter(|s| !s.is_empty())
+        .map(|n| format!("{} — {}", final_key, n))
+        .unwrap_or_else(|| final_key.clone());
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &user,
+            Some(&headers),
+            "update",
+            "contest",
+            final_key.clone(),
+            label,
+            format!("Updated contest {}", final_key),
+        )
+        .with_snapshots(before_snap, after_snap, true),
+    )
+    .await;
+
     Json(serde_json::json!({
         "status": "success",
         "message": format!("Contest {} updated", final_key),
@@ -4500,6 +4549,7 @@ pub async fn update_admin_contest(
 /// `DELETE /api/v2/admin/contests/{key}` (soft-delete by default; `?hard=true` permanently deletes).
 pub async fn delete_admin_contest(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(key): Path<String>,
     Query(q): Query<DeleteContestQuery>,
@@ -4518,7 +4568,9 @@ pub async fn delete_admin_contest(
         return forbidden("You do not have permission to delete this contest.");
     }
 
-    let res = if q.hard.unwrap_or(false) {
+    let before_snap = super::audit_logs::snapshot_contest(&pool, &key).await;
+    let is_hard = q.hard.unwrap_or(false);
+    let res = if is_hard {
         sqlx::query("DELETE FROM contests WHERE id = $1")
             .bind(cid)
             .execute(&pool)
@@ -4533,6 +4585,35 @@ pub async fn delete_admin_contest(
     match res {
         Ok(r) if r.rows_affected() > 0 => {
             crate::realtime::emit_contest_update(Some(&key), "deleted");
+            let after_snap = if is_hard {
+                None
+            } else {
+                super::audit_logs::snapshot_contest(&pool, &key).await
+            };
+            let label = before_snap
+                .as_ref()
+                .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+                .filter(|s| !s.is_empty())
+                .map(|n| format!("{} — {}", key, n))
+                .unwrap_or_else(|| key.clone());
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "delete",
+                    "contest",
+                    key.clone(),
+                    label,
+                    if is_hard {
+                        format!("Permanently deleted contest {}", key)
+                    } else {
+                        format!("Soft-deleted contest {}", key)
+                    },
+                )
+                .with_snapshots(before_snap, after_snap, true),
+            )
+            .await;
             Json(serde_json::json!({
                 "status": "success",
                 "message": format!("Contest {} deleted", key)
@@ -4547,6 +4628,7 @@ pub async fn delete_admin_contest(
 /// `POST /api/v2/admin/contests/recover`: Restore soft-deleted contests (`deleted_at = NULL`).
 pub async fn recover_admin_contests(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     body: axum::body::Bytes,
 ) -> impl IntoResponse {
@@ -4592,6 +4674,7 @@ pub async fn recover_admin_contests(
             k.clone()
         };
 
+        let before_snap = super::audit_logs::snapshot_contest(&pool, &k).await;
         if sqlx::query(
             "UPDATE contests SET key = $2, deleted_at = NULL, updated_at = NOW() WHERE id = $1",
         )
@@ -4601,6 +4684,27 @@ pub async fn recover_admin_contests(
         .await
         .is_ok()
         {
+            let after_snap = super::audit_logs::snapshot_contest(&pool, &restored_key).await;
+            let label = after_snap
+                .as_ref()
+                .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+                .filter(|s| !s.is_empty())
+                .map(|n| format!("{} — {}", restored_key, n))
+                .unwrap_or_else(|| restored_key.clone());
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &user,
+                    Some(&headers),
+                    "update",
+                    "contest",
+                    restored_key.clone(),
+                    label,
+                    format!("Recovered deleted contest {}", restored_key),
+                )
+                .with_snapshots(before_snap, after_snap, true),
+            )
+            .await;
             recovered.push(restored_key);
         }
     }
@@ -4651,6 +4755,7 @@ pub async fn rate_all_contests(user: AuthUser, State(pool): State<PgPool>) -> im
 /// `POST /api/v2/admin/contests/{key}/clone`: Duplicate contest metadata, translations, and problem set under a new key.
 pub async fn clone_contest(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(key): Path<String>,
     body: axum::body::Bytes,
@@ -4820,6 +4925,23 @@ pub async fn clone_contest(
 
     crate::realtime::emit_contest_update(Some(&new_key), "cloned");
 
+    let after_snap = super::audit_logs::snapshot_contest(&pool, &new_key).await;
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &user,
+            Some(&headers),
+            "create",
+            "contest",
+            new_key.clone(),
+            format!("{} — {}", new_key, new_name),
+            format!("Cloned contest {} to {}", key, new_key),
+        )
+        .with_snapshots(None, after_snap, true)
+        .with_metadata(serde_json::json!({ "cloned_from_key": key })),
+    )
+    .await;
+
     (
         StatusCode::CREATED,
         Json(serde_json::json!({
@@ -4835,6 +4957,7 @@ pub async fn clone_contest(
 /// `POST /api/v2/admin/contests/{key}/make-problems-public`: Mark all problems in the contest as `is_public = TRUE`.
 pub async fn make_problems_public(
     user: AuthUser,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(key): Path<String>,
 ) -> impl IntoResponse {
@@ -4863,6 +4986,20 @@ pub async fn make_problems_public(
         return forbidden("You do not have permission to publish problems for this contest.");
     }
 
+    let target_codes: Vec<String> = sqlx::query_scalar(
+        "SELECT p.code FROM problems p JOIN contest_problems cp ON cp.problem_id = p.id WHERE cp.contest_id = $1 AND p.is_public = FALSE ORDER BY p.code ASC",
+    )
+    .bind(contest_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap_or_default();
+    let mut before_map = std::collections::HashMap::with_capacity(target_codes.len());
+    for c in &target_codes {
+        if let Some(snap) = super::audit_logs::snapshot_problem(&pool, c).await {
+            before_map.insert(c.clone(), snap);
+        }
+    }
+
     let res = sqlx::query_scalar::<_, String>(
         "UPDATE problems SET is_public = TRUE WHERE id IN (SELECT problem_id FROM contest_problems WHERE contest_id = $1) RETURNING code",
     )
@@ -4874,6 +5011,29 @@ pub async fn make_problems_public(
         Ok(codes) => {
             for code in &codes {
                 crate::utils::redis_cache::invalidate_problem_cache(code).await;
+                if let Some(before_snap) = before_map.remove(code) {
+                    let after_snap = super::audit_logs::snapshot_problem(&pool, code).await;
+                    let label = after_snap
+                        .as_ref()
+                        .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+                        .filter(|s| !s.is_empty())
+                        .map(|n| format!("{} — {}", code, n))
+                        .unwrap_or_else(|| code.clone());
+                    crate::audit::record_admin_audit_best_effort(
+                        &pool,
+                        crate::audit::AuditLogInput::for_actor(
+                            &user,
+                            Some(&headers),
+                            "update",
+                            "problem",
+                            code.clone(),
+                            label,
+                            format!("Published problem {} via contest {} make-problems-public", code, key),
+                        )
+                        .with_snapshots(Some(before_snap), after_snap, true),
+                    )
+                    .await;
+                }
             }
             crate::realtime::emit_contest_update(Some(&key), "problems_public");
             Json(serde_json::json!({

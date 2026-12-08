@@ -2397,6 +2397,7 @@ pub async fn get_admin_organization(
 
 pub async fn create_admin_organization(
     RequireStaff(staff): RequireStaff,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     crate::error::AppJson(payload): crate::error::AppJson<AdminFullOrgPayload>,
 ) -> impl IntoResponse {
@@ -2511,6 +2512,22 @@ pub async fn create_admin_organization(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
 
+    let after_snap = super::audit_logs::snapshot_organization(&pool, &slug).await;
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &staff,
+            Some(&headers),
+            "create",
+            "organization",
+            slug.clone(),
+            format!("{} ({})", name, slug),
+            format!("Created organization '{}'", slug),
+        )
+        .with_snapshots(None, after_snap, true),
+    )
+    .await;
+
     Json(serde_json::json!({
         "status": "success",
         "message": format!("Organization {} created successfully", slug),
@@ -2522,6 +2539,7 @@ pub async fn create_admin_organization(
 
 pub async fn update_admin_organization(
     RequireStaff(staff): RequireStaff,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(slug): Path<String>,
     crate::error::AppJson(payload): crate::error::AppJson<AdminFullOrgPayload>,
@@ -2529,6 +2547,7 @@ pub async fn update_admin_organization(
     if !is_org_site_admin(&staff) {
         return err_resp(StatusCode::FORBIDDEN, "Site organization management permission required");
     }
+    let before_snap = super::audit_logs::snapshot_organization(&pool, &slug).await;
     if let Some(ref logo) = payload.logo_override_image {
         if let Err(msg) = validate_logo_url(logo) {
             return bad_req(msg);
@@ -2640,6 +2659,27 @@ pub async fn update_admin_organization(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
 
+    let after_snap = super::audit_logs::snapshot_organization(&pool, &slug).await;
+    let label = after_snap
+        .as_ref()
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+        .map(|n| format!("{} ({})", n, slug))
+        .unwrap_or_else(|| slug.clone());
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &staff,
+            Some(&headers),
+            "update",
+            "organization",
+            slug.clone(),
+            label,
+            format!("Updated organization '{}'", slug),
+        )
+        .with_snapshots(before_snap, after_snap, true),
+    )
+    .await;
+
     Json(serde_json::json!({
         "status": "success",
         "message": format!("Organization {} updated successfully", slug),
@@ -2651,22 +2691,45 @@ pub async fn update_admin_organization(
 
 pub async fn delete_admin_organization(
     RequireStaff(staff): RequireStaff,
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(slug): Path<String>,
 ) -> impl IntoResponse {
     if !is_org_site_admin(&staff) {
         return err_resp(StatusCode::FORBIDDEN, "Site organization management permission required");
     }
+    let before_snap = super::audit_logs::snapshot_organization(&pool, &slug).await;
     match sqlx::query("DELETE FROM organizations WHERE slug = $1")
         .bind(&slug)
         .execute(&pool)
         .await
     {
-        Ok(r) if r.rows_affected() > 0 => Json(serde_json::json!({
-            "status": "success",
-            "message": format!("Organization {} deleted successfully", slug)
-        }))
-        .into_response(),
+        Ok(r) if r.rows_affected() > 0 => {
+            let label = before_snap
+                .as_ref()
+                .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+                .map(|n| format!("{} ({})", n, slug))
+                .unwrap_or_else(|| slug.clone());
+            crate::audit::record_admin_audit_best_effort(
+                &pool,
+                crate::audit::AuditLogInput::for_actor(
+                    &staff,
+                    Some(&headers),
+                    "delete",
+                    "organization",
+                    slug.clone(),
+                    label,
+                    format!("Deleted organization '{}'", slug),
+                )
+                .with_snapshots(before_snap, None, true),
+            )
+            .await;
+            Json(serde_json::json!({
+                "status": "success",
+                "message": format!("Organization {} deleted successfully", slug)
+            }))
+            .into_response()
+        }
         Ok(_) => err_resp(StatusCode::NOT_FOUND, "Organization not found"),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e),
     }

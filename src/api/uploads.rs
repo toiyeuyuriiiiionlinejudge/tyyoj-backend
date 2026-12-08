@@ -552,6 +552,8 @@ pub async fn complete_chunked_upload(
 
     let resp = super::problem_data::process_archive_and_checker_save(
         &pool,
+        &user,
+        Some(&headers),
         &prob,
         Some(final_bytes),
         filename,
