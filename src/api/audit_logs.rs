@@ -643,6 +643,8 @@ pub(crate) async fn snapshot_user_by_id(pool: &PgPool, user_id: i32) -> Option<V
         r#"
         SELECT u.id, u.username, u.email, u.is_active, u.is_staff, u.is_superuser,
                u.is_banned, u.is_muted, u.admin_tier, u.media_quota_bytes,
+               u.pvp_points, u.checkin_streak, u.checkin_best_streak, u.last_checkin_date,
+               u.pvp_ready_miss_count, u.pvp_queue_ban_until,
                COALESCE(p.display_rank, 'user') AS display_rank,
                COALESCE(p.rating, 0) AS rating,
                COALESCE(p.about, '') AS about
@@ -670,22 +672,36 @@ pub(crate) async fn snapshot_user_by_id(pool: &PgPool, user_id: i32) -> Option<V
     .await
     .unwrap_or_default();
 
-    Some(sanitize_audit_snapshot(json!({
-        "id": row.get::<i32, _>("id"),
-        "username": row.get::<String, _>("username"),
-        "email": row.get::<String, _>("email"),
-        "is_active": row.get::<bool, _>("is_active"),
-        "is_staff": row.get::<bool, _>("is_staff"),
-        "is_superuser": row.get::<bool, _>("is_superuser"),
-        "is_banned": row.get::<bool, _>("is_banned"),
-        "is_muted": row.get::<bool, _>("is_muted"),
-        "admin_tier": row.get::<String, _>("admin_tier"),
-        "media_quota_bytes": row.get::<Option<i64>, _>("media_quota_bytes"),
-        "display_rank": row.get::<String, _>("display_rank"),
-        "rating": row.get::<i32, _>("rating"),
-        "about": row.get::<String, _>("about"),
-        "permissions": perms,
-    })))
+    let mut snap = serde_json::Map::new();
+    snap.insert("id".into(), json!(row.get::<i32, _>("id")));
+    snap.insert("username".into(), json!(row.get::<String, _>("username")));
+    snap.insert("email".into(), json!(row.get::<String, _>("email")));
+    snap.insert("is_active".into(), json!(row.get::<bool, _>("is_active")));
+    snap.insert("is_staff".into(), json!(row.get::<bool, _>("is_staff")));
+    snap.insert("is_superuser".into(), json!(row.get::<bool, _>("is_superuser")));
+    snap.insert("is_banned".into(), json!(row.get::<bool, _>("is_banned")));
+    snap.insert("is_muted".into(), json!(row.get::<bool, _>("is_muted")));
+    snap.insert("admin_tier".into(), json!(row.get::<String, _>("admin_tier")));
+    snap.insert("media_quota_bytes".into(), json!(row.get::<Option<i64>, _>("media_quota_bytes")));
+    snap.insert("pvp_points".into(), json!(row.get::<i32, _>("pvp_points")));
+    snap.insert("checkin_streak".into(), json!(row.get::<i32, _>("checkin_streak")));
+    snap.insert("checkin_best_streak".into(), json!(row.get::<i32, _>("checkin_best_streak")));
+    snap.insert(
+        "last_checkin_date".into(),
+        json!(row
+            .get::<Option<NaiveDate>, _>("last_checkin_date")
+            .map(|d| d.format("%Y-%m-%d").to_string())),
+    );
+    snap.insert("pvp_ready_miss_count".into(), json!(row.get::<i32, _>("pvp_ready_miss_count")));
+    snap.insert(
+        "pvp_queue_ban_until".into(),
+        json!(row.get::<Option<DateTime<Utc>>, _>("pvp_queue_ban_until")),
+    );
+    snap.insert("display_rank".into(), json!(row.get::<String, _>("display_rank")));
+    snap.insert("rating".into(), json!(row.get::<i32, _>("rating")));
+    snap.insert("about".into(), json!(row.get::<String, _>("about")));
+    snap.insert("permissions".into(), json!(perms));
+    Some(sanitize_audit_snapshot(Value::Object(snap)))
 }
 
 /// Captures a user snapshot by username.
@@ -712,26 +728,30 @@ pub(crate) async fn snapshot_site_settings(pool: &PgPool) -> Value {
     cfg.media_base_url = Some(media_base_url.clone());
     cfg.base_url = Some(effective_base_url.clone());
 
-    sanitize_audit_snapshot(json!({
-        "site_name": cfg.site_name,
-        "site_code": cfg.site_code,
-        "default_time_limit": cfg.default_time_limit,
-        "default_memory_limit": cfg.default_memory_limit,
-        "registration_open": cfg.registration_open,
-        "submissions_open": cfg.submissions_open,
-        "theme_default": cfg.theme_default,
-        "max_submission_size_kb": cfg.max_submission_size_kb,
-        "media_base_url": media_base_url,
-        "configured_base_url": configured_base_url,
-        "base_url": effective_base_url,
-        "pvp_enabled": pvp_cfg.enabled,
-        "pvp_1v1_stake_points": pvp_cfg.stake_points,
-        "pvp_1v1_draw_penalty_points": pvp_cfg.draw_penalty_points,
-        "pvp_1v1_duration_secs": pvp_cfg.duration_secs,
-        "pvp_disconnect_grace_secs": pvp_cfg.disconnect_grace_secs,
-        "pvp_wrong_sub_penalty_secs": pvp_cfg.wrong_sub_penalty_secs,
-        "daily_checkin_rewards": pvp_cfg.daily_checkin_rewards,
-    }))
+    let mut snap = serde_json::Map::new();
+    snap.insert("site_name".into(), json!(cfg.site_name));
+    snap.insert("site_code".into(), json!(cfg.site_code));
+    snap.insert("default_time_limit".into(), json!(cfg.default_time_limit));
+    snap.insert("default_memory_limit".into(), json!(cfg.default_memory_limit));
+    snap.insert("registration_open".into(), json!(cfg.registration_open));
+    snap.insert("submissions_open".into(), json!(cfg.submissions_open));
+    snap.insert("theme_default".into(), json!(cfg.theme_default));
+    snap.insert("max_submission_size_kb".into(), json!(cfg.max_submission_size_kb));
+    snap.insert("media_base_url".into(), json!(media_base_url));
+    snap.insert("configured_base_url".into(), json!(configured_base_url));
+    snap.insert("base_url".into(), json!(effective_base_url));
+    snap.insert("pvp_enabled".into(), json!(pvp_cfg.enabled));
+    snap.insert("checkin_enabled".into(), json!(pvp_cfg.checkin_enabled));
+    snap.insert("pvp_1v1_stake_points".into(), json!(pvp_cfg.stake_points));
+    snap.insert("pvp_1v1_draw_penalty_points".into(), json!(pvp_cfg.draw_penalty_points));
+    snap.insert("pvp_1v1_duration_secs".into(), json!(pvp_cfg.duration_secs));
+    snap.insert("pvp_disconnect_grace_secs".into(), json!(pvp_cfg.disconnect_grace_secs));
+    snap.insert("pvp_wrong_sub_penalty_secs".into(), json!(pvp_cfg.wrong_sub_penalty_secs));
+    snap.insert("pvp_ready_check_secs".into(), json!(pvp_cfg.ready_check_secs));
+    snap.insert("pvp_ready_penalty_base_secs".into(), json!(pvp_cfg.ready_penalty_base_secs));
+    snap.insert("pvp_ready_penalty_max_secs".into(), json!(pvp_cfg.ready_penalty_max_secs));
+    snap.insert("daily_checkin_rewards".into(), json!(pvp_cfg.daily_checkin_rewards));
+    sanitize_audit_snapshot(Value::Object(snap))
 }
 
 /// Captures judge configuration snapshot (strictly excluding `auth_key*` secret fields).
@@ -2753,6 +2773,54 @@ async fn revert_user_tx(
         )
     })?;
 
+    if let (Some(pvp_pts), Some(streak), Some(best_streak)) = (
+        target.get("pvp_points").and_then(|v| v.as_i64()).and_then(|n| i32::try_from(n).ok()),
+        target.get("checkin_streak").and_then(|v| v.as_i64()).and_then(|n| i32::try_from(n).ok()),
+        target.get("checkin_best_streak").and_then(|v| v.as_i64()).and_then(|n| i32::try_from(n).ok()),
+    ) {
+        let last_checkin: Option<NaiveDate> = target
+            .get("last_checkin_date")
+            .and_then(|v| v.as_str())
+            .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+        let miss_count = target
+            .get("pvp_ready_miss_count")
+            .and_then(|v| v.as_i64())
+            .and_then(|n| i32::try_from(n).ok())
+            .unwrap_or(0);
+        let ban_until: Option<DateTime<Utc>> = target
+            .get("pvp_queue_ban_until")
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        sqlx::query(
+            r#"
+            UPDATE users
+            SET pvp_points = $2,
+                checkin_streak = $3,
+                checkin_best_streak = $4,
+                last_checkin_date = $5,
+                pvp_ready_miss_count = $6,
+                pvp_queue_ban_until = $7
+            WHERE id = $1
+            "#,
+        )
+        .bind(target_id)
+        .bind(pvp_pts.max(0))
+        .bind(streak.max(0))
+        .bind(best_streak.max(0))
+        .bind(last_checkin)
+        .bind(miss_count.max(0))
+        .bind(ban_until)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed restoring PvP/check-in state: {}", e),
+            )
+        })?;
+    }
+
     if target.get("display_rank").is_some()
         || target.get("rating").is_some()
         || target.get("about").is_some()
@@ -2882,6 +2950,10 @@ async fn revert_site_settings_tx(
                     .get("pvp_enabled")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(existing_pvp.enabled),
+                checkin_enabled: target
+                    .get("checkin_enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(existing_pvp.checkin_enabled),
                 stake_points: target
                     .get("pvp_1v1_stake_points")
                     .and_then(|v| v.as_i64())
@@ -2907,6 +2979,21 @@ async fn revert_site_settings_tx(
                     .and_then(|v| v.as_i64())
                     .and_then(|n| i32::try_from(n).ok())
                     .unwrap_or(existing_pvp.wrong_sub_penalty_secs),
+                ready_check_secs: target
+                    .get("pvp_ready_check_secs")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .unwrap_or(existing_pvp.ready_check_secs),
+                ready_penalty_base_secs: target
+                    .get("pvp_ready_penalty_base_secs")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .unwrap_or(existing_pvp.ready_penalty_base_secs),
+                ready_penalty_max_secs: target
+                    .get("pvp_ready_penalty_max_secs")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .unwrap_or(existing_pvp.ready_penalty_max_secs),
                 daily_checkin_rewards: [
                     vec_i32[0],
                     vec_i32[1],

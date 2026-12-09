@@ -45,6 +45,8 @@ pub struct PaginationQuery {
     pub problem_group: Option<String>,
     pub tag: Option<String>,
     pub contest: Option<String>,
+    pub tab: Option<String>,
+    pub category: Option<String>,
 }
 
 impl PaginationQuery {
@@ -876,6 +878,7 @@ pub fn router(pool: PgPool) -> Router {
         .route("/pvp/overview", get(super::pvp::get_pvp_overview))
         .route("/pvp/queue/join", post(super::pvp::join_pvp_queue))
         .route("/pvp/queue/leave", post(super::pvp::leave_pvp_queue))
+        .route("/pvp/ready-check/{id}/respond", post(super::pvp::respond_pvp_ready_check))
         .route("/pvp/active", get(super::pvp::get_active_pvp_match))
         .route("/pvp/match/{id}", get(super::pvp::get_pvp_match_detail))
         .route("/pvp/match/{id}/presence", post(super::pvp::update_pvp_presence))
@@ -883,6 +886,7 @@ pub fn router(pool: PgPool) -> Router {
         .route("/pvp/match/{id}/surrender", post(super::pvp::surrender_pvp_match))
         .route("/pvp/history", get(super::pvp::get_pvp_history))
         .route("/pvp/leaderboard", get(super::pvp::get_pvp_leaderboard))
+        .route("/leaderboard/streaks", get(super::pvp::get_streak_leaderboard))
         .route("/organizations", get(super::organizations::list_organizations).post(create_organization))
         .route(
             "/organization/{slug}",
@@ -1021,25 +1025,66 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
     .await
     .unwrap_or(0);
     let pvp_row = sqlx::query(
-        "SELECT pvp_points, pvp_wins, pvp_losses, pvp_draws, checkin_streak, checkin_best_streak FROM users WHERE id = $1",
+        r#"
+        SELECT
+            pvp_points,
+            pvp_wins,
+            pvp_losses,
+            pvp_draws,
+            CASE
+                WHEN last_checkin_date IS NOT NULL
+                 AND last_checkin_date >= ((NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date - 1)
+                THEN checkin_streak
+                ELSE 0
+            END AS live_checkin_streak,
+            checkin_best_streak,
+            COALESCE(last_checkin_date = (NOW() AT TIME ZONE 'Asia/Ho_Chi_Minh')::date, FALSE) AS checked_in_today,
+            CASE
+                WHEN pvp_queue_ban_until IS NOT NULL AND pvp_queue_ban_until > NOW()
+                THEN pvp_queue_ban_until
+                ELSE NULL
+            END AS active_queue_ban_until
+        FROM users
+        WHERE id = $1
+        "#,
     )
     .bind(user.id)
     .fetch_optional(&pool)
     .await
     .ok()
     .flatten();
-    let (pvp_points, pvp_wins, pvp_losses, pvp_draws, checkin_streak, checkin_best_streak) =
-        match pvp_row {
-            Some(r) => (
-                r.get::<i32, _>("pvp_points"),
-                r.get::<i32, _>("pvp_wins"),
-                r.get::<i32, _>("pvp_losses"),
-                r.get::<i32, _>("pvp_draws"),
-                r.get::<i32, _>("checkin_streak"),
-                r.get::<i32, _>("checkin_best_streak"),
-            ),
-            None => (0, 0, 0, 0, 0, 0),
-        };
+    let (
+        pvp_points,
+        pvp_wins,
+        pvp_losses,
+        pvp_draws,
+        checkin_streak,
+        checkin_best_streak,
+        checked_in_today,
+        pvp_queue_ban_until,
+    ) = match pvp_row {
+        Some(r) => (
+            r.get::<i32, _>("pvp_points"),
+            r.get::<i32, _>("pvp_wins"),
+            r.get::<i32, _>("pvp_losses"),
+            r.get::<i32, _>("pvp_draws"),
+            r.get::<i32, _>("live_checkin_streak"),
+            r.get::<i32, _>("checkin_best_streak"),
+            r.get::<bool, _>("checked_in_today"),
+            r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("active_queue_ban_until"),
+        ),
+        None => (0, 0, 0, 0, 0, 0, false, None),
+    };
+    let checkin_enabled_raw: String = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT value FROM misc_config WHERE key = 'checkin_enabled'), 'true')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap_or_else(|_| "true".to_string());
+    let checkin_enabled = matches!(
+        checkin_enabled_raw.trim().to_ascii_lowercase().as_str(),
+        "true" | "1" | "yes" | "on"
+    );
     let effective_quota = super::media::effective_quota_for_user(
         &user.admin_tier,
         user.media_quota_bytes,
@@ -1091,6 +1136,9 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
         obj.insert("pvp_draws".into(), serde_json::json!(pvp_draws));
         obj.insert("checkin_streak".into(), serde_json::json!(checkin_streak));
         obj.insert("checkin_best_streak".into(), serde_json::json!(checkin_best_streak));
+        obj.insert("checked_in_today".into(), serde_json::json!(checked_in_today));
+        obj.insert("checkin_enabled".into(), serde_json::json!(checkin_enabled));
+        obj.insert("pvp_queue_ban_until".into(), serde_json::json!(pvp_queue_ban_until));
     }
     Json(serde_json::json!({
         "status": "success",
@@ -1115,14 +1163,86 @@ async fn list_users(
     State(pool): State<PgPool>,
     Query(params): Query<PaginationQuery>,
 ) -> impl IntoResponse {
+    let raw_tab = params
+        .tab
+        .as_deref()
+        .or(params.category.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let tab = match raw_tab.as_deref() {
+        None | Some("overall") | Some("all") => "overall",
+        Some("pvp") => "pvp",
+        Some("streak") | Some("streaks") => "streak",
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Invalid tab parameter. Allowed values: overall, pvp, streak"
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let (page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
+    let search_raw = params.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
+
+    if tab == "pvp" || tab == "streak" {
+        let cache_key = format!(
+            "{}tab:{}:{}:{}:{}",
+            crate::utils::redis_cache::RANKS_CACHE_PREFIX,
+            tab,
+            page,
+            limit,
+            crate::utils::redis_cache::sha256_hex(search_raw.unwrap_or(""))
+        );
+        if let Some(cached) =
+            crate::utils::redis_cache::cache_get_json::<serde_json::Value>(&cache_key).await
+        {
+            return Json(cached).into_response();
+        }
+        let pool_ref = &pool;
+        let search_owned = search_raw.unwrap_or("").to_string();
+        let payload_opt = crate::utils::redis_cache::coalesce_cached(&cache_key, || async move {
+            let res = if tab == "pvp" {
+                super::pvp::fetch_pvp_leaderboard_payload(pool_ref, limit, offset, &search_owned)
+                    .await
+            } else {
+                super::pvp::fetch_streak_leaderboard_payload(pool_ref, limit, offset, &search_owned)
+                    .await
+            };
+            Some((
+                serde_json::json!({
+                    "status": "success",
+                    "tab": tab,
+                    "data": res.items,
+                    "page": page,
+                    "limit": limit,
+                    "total": res.total,
+                    "has_next": res.has_next,
+                }),
+                5,
+                3,
+            ))
+        })
+        .await;
+        return match payload_opt {
+            Some(body) => Json(body).into_response(),
+            None => crate::error::sanitized_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to query rankings",
+            )
+            .into_response(),
+        };
+    }
+
     let sort = match UserSortOrder::parse(params.sort_param()) {
         Ok(s) => s,
         Err(err) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": err }))).into_response(),
     };
 
-    let (page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
     let fetch_limit = limit + 1;
-    let search_raw = params.search.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let search_pattern = search_raw.map(|s| format!("%{}%", escape_like_pattern(s)));
 
     let cache_key = format!(
@@ -1272,6 +1392,7 @@ async fn list_users(
                 Some((
                     serde_json::json!({
                         "status": "success",
+                        "tab": "overall",
                         "data": data,
                         "page": page,
                         "limit": limit,
@@ -1572,6 +1693,8 @@ async fn get_user(
 
     let points = u.get::<Option<f64>, _>("points").unwrap_or(0.0);
     let perf_points = u.get::<Option<f64>, _>("performance_points").unwrap_or(points);
+    let (pvp_stats, checkin_stats) =
+        super::pvp::fetch_profile_pvp_and_checkin_stats(&pool, target_user_id).await;
 
     Json(serde_json::json!({
         "status": "success",
@@ -1604,6 +1727,8 @@ async fn get_user(
             "rating_brackets": serde_json::Value::Object(rating_brackets),
             "solved_problems": solved_problems,
             "submissions": recent_submissions,
+            "pvp_stats": pvp_stats,
+            "checkin_stats": checkin_stats,
         }
     }))
     .into_response()

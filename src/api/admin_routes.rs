@@ -437,8 +437,32 @@ pub fn router(pool: PgPool) -> Router {
         .route("/config", get(get_admin_config).put(update_admin_config))
         .route("/settings", get(get_admin_settings).put(update_admin_settings))
         .route(
+            "/checkin/overview",
+            get(super::pvp::get_admin_checkin_overview),
+        )
+        .route(
+            "/checkin/settings",
+            put(super::pvp::update_admin_checkin_settings),
+        )
+        .route(
+            "/checkin/users/{user_id}/adjust",
+            post(super::pvp::adjust_admin_user_checkin),
+        )
+        .route(
+            "/pvp/overview",
+            get(super::pvp::get_admin_pvp_overview),
+        )
+        .route(
             "/pvp/settings",
             get(super::pvp::get_admin_pvp_settings).put(super::pvp::update_admin_pvp_settings),
+        )
+        .route(
+            "/pvp/matches/{match_id}/cancel",
+            post(super::pvp::cancel_admin_pvp_match),
+        )
+        .route(
+            "/pvp/users/{user_id}/adjust",
+            post(super::pvp::adjust_admin_user_pvp),
         )
         .route(
             "/cloudflared",

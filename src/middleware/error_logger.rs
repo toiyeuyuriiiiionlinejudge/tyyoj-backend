@@ -20,7 +20,7 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use sqlx::PgPool;
 
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
@@ -210,20 +210,44 @@ pub async fn error_logger_middleware(
         .await;
     }
 
-    let shaped_payload = if is_admin {
-        let mut obj = serde_json::Map::new();
-        obj.insert("error".into(), Value::String(redact_secrets(&ctx.user_message)));
-        obj.insert("error_id".into(), Value::String(ctx.error_id.clone()));
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "error".into(),
+        Value::String(if is_admin {
+            redact_secrets(&ctx.user_message)
+        } else {
+            safe_public_msg
+        }),
+    );
+    obj.insert("error_id".into(), Value::String(ctx.error_id.clone()));
+
+    if status.is_client_error()
+        && let Some(orig_obj) = parsed_json.as_ref().and_then(|v| v.as_object())
+    {
+        for key in [
+            "code",
+            "ban_until",
+            "banned_until",
+            "remaining_secs",
+            "daily_miss_count",
+            "ready_check_id",
+            "active_match_id",
+            "required_points",
+            "pvp_points",
+            "checked_in_today",
+        ] {
+            if let Some(val) = orig_obj.get(key) {
+                obj.insert(key.into(), val.clone());
+            }
+        }
+    }
+
+    if is_admin {
         obj.insert("subsystem".into(), Value::String(ctx.subsystem.clone()));
         obj.insert("detail".into(), Value::String(clean_admin_detail));
         obj.insert("diagnostics".into(), clean_diag_json);
-        Value::Object(obj)
-    } else {
-        json!({
-            "error": safe_public_msg,
-            "error_id": ctx.error_id,
-        })
-    };
+    }
+    let shaped_payload = Value::Object(obj);
 
     let bytes = serde_json::to_vec(&shaped_payload).unwrap_or_else(|_| {
         b"{\"error\":\"An unexpected server error occurred. Please try again later.\"}".to_vec()

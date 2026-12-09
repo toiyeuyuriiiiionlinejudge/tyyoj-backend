@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS users (
     checkin_streak INTEGER NOT NULL DEFAULT 0,
     checkin_best_streak INTEGER NOT NULL DEFAULT 0,
     last_checkin_date DATE NULL,
+    pvp_ready_miss_count INTEGER NOT NULL DEFAULT 0,
+    pvp_ready_miss_date DATE NULL,
+    pvp_queue_ban_until TIMESTAMPTZ NULL,
     date_joined TIMESTAMPTZ DEFAULT NOW() NOT NULL
 );
 
@@ -624,6 +627,7 @@ CREATE TABLE IF NOT EXISTS pvp_queue_entries (
     user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
     mode VARCHAR(24) NOT NULL DEFAULT '1v1',
     effective_rating INTEGER NOT NULL DEFAULT 0,
+    priority_boost INTEGER NOT NULL DEFAULT 0,
     queued_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_heartbeat_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -653,9 +657,31 @@ CREATE TABLE IF NOT EXISTS pvp_matches (
             'draw_timeout',
             'forfeit_disconnect',
             'draw_both_disconnect',
-            'surrender'
+            'surrender',
+            'admin_cancelled'
         )
     )
+);
+
+CREATE TABLE IF NOT EXISTS pvp_ready_checks (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    mode VARCHAR(24) NOT NULL DEFAULT '1v1',
+    status VARCHAR(24) NOT NULL DEFAULT 'pending',
+    user1_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user2_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    user1_rating INTEGER NOT NULL DEFAULT 0,
+    user2_rating INTEGER NOT NULL DEFAULT 0,
+    user1_queued_at TIMESTAMPTZ NOT NULL,
+    user2_queued_at TIMESTAMPTZ NOT NULL,
+    user1_status VARCHAR(16) NOT NULL DEFAULT 'pending',
+    user2_status VARCHAR(16) NOT NULL DEFAULT 'pending',
+    expires_at TIMESTAMPTZ NOT NULL,
+    match_id UUID NULL REFERENCES pvp_matches(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    resolved_at TIMESTAMPTZ NULL,
+    CONSTRAINT chk_pvp_ready_checks_status CHECK (status IN ('pending', 'accepted', 'cancelled')),
+    CONSTRAINT chk_pvp_ready_checks_u1 CHECK (user1_status IN ('pending', 'ready', 'declined', 'timeout')),
+    CONSTRAINT chk_pvp_ready_checks_u2 CHECK (user2_status IN ('pending', 'ready', 'declined', 'timeout'))
 );
 
 CREATE TABLE IF NOT EXISTS pvp_match_participants (
@@ -942,6 +968,10 @@ VALUES
     ('pvp_1v1_duration_secs', '3600'),
     ('pvp_disconnect_grace_secs', '300'),
     ('pvp_wrong_sub_penalty_secs', '300'),
+    ('pvp_ready_check_secs', '15'),
+    ('pvp_ready_penalty_base_secs', '15'),
+    ('pvp_ready_penalty_max_secs', '86400'),
+    ('checkin_enabled', 'true'),
     ('daily_checkin_rewards', '[10, 15, 20, 25, 30, 40, 60]')
 ON CONFLICT (key) DO NOTHING;
 
@@ -1113,7 +1143,17 @@ CREATE INDEX IF NOT EXISTS idx_user_daily_checkins_user_date
 CREATE INDEX IF NOT EXISTS idx_pvp_point_ledger_user_created
     ON pvp_point_ledger(user_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pvp_queue_entries_mode_queued
-    ON pvp_queue_entries(mode, queued_at ASC);
+    ON pvp_queue_entries(mode, priority_boost DESC, queued_at ASC);
+CREATE INDEX IF NOT EXISTS idx_pvp_ready_checks_status_expires
+    ON pvp_ready_checks(status, expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_pvp_ready_checks_pending_user1
+    ON pvp_ready_checks(user1_id) WHERE status = 'pending';
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_pvp_ready_checks_pending_user2
+    ON pvp_ready_checks(user2_id) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_pvp_ready_checks_user1_status
+    ON pvp_ready_checks(user1_id, status);
+CREATE INDEX IF NOT EXISTS idx_pvp_ready_checks_user2_status
+    ON pvp_ready_checks(user2_id, status);
 CREATE INDEX IF NOT EXISTS idx_pvp_matches_status_expires
     ON pvp_matches(status, expires_at);
 CREATE INDEX IF NOT EXISTS idx_pvp_matches_finished_at
