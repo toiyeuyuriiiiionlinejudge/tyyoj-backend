@@ -179,6 +179,7 @@ struct SubmissionRealtimeMeta {
     is_virtual: bool,
     is_prob_public: bool,
     is_contest_public: bool,
+    is_pvp_active: bool,
     is_frozen: bool,
     allow_view_feedback: bool,
 }
@@ -276,7 +277,7 @@ impl SubmissionRealtimeMeta {
 
         let is_terminal_or_queue = progress.status == "queued" || progress.status == "done";
 
-        if self.is_prob_public && self.is_contest_public {
+        if !self.is_pvp_active && self.is_prob_public && self.is_contest_public {
             let public_payload = self.build_payload(progress, self.is_frozen, self.allow_view_feedback);
             crate::utils::redis_cache::publish_submission_progress(
                 progress.submission_id,
@@ -295,7 +296,8 @@ impl SubmissionRealtimeMeta {
                 }
             }
             spawn_emit("submission_update", public_rooms, public_payload);
-        } else if let Some(ref ck) = self.contest_key
+        } else if !self.is_pvp_active
+            && let Some(ref ck) = self.contest_key
             && self.is_contest_public
         {
             let contest_payload = self.build_payload(progress, self.is_frozen, false);
@@ -337,12 +339,14 @@ async fn load_submission_realtime_meta(
                COALESCE(c.is_private_users, FALSE) AS contest_is_private_users,
                COALESCE(c.is_organization_private, FALSE) AS contest_is_org_private,
                c.frozen_last_minutes, c.end_time AS contest_end_time,
-               c.is_frozen AS contest_is_frozen, c.freeze_time AS contest_freeze_time
+               c.is_frozen AS contest_is_frozen, c.freeze_time AS contest_freeze_time,
+               COALESCE(pm.status = 'active', FALSE) AS is_pvp_active
         FROM submissions s
         JOIN users u ON s.user_id = u.id
         LEFT JOIN profiles p ON u.id = p.user_id
         JOIN problems pr ON s.problem_id = pr.id
         LEFT JOIN contests c ON s.contest_id = c.id AND c.deleted_at IS NULL
+        LEFT JOIN pvp_matches pm ON s.pvp_match_id = pm.id
         WHERE s.id = $1
         "#,
     )
@@ -423,6 +427,7 @@ async fn load_submission_realtime_meta(
         is_virtual: row.get("is_virtual"),
         is_prob_public,
         is_contest_public,
+        is_pvp_active: row.get("is_pvp_active"),
         is_frozen,
         allow_view_feedback: row.get("allow_view_feedback"),
     })

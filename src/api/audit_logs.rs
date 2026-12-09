@@ -708,6 +708,7 @@ pub(crate) async fn snapshot_site_settings(pool: &PgPool) -> Value {
     cfg.registration_open = is_registration_open(pool).await;
     let media_base_url = super::media::get_media_base_url(pool).await;
     let (configured_base_url, effective_base_url) = get_dynamic_base_url(pool).await;
+    let pvp_cfg = super::pvp::load_pvp_settings(pool).await;
     cfg.media_base_url = Some(media_base_url.clone());
     cfg.base_url = Some(effective_base_url.clone());
 
@@ -723,6 +724,13 @@ pub(crate) async fn snapshot_site_settings(pool: &PgPool) -> Value {
         "media_base_url": media_base_url,
         "configured_base_url": configured_base_url,
         "base_url": effective_base_url,
+        "pvp_enabled": pvp_cfg.enabled,
+        "pvp_1v1_stake_points": pvp_cfg.stake_points,
+        "pvp_1v1_draw_penalty_points": pvp_cfg.draw_penalty_points,
+        "pvp_1v1_duration_secs": pvp_cfg.duration_secs,
+        "pvp_disconnect_grace_secs": pvp_cfg.disconnect_grace_secs,
+        "pvp_wrong_sub_penalty_secs": pvp_cfg.wrong_sub_penalty_secs,
+        "daily_checkin_rewards": pvp_cfg.daily_checkin_rewards,
     }))
 }
 
@@ -2858,6 +2866,62 @@ async fn revert_site_settings_tx(
         .execute(&mut **tx)
         .await
         .map_err(|e| format!("Failed restoring misc_config '{}': {}", key, e))?;
+    }
+
+    if let Some(rewards_arr) = target.get("daily_checkin_rewards").and_then(|v| v.as_array())
+        && rewards_arr.len() == 7
+    {
+        let existing_pvp = super::pvp::load_pvp_settings(&mut **tx).await;
+        let vec_i32: Vec<i32> = rewards_arr
+            .iter()
+            .filter_map(|v| v.as_i64().and_then(|n| i32::try_from(n).ok()))
+            .collect();
+        if vec_i32.len() == 7 {
+            let restored_pvp = tyyoj_shared::pvp::PvpSettings {
+                enabled: target
+                    .get("pvp_enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(existing_pvp.enabled),
+                stake_points: target
+                    .get("pvp_1v1_stake_points")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .unwrap_or(existing_pvp.stake_points),
+                draw_penalty_points: target
+                    .get("pvp_1v1_draw_penalty_points")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .unwrap_or(existing_pvp.draw_penalty_points),
+                duration_secs: target
+                    .get("pvp_1v1_duration_secs")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .unwrap_or(existing_pvp.duration_secs),
+                disconnect_grace_secs: target
+                    .get("pvp_disconnect_grace_secs")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .unwrap_or(existing_pvp.disconnect_grace_secs),
+                wrong_sub_penalty_secs: target
+                    .get("pvp_wrong_sub_penalty_secs")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| i32::try_from(n).ok())
+                    .unwrap_or(existing_pvp.wrong_sub_penalty_secs),
+                daily_checkin_rewards: [
+                    vec_i32[0],
+                    vec_i32[1],
+                    vec_i32[2],
+                    vec_i32[3],
+                    vec_i32[4],
+                    vec_i32[5],
+                    vec_i32[6],
+                ],
+            };
+            restored_pvp.validate()?;
+            super::pvp::persist_pvp_settings_tx(tx, &restored_pvp)
+                .await
+                .map_err(|e| format!("Failed restoring PvP settings: {}", e))?;
+        }
     }
 
     let next_cfg = SiteConfig {

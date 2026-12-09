@@ -121,8 +121,8 @@ fn resolve_database_url() -> String {
 /// Known immutable SHA-384 digests of prior `001_consolidated_schema.sql` baselines
 /// (pre-012 `rating DEFAULT 1500`, pre-013 `difficulty_rating DEFAULT 800`,
 /// pre-014 pretest schema, pre-015 judge auto-start circuit breaker schema,
-/// and pre-016 admin audit logs schema).
-const LEGACY_CONSOLIDATED_SCHEMA_SHA384_LIST: [[u8; 48]; 5] = [
+/// pre-016 admin audit logs schema, and pre-017 PvP & Daily Check-In schema).
+const LEGACY_CONSOLIDATED_SCHEMA_SHA384_LIST: [[u8; 48]; 6] = [
     [
         0x21, 0x20, 0x5d, 0xde, 0x5f, 0xfa, 0x2a, 0xcc,
         0xf5, 0x68, 0x13, 0xa8, 0x43, 0xa1, 0xc4, 0x7a,
@@ -162,6 +162,14 @@ const LEGACY_CONSOLIDATED_SCHEMA_SHA384_LIST: [[u8; 48]; 5] = [
         0x97, 0x15, 0xf7, 0x7d, 0x7a, 0x86, 0xb2, 0x4c,
         0x03, 0x6f, 0xe2, 0x45, 0x37, 0xd2, 0xee, 0xd0,
         0x65, 0x01, 0x54, 0x46, 0x99, 0xd1, 0x37, 0x7a,
+    ],
+    [
+        0xf4, 0x40, 0x94, 0x15, 0x87, 0x55, 0x03, 0x2b,
+        0x33, 0x0b, 0x22, 0x66, 0x86, 0xc4, 0x29, 0x9a,
+        0xb4, 0x4d, 0x88, 0x78, 0xe2, 0x96, 0xb0, 0xfe,
+        0xca, 0x56, 0x0d, 0x8a, 0x98, 0x08, 0xac, 0x76,
+        0x88, 0xdd, 0x05, 0x10, 0x12, 0x43, 0x27, 0xf4,
+        0xc3, 0x56, 0xeb, 0x55, 0x1b, 0xb7, 0x61, 0x61,
     ],
 ];
 
@@ -289,6 +297,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     api::v2_routes::spawn_priority_job_scheduler(pool.clone());
     api::contests::spawn_contest_system_test_scheduler(pool.clone());
     api::judge_watchdog::spawn_judge_watchdog(pool.clone());
+    api::pvp::spawn_pvp_watchdog(pool.clone());
 
     // Synchronize live judge connect/disconnect events with PostgreSQL & Socket.IO realtime rooms
     let bridge_pool = pool.clone();

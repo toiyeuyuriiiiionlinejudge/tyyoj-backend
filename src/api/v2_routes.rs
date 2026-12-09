@@ -646,6 +646,8 @@ pub struct SubmitPayload {
     pub contest_key: Option<String>,
     #[serde(default, rename = "async")]
     pub async_mode: bool,
+    #[serde(skip)]
+    pub pvp_match_id: Option<uuid::Uuid>,
 }
 
 /// Request payload for `POST /api/v2/problem/{code}/submit` (asynchronous live-judging default).
@@ -868,6 +870,19 @@ pub fn router(pool: PgPool) -> Router {
         .route("/submission/{id}/source", get(get_submission_source))
         .route("/submission/{id}/rejudge", post(super::admin_routes::rejudge))
         .route("/submission/{id}/abort", post(super::admin_routes::abort))
+        // Daily Check-In & PvP Arena (1v1 Matchmaking, Room, Presence, Settlement, Leaderboard)
+        .route("/checkin/status", get(super::pvp::get_checkin_status))
+        .route("/checkin/claim", post(super::pvp::claim_daily_checkin))
+        .route("/pvp/overview", get(super::pvp::get_pvp_overview))
+        .route("/pvp/queue/join", post(super::pvp::join_pvp_queue))
+        .route("/pvp/queue/leave", post(super::pvp::leave_pvp_queue))
+        .route("/pvp/active", get(super::pvp::get_active_pvp_match))
+        .route("/pvp/match/{id}", get(super::pvp::get_pvp_match_detail))
+        .route("/pvp/match/{id}/presence", post(super::pvp::update_pvp_presence))
+        .route("/pvp/match/{id}/submit", post(super::pvp::submit_pvp_match))
+        .route("/pvp/match/{id}/surrender", post(super::pvp::surrender_pvp_match))
+        .route("/pvp/history", get(super::pvp::get_pvp_history))
+        .route("/pvp/leaderboard", get(super::pvp::get_pvp_leaderboard))
         .route("/organizations", get(super::organizations::list_organizations).post(create_organization))
         .route(
             "/organization/{slug}",
@@ -1005,6 +1020,26 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
     .fetch_one(&pool)
     .await
     .unwrap_or(0);
+    let pvp_row = sqlx::query(
+        "SELECT pvp_points, pvp_wins, pvp_losses, pvp_draws, checkin_streak, checkin_best_streak FROM users WHERE id = $1",
+    )
+    .bind(user.id)
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten();
+    let (pvp_points, pvp_wins, pvp_losses, pvp_draws, checkin_streak, checkin_best_streak) =
+        match pvp_row {
+            Some(r) => (
+                r.get::<i32, _>("pvp_points"),
+                r.get::<i32, _>("pvp_wins"),
+                r.get::<i32, _>("pvp_losses"),
+                r.get::<i32, _>("pvp_draws"),
+                r.get::<i32, _>("checkin_streak"),
+                r.get::<i32, _>("checkin_best_streak"),
+            ),
+            None => (0, 0, 0, 0, 0, 0),
+        };
     let effective_quota = super::media::effective_quota_for_user(
         &user.admin_tier,
         user.media_quota_bytes,
@@ -1012,45 +1047,54 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
         user.is_superuser,
     );
     let perms: Vec<_> = user.permissions.into_iter().collect();
+    let mut data = serde_json::json!({
+        "id": user.id,
+        "username": user.username,
+        "email": user.email,
+        "first_name": settings.first_name,
+        "last_name": settings.last_name,
+        "display_name": settings.display_name_override,
+        "display_name_override": settings.display_name_override,
+        "rating": settings.rating,
+        "school": settings.school,
+        "website_url": settings.website_url,
+        "is_staff": user.is_staff,
+        "is_superuser": user.is_superuser,
+        "is_active": user.is_active,
+        "is_banned": user.is_banned,
+        "is_muted": user.is_muted,
+        "admin_tier": user.admin_tier,
+        "media_quota_bytes": effective_quota,
+        "media_used_bytes": media_used_bytes,
+        "site_theme": settings.site_theme,
+        "language": settings.language,
+        "ui_language": settings.language,
+        "ace_theme": settings.ace_theme,
+        "math_engine": settings.math_engine,
+        "timezone": settings.timezone,
+        "default_language": settings.default_language,
+        "about": settings.about,
+        "bio": settings.about,
+        "avatar_url": settings.avatar_url,
+        "background_url": settings.background_url,
+        "background_opacity": settings.background_opacity,
+        "background_blur": settings.background_blur,
+        "custom_script": settings.custom_script,
+        "custom_script_enabled": settings.custom_script_enabled,
+        "current_organization_id": settings.current_organization_id,
+        "permissions": perms,
+    });
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("pvp_points".into(), serde_json::json!(pvp_points));
+        obj.insert("pvp_wins".into(), serde_json::json!(pvp_wins));
+        obj.insert("pvp_losses".into(), serde_json::json!(pvp_losses));
+        obj.insert("pvp_draws".into(), serde_json::json!(pvp_draws));
+        obj.insert("checkin_streak".into(), serde_json::json!(checkin_streak));
+        obj.insert("checkin_best_streak".into(), serde_json::json!(checkin_best_streak));
+    }
     Json(serde_json::json!({
         "status": "success",
-        "data": {
-            "id": user.id,
-            "username": user.username,
-            "email": user.email,
-            "first_name": settings.first_name,
-            "last_name": settings.last_name,
-            "display_name": settings.display_name_override,
-            "display_name_override": settings.display_name_override,
-            "rating": settings.rating,
-            "school": settings.school,
-            "website_url": settings.website_url,
-            "is_staff": user.is_staff,
-            "is_superuser": user.is_superuser,
-            "is_active": user.is_active,
-            "is_banned": user.is_banned,
-            "is_muted": user.is_muted,
-            "admin_tier": user.admin_tier,
-            "media_quota_bytes": effective_quota,
-            "media_used_bytes": media_used_bytes,
-            "site_theme": settings.site_theme,
-            "language": settings.language,
-            "ui_language": settings.language,
-            "ace_theme": settings.ace_theme,
-            "math_engine": settings.math_engine,
-            "timezone": settings.timezone,
-            "default_language": settings.default_language,
-            "about": settings.about,
-            "bio": settings.about,
-            "avatar_url": settings.avatar_url,
-            "background_url": settings.background_url,
-            "background_opacity": settings.background_opacity,
-            "background_blur": settings.background_blur,
-            "custom_script": settings.custom_script,
-            "custom_script_enabled": settings.custom_script_enabled,
-            "current_organization_id": settings.current_organization_id,
-            "permissions": perms,
-        }
+        "data": data,
     }))
     .into_response()
 }
@@ -3534,6 +3578,15 @@ async fn list_submissions(
           AND (
               $5 = TRUE
               OR ($6 > 0 AND s.user_id = $6)
+              OR s.pvp_match_id IS NULL
+              OR NOT EXISTS (
+                  SELECT 1 FROM pvp_matches pm
+                  WHERE pm.id = s.pvp_match_id AND pm.status = 'active'
+              )
+          )
+          AND (
+              $5 = TRUE
+              OR ($6 > 0 AND s.user_id = $6)
               OR ($6 > 0 AND p.author_id = $6)
               OR ($6 > 0 AND EXISTS(SELECT 1 FROM problem_authors pa WHERE pa.problem_id = p.id AND pa.user_id = $6))
               OR ($6 > 0 AND EXISTS(SELECT 1 FROM problem_curators pc WHERE pc.problem_id = p.id AND pc.user_id = $6))
@@ -3897,6 +3950,7 @@ async fn submit_problem(
         contest_id: payload.contest_id,
         contest_key: payload.contest_key,
         async_mode: payload.async_mode,
+        pvp_match_id: None,
     };
     create_submission_inner(user, pool, inner_payload).await
 }
@@ -3914,6 +3968,29 @@ async fn submit_contest_problem(
         contest_id: None,
         contest_key: Some(key),
         async_mode: payload.async_mode,
+        pvp_match_id: None,
+    };
+    create_submission_inner(user, pool, inner_payload).await
+}
+
+/// Dispatches an isolated PvP Arena submission through the standard judging pipeline.
+pub(crate) async fn dispatch_pvp_submission(
+    user: AuthUser,
+    pool: PgPool,
+    problem_code: String,
+    language: String,
+    source_code: String,
+    async_mode: bool,
+    pvp_match_id: uuid::Uuid,
+) -> axum::response::Response {
+    let inner_payload = SubmitPayload {
+        problem_code,
+        language,
+        source_code,
+        contest_id: None,
+        contest_key: None,
+        async_mode,
+        pvp_match_id: Some(pvp_match_id),
     };
     create_submission_inner(user, pool, inner_payload).await
 }
@@ -3966,6 +4043,7 @@ async fn create_submission_inner(
                     .unwrap_or(false);
 
             if !has_contest_context
+                && payload.pvp_match_id.is_none()
                 && !can_user_view_problem(
                     &pool,
                     pid,
@@ -4339,9 +4417,9 @@ async fn create_submission_inner(
         INSERT INTO submissions (
             public_id, user_id, problem_id, contest_id, language, source_code, verdict,
             points, total_cases, passed_cases, max_points, case_points, case_total,
-            compile_error, grading_phase, include_pretest_points, is_virtual
+            compile_error, grading_phase, include_pretest_points, is_virtual, pvp_match_id
         )
-        VALUES ($1, $2, $3, $4, $5, $6, 'QU', 0.0, $7, 0, $8, 0.0, $9, '', $10, $11, $12)
+        VALUES ($1, $2, $3, $4, $5, $6, 'QU', 0.0, $7, 0, $8, 0.0, $9, '', $10, $11, $12, $13)
         RETURNING id, public_id, submitted_at
         "#,
     )
@@ -4357,6 +4435,7 @@ async fn create_submission_inner(
     .bind(resolved_grading_phase)
     .bind(resolved_include_pretest_points)
     .bind(resolved_is_virtual)
+    .bind(payload.pvp_match_id)
     .fetch_one(&pool)
     .await;
 
@@ -4698,6 +4777,7 @@ async fn get_submission_inner(
                c.testcase_visibility AS contest_testcase_visibility,
                c.end_time AS contest_end_time, c.frozen_last_minutes,
                c.is_frozen AS contest_is_frozen, c.freeze_time AS contest_freeze_time,
+               pm.status AS pvp_match_status,
                s.language, s.verdict, s.points, s.time_taken, s.memory_taken,
                s.total_cases, s.passed_cases, s.max_points, s.case_points, s.case_total,
                s.grading_phase, s.pretest_passed, s.include_pretest_points, s.is_virtual,
@@ -4707,6 +4787,7 @@ async fn get_submission_inner(
         LEFT JOIN profiles pr ON pr.user_id = u.id
         JOIN problems p ON s.problem_id = p.id
         LEFT JOIN contests c ON c.id = s.contest_id AND c.deleted_at IS NULL
+        LEFT JOIN pvp_matches pm ON s.pvp_match_id = pm.id
         WHERE s.id = $1
         "#,
     )
@@ -4751,8 +4832,14 @@ async fn get_submission_inner(
                 _ => false,
             };
 
-            let mut allowed = is_owner || is_global_sub_admin || is_prob_editor || is_contest_staff;
-            if !allowed {
+            let pvp_active = s
+                .get::<Option<String>, _>("pvp_match_status")
+                .as_deref()
+                == Some("active");
+            let mut allowed = is_owner || is_global_sub_admin || (!pvp_active && (is_prob_editor || is_contest_staff));
+            if pvp_active && !(is_owner || is_global_sub_admin) {
+                allowed = false;
+            } else if !allowed {
                 let standalone_ok = can_user_view_problem(
                     &pool,
                     prob_id,
@@ -5067,7 +5154,9 @@ async fn get_submission_inner(
             let allow_source_access: bool = s.get("allow_source_access");
             let sub_vis: String = s.get("submission_source_visibility");
             let can_view_source = if let Some(u) = viewer {
-                if is_owner || is_global_sub_admin || is_prob_editor || is_contest_staff {
+                if pvp_active {
+                    is_owner || is_global_sub_admin
+                } else if is_owner || is_global_sub_admin || is_prob_editor || is_contest_staff {
                     true
                 } else {
                     let active_contest = contest_end.map(|end_ts| chrono::Utc::now() < end_ts).unwrap_or(false);
@@ -5356,10 +5445,12 @@ async fn get_submission_source(
                p.id AS problem_id, p.code AS problem_code, p.is_public, p.author_id, p.is_organization_private,
                p.organization_id::bigint AS organization_id, p.publish_date,
                p.allow_source_access, p.submission_source_visibility,
-               c.end_time AS contest_end_time, c.organization_id::bigint AS contest_org_id
+               c.end_time AS contest_end_time, c.organization_id::bigint AS contest_org_id,
+               pm.status AS pvp_match_status
         FROM submissions s
         JOIN problems p ON s.problem_id = p.id
         LEFT JOIN contests c ON c.id = s.contest_id AND c.deleted_at IS NULL
+        LEFT JOIN pvp_matches pm ON s.pvp_match_id = pm.id
         WHERE s.id = $1
         "#,
     )
@@ -5393,23 +5484,29 @@ async fn get_submission_source(
                 }
             };
 
+            let pvp_active = s
+                .get::<Option<String>, _>("pvp_match_status")
+                .as_deref()
+                == Some("active");
             let is_privileged = user.id == sub_user_id
                 || user.is_superuser
                 || user.admin_tier == "owner"
                 || user.admin_tier == "super_admin"
                 || user.has_perm("view_all_submission")
-                || can_user_edit_problem(&pool, problem_id, author_id, &user).await
-                || match contest_id {
-                    Some(cid) => {
-                        super::contests::can_user_edit_contest(&pool, cid, contest_org_id, &user).await
-                            || super::contests::is_contest_role_member(&pool, cid, user.id).await
-                    }
-                    None => false,
-                };
+                || (!pvp_active
+                    && (can_user_edit_problem(&pool, problem_id, author_id, &user).await
+                        || match contest_id {
+                            Some(cid) => {
+                                super::contests::can_user_edit_contest(&pool, cid, contest_org_id, &user).await
+                                    || super::contests::is_contest_role_member(&pool, cid, user.id).await
+                            }
+                            None => false,
+                        }));
 
             let allowed = if is_privileged {
                 true
-            } else if contest_end.map(|end_ts| chrono::Utc::now() < end_ts).unwrap_or(false)
+            } else if pvp_active
+                || contest_end.map(|end_ts| chrono::Utc::now() < end_ts).unwrap_or(false)
                 || is_user_banned_from_problem(&pool, problem_id, user.id).await
                 || !can_user_view_problem(
                     &pool,
@@ -7058,6 +7155,7 @@ async fn persist_submission_internal_error(pool: &PgPool, sub_id: i32, err_msg: 
     if let Some(cid) = contest_id {
         super::contests::on_contest_submission_finished(pool, cid).await;
     }
+    super::pvp::on_submission_graded(pool, sub_id).await;
 
     DispatchOutcome {
         verdict: "IE".to_string(),
@@ -7520,6 +7618,7 @@ async fn dispatch_and_persist_submission_inner(
             if let Some(cid) = sub_contest_id {
                 super::contests::on_contest_submission_finished(pool, cid).await;
             }
+            super::pvp::on_submission_graded(pool, sub_id).await;
         }
         Err(err) => {
             crate::middleware::error_logger::persist_error_log(

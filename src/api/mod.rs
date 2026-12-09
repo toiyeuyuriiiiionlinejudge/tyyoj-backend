@@ -19,6 +19,7 @@ pub mod podman_util;
 pub mod polygon_routes;
 pub mod problem_data;
 pub mod problem_meta;
+pub mod pvp;
 pub mod system_logs;
 pub mod uploads;
 pub mod user_settings;

@@ -437,6 +437,10 @@ pub fn router(pool: PgPool) -> Router {
         .route("/config", get(get_admin_config).put(update_admin_config))
         .route("/settings", get(get_admin_settings).put(update_admin_settings))
         .route(
+            "/pvp/settings",
+            get(super::pvp::get_admin_pvp_settings).put(super::pvp::update_admin_pvp_settings),
+        )
+        .route(
             "/cloudflared",
             get(super::cloudflared::get_cloudflared_config)
                 .put(super::cloudflared::update_cloudflared_config),

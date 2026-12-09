@@ -418,9 +418,9 @@ pub async fn rate_limit_middleware(
         }
         PolicyKind::ApiGeneral => {
             if let Some(uid) = resolve_user_id(&pool, req.headers()).await {
-                (format!("tyyoj:rl:api:u:{}", uid), 360u64, 60u64)
+                (format!("tyyoj:rl:api:u:{}", uid), 720u64, 60u64)
             } else {
-                (format!("tyyoj:rl:api:ip:{}", ip), 120u64, 60u64)
+                (format!("tyyoj:rl:api:ip:{}", ip), 240u64, 60u64)
             }
         }
         PolicyKind::None => return next.run(req).await,
