@@ -887,6 +887,43 @@ pub fn router(pool: PgPool) -> Router {
         .route("/pvp/history", get(super::pvp::get_pvp_history))
         .route("/pvp/leaderboard", get(super::pvp::get_pvp_leaderboard))
         .route("/leaderboard/streaks", get(super::pvp::get_streak_leaderboard))
+        .route("/media/me", get(super::media::list_my_media))
+        .route(
+            "/media/me/upload",
+            post(super::media::upload_my_media)
+                .layer(axum::extract::DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
+        .route("/media/me/{id}", delete(super::media::delete_my_media))
+        .route("/chat/bootstrap", get(super::chat::get_chat_bootstrap))
+        .route("/chat/contest/{key}/channel", get(super::chat::get_contest_chat_channel))
+        .route("/chat/pvp/{match_id}/channel", get(super::chat::get_pvp_chat_channel))
+        .route("/chat/dm", post(super::chat::create_or_open_dm))
+        .route(
+            "/chat/channels/{channel_id}/messages",
+            get(super::chat::list_channel_messages)
+                .post(super::chat::send_channel_message)
+                .layer(axum::extract::DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
+        .route("/chat/channels/{channel_id}/read", post(super::chat::mark_channel_read))
+        .route("/chat/channels/{channel_id}/typing", post(super::chat::send_channel_typing))
+        .route("/chat/channels/access", get(super::chat::check_realtime_channel_access))
+        .route(
+            "/chat/messages/{id}",
+            put(super::chat::edit_chat_message).delete(super::chat::delete_chat_message),
+        )
+        .route("/chat/messages/{id}/reactions", post(super::chat::toggle_chat_reaction))
+        .route("/chat/messages/{id}/pin", post(super::chat::toggle_pin_chat_message))
+        .route(
+            "/chat/privacy",
+            get(super::chat::get_chat_privacy).put(super::chat::update_chat_privacy),
+        )
+        .route(
+            "/chat/blocks",
+            get(super::chat::list_chat_blocks).post(super::chat::create_chat_block),
+        )
+        .route("/chat/blocks/{user_id}", delete(super::chat::delete_chat_block))
+        .route("/chat/presence", get(super::chat::get_chat_presence))
+        .route("/chat/users/search", get(super::chat::search_chat_users))
         .route("/organizations", get(super::organizations::list_organizations).post(create_organization))
         .route(
             "/organization/{slug}",
@@ -1018,15 +1055,24 @@ pub struct OrganizationTranslationPayload {
 async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl IntoResponse {
     let settings = super::user_settings::fetch_owner_settings_data(&pool, user.id).await;
     let media_used_bytes: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(file_size), 0)::bigint FROM media_files WHERE uploader_id = $1",
+        "SELECT COALESCE(SUM(COALESCE(NULLIF(size_bytes, 0), file_size)), 0)::bigint FROM media_files WHERE COALESCE(owner_user_id, uploader_id::int) = $1",
     )
-    .bind(user.id as i64)
+    .bind(user.id)
     .fetch_one(&pool)
     .await
     .unwrap_or(0);
+    let configured_verified_quota = super::media::get_verified_storage_quota_bytes(&pool).await;
+    let smtp_verification_status = super::media::get_smtp_verification_status(&pool).await;
     let pvp_row = sqlx::query(
         r#"
         SELECT
+            is_verified,
+            verified_at,
+            COALESCE(verified_method, '') AS verified_method,
+            storage_quota_bytes,
+            COALESCE(chat_allow_dm, 'everyone') AS chat_allow_dm,
+            chat_muted_until,
+            COALESCE(chat_mute_reason, '') AS chat_mute_reason,
             pvp_points,
             pvp_wins,
             pvp_losses,
@@ -1054,6 +1100,13 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
     .ok()
     .flatten();
     let (
+        is_verified,
+        verified_at,
+        verified_method,
+        storage_quota_override,
+        chat_allow_dm,
+        chat_muted_until,
+        chat_mute_reason,
         pvp_points,
         pvp_wins,
         pvp_losses,
@@ -1064,6 +1117,13 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
         pvp_queue_ban_until,
     ) = match pvp_row {
         Some(r) => (
+            r.get::<bool, _>("is_verified"),
+            r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("verified_at"),
+            r.get::<String, _>("verified_method"),
+            r.get::<Option<i64>, _>("storage_quota_bytes"),
+            r.get::<String, _>("chat_allow_dm"),
+            r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("chat_muted_until"),
+            r.get::<String, _>("chat_mute_reason"),
             r.get::<i32, _>("pvp_points"),
             r.get::<i32, _>("pvp_wins"),
             r.get::<i32, _>("pvp_losses"),
@@ -1073,7 +1133,23 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
             r.get::<bool, _>("checked_in_today"),
             r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("active_queue_ban_until"),
         ),
-        None => (0, 0, 0, 0, 0, 0, false, None),
+        None => (
+            user.is_verified,
+            None,
+            String::new(),
+            user.storage_quota_bytes,
+            user.chat_allow_dm.clone(),
+            user.chat_muted_until,
+            user.chat_mute_reason.clone(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            false,
+            None,
+        ),
     };
     let checkin_enabled_raw: String = sqlx::query_scalar(
         "SELECT COALESCE((SELECT value FROM misc_config WHERE key = 'checkin_enabled'), 'true')",
@@ -1085,11 +1161,14 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
         checkin_enabled_raw.trim().to_ascii_lowercase().as_str(),
         "true" | "1" | "yes" | "on"
     );
-    let effective_quota = super::media::effective_quota_for_user(
+    let effective_quota = super::media::effective_storage_quota_for_user(
         &user.admin_tier,
+        storage_quota_override,
         user.media_quota_bytes,
         user.is_staff,
         user.is_superuser,
+        is_verified,
+        configured_verified_quota,
     );
     let perms: Vec<_> = user.permissions.into_iter().collect();
     let mut data = serde_json::json!({
@@ -1130,6 +1209,26 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
         "permissions": perms,
     });
     if let Some(obj) = data.as_object_mut() {
+        obj.insert("is_verified".into(), serde_json::json!(is_verified));
+        obj.insert("verified_at".into(), serde_json::json!(verified_at));
+        obj.insert("verified_method".into(), serde_json::json!(verified_method));
+        obj.insert(
+            "smtp_verification_status".into(),
+            serde_json::json!(smtp_verification_status),
+        );
+        obj.insert(
+            "storage_quota_bytes".into(),
+            serde_json::json!(effective_quota),
+        );
+        obj.insert("chat_allow_dm".into(), serde_json::json!(chat_allow_dm));
+        obj.insert(
+            "chat_muted_until".into(),
+            serde_json::json!(chat_muted_until),
+        );
+        obj.insert(
+            "chat_mute_reason".into(),
+            serde_json::json!(chat_mute_reason),
+        );
         obj.insert("pvp_points".into(), serde_json::json!(pvp_points));
         obj.insert("pvp_wins".into(), serde_json::json!(pvp_wins));
         obj.insert("pvp_losses".into(), serde_json::json!(pvp_losses));
@@ -1264,7 +1363,7 @@ async fn list_users(
             UserSortOrder::PointsDesc => {
                 sqlx::query(
                     r#"
-                    SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                    SELECT u.id, u.username, u.email, u.is_staff, u.is_verified, p.display_rank, p.points, p.rating,
                            COALESCE(p.avatar_url, '') AS avatar_url
                     FROM users u
                     LEFT JOIN profiles p ON u.id = p.user_id
@@ -1282,7 +1381,7 @@ async fn list_users(
             UserSortOrder::PointsAsc => {
                 sqlx::query(
                     r#"
-                    SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                    SELECT u.id, u.username, u.email, u.is_staff, u.is_verified, p.display_rank, p.points, p.rating,
                            COALESCE(p.avatar_url, '') AS avatar_url
                     FROM users u
                     LEFT JOIN profiles p ON u.id = p.user_id
@@ -1300,7 +1399,7 @@ async fn list_users(
             UserSortOrder::RatingDesc => {
                 sqlx::query(
                     r#"
-                    SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                    SELECT u.id, u.username, u.email, u.is_staff, u.is_verified, p.display_rank, p.points, p.rating,
                            COALESCE(p.avatar_url, '') AS avatar_url
                     FROM users u
                     LEFT JOIN profiles p ON u.id = p.user_id
@@ -1318,7 +1417,7 @@ async fn list_users(
             UserSortOrder::RatingAsc => {
                 sqlx::query(
                     r#"
-                    SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                    SELECT u.id, u.username, u.email, u.is_staff, u.is_verified, p.display_rank, p.points, p.rating,
                            COALESCE(p.avatar_url, '') AS avatar_url
                     FROM users u
                     LEFT JOIN profiles p ON u.id = p.user_id
@@ -1336,7 +1435,7 @@ async fn list_users(
             UserSortOrder::UsernameAsc => {
                 sqlx::query(
                     r#"
-                    SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                    SELECT u.id, u.username, u.email, u.is_staff, u.is_verified, p.display_rank, p.points, p.rating,
                            COALESCE(p.avatar_url, '') AS avatar_url
                     FROM users u
                     LEFT JOIN profiles p ON u.id = p.user_id
@@ -1354,7 +1453,7 @@ async fn list_users(
             UserSortOrder::UsernameDesc => {
                 sqlx::query(
                     r#"
-                    SELECT u.id, u.username, u.email, u.is_staff, p.display_rank, p.points, p.rating,
+                    SELECT u.id, u.username, u.email, u.is_staff, u.is_verified, p.display_rank, p.points, p.rating,
                            COALESCE(p.avatar_url, '') AS avatar_url
                     FROM users u
                     LEFT JOIN profiles p ON u.id = p.user_id
@@ -1386,6 +1485,7 @@ async fn list_users(
                             "rating": u.get::<Option<i32>, _>("rating").unwrap_or(0),
                             "avatar_url": u.get::<Option<String>, _>("avatar_url").unwrap_or_default(),
                             "is_staff": u.get::<bool, _>("is_staff"),
+                            "is_verified": u.get::<bool, _>("is_verified"),
                         })
                     })
                     .collect();
@@ -1422,6 +1522,7 @@ async fn get_user(
     let user_row = sqlx::query(
         r#"
         SELECT u.id, u.username, u.first_name, u.last_name, u.is_staff, u.is_superuser,
+               u.is_verified, u.verified_at, COALESCE(u.verified_method, '') AS verified_method,
                u.is_active, u.is_banned, u.date_joined,
                p.display_rank, p.display_name_override, p.badges, p.display_badge,
                p.points, p.performance_points, p.rating, p.about, p.site_theme, p.language,
@@ -1725,6 +1826,9 @@ async fn get_user(
             "badges": u.get::<Option<Vec<String>>, _>("badges").unwrap_or_default(),
             "rating_history": Vec::<serde_json::Value>::new(),
             "rating_brackets": serde_json::Value::Object(rating_brackets),
+            "is_verified": u.get::<bool, _>("is_verified"),
+            "verified_at": u.get::<Option<chrono::DateTime<chrono::Utc>>, _>("verified_at"),
+            "verified_method": u.get::<String, _>("verified_method"),
             "solved_problems": solved_problems,
             "submissions": recent_submissions,
             "pvp_stats": pvp_stats,

@@ -249,6 +249,16 @@ pub fn router(pool: PgPool) -> Router {
             delete(super::admin_users::clear_admin_user_avatar),
         )
         .route(
+            "/users/{id}/verified",
+            put(super::admin_users::set_admin_user_verified)
+                .post(super::admin_users::set_admin_user_verified),
+        )
+        .route(
+            "/user/{id}/verified",
+            put(super::admin_users::set_admin_user_verified)
+                .post(super::admin_users::set_admin_user_verified),
+        )
+        .route(
             "/groups",
             get(super::admin_users::list_admin_groups).post(super::admin_users::create_admin_group),
         )
@@ -464,6 +474,14 @@ pub fn router(pool: PgPool) -> Router {
             "/pvp/users/{user_id}/adjust",
             post(super::pvp::adjust_admin_user_pvp),
         )
+        .route("/chat/overview", get(super::chat::admin_chat_overview))
+        .route("/chat/settings", put(super::chat::admin_update_chat_settings))
+        .route("/chat/messages", get(super::chat::admin_list_chat_messages))
+        .route(
+            "/chat/mutes",
+            get(super::chat::admin_list_chat_mutes).post(super::chat::admin_create_chat_mute),
+        )
+        .route("/chat/mutes/{mute_id}/lift", post(super::chat::admin_lift_chat_mute))
         .route(
             "/cloudflared",
             get(super::cloudflared::get_cloudflared_config)
@@ -1468,13 +1486,39 @@ async fn update_user_tier(
     )
     .await;
 
+    let verified_row = sqlx::query(
+        "SELECT is_verified, storage_quota_bytes FROM users WHERE id = $1",
+    )
+    .bind(target_id)
+    .fetch_optional(&pool)
+    .await
+    .ok()
+    .flatten();
+    let is_verified = verified_row
+        .as_ref()
+        .map(|r| r.get::<bool, _>("is_verified"))
+        .unwrap_or(false);
+    let storage_ov = verified_row
+        .as_ref()
+        .and_then(|r| r.get::<Option<i64>, _>("storage_quota_bytes"));
+    let configured_verified_quota = super::media::get_verified_storage_quota_bytes(&pool).await;
+    let effective_quota = super::media::effective_storage_quota_for_user(
+        &tier,
+        storage_ov,
+        quota_bytes,
+        is_staff,
+        is_superuser,
+        is_verified,
+        configured_verified_quota,
+    );
+
     Json(serde_json::json!({
         "status": "success",
         "message": format!("Updated admin tier for {} to {}", username, tier),
         "data": {
             "username": username,
             "admin_tier": tier,
-            "media_quota_bytes": quota_bytes,
+            "media_quota_bytes": effective_quota,
             "is_staff": is_staff,
             "is_superuser": is_superuser,
         }
@@ -3176,6 +3220,8 @@ async fn get_admin_settings(
     cfg.registration_open = is_registration_open(&pool).await;
     cfg.media_base_url = Some(super::media::get_media_base_url(&pool).await);
     let (configured_base_url, base_url) = get_dynamic_base_url(&pool).await;
+    let verified_storage_quota_bytes = super::media::get_verified_storage_quota_bytes(&pool).await;
+    let smtp_verification_status = super::media::get_smtp_verification_status(&pool).await;
     Json(serde_json::json!({
         "status": "success",
         "data": {
@@ -3190,6 +3236,8 @@ async fn get_admin_settings(
             "theme_default": cfg.theme_default,
             "max_submission_size_kb": cfg.max_submission_size_kb,
             "media_base_url": cfg.media_base_url,
+            "verified_storage_quota_bytes": verified_storage_quota_bytes,
+            "smtp_verification_status": smtp_verification_status,
         }
     }))
     .into_response()

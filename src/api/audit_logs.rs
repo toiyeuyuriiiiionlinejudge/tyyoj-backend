@@ -482,7 +482,9 @@ pub(crate) async fn snapshot_contest(pool: &PgPool, key: &str) -> Option<Value> 
                is_organization_private, organization_id, is_official,
                og_image, logo_override_image, pinned, disallow_common_name,
                max_team_size, disallow_virtual, contest_lock, locked_after,
-               registration_start, registration_end, deleted_at
+               registration_start, registration_end, deleted_at,
+               COALESCE(lock_external_chat, TRUE) AS lock_external_chat,
+               COALESCE(contest_chat_mode, 'clarification_only') AS contest_chat_mode
         FROM contests
         WHERE key = $1
         "#,
@@ -623,6 +625,8 @@ pub(crate) async fn snapshot_contest(pool: &PgPool, key: &str) -> Option<Value> 
     map.insert("locked_after".into(), json!(row.get::<Option<DateTime<Utc>>, _>("locked_after")));
     map.insert("registration_start".into(), json!(row.get::<Option<DateTime<Utc>>, _>("registration_start")));
     map.insert("registration_end".into(), json!(row.get::<Option<DateTime<Utc>>, _>("registration_end")));
+    map.insert("lock_external_chat".into(), json!(row.get::<bool, _>("lock_external_chat")));
+    map.insert("contest_chat_mode".into(), json!(row.get::<String, _>("contest_chat_mode")));
     map.insert("deleted_at".into(), json!(row.get::<Option<DateTime<Utc>>, _>("deleted_at")));
     map.insert("problems".into(), Value::Array(problems_json));
     map.insert("author_ids".into(), json!(author_ids));
@@ -643,6 +647,8 @@ pub(crate) async fn snapshot_user_by_id(pool: &PgPool, user_id: i32) -> Option<V
         r#"
         SELECT u.id, u.username, u.email, u.is_active, u.is_staff, u.is_superuser,
                u.is_banned, u.is_muted, u.admin_tier, u.media_quota_bytes,
+               u.is_verified, u.verified_at, u.verified_method, u.storage_quota_bytes,
+               u.chat_allow_dm, u.chat_muted_until, u.chat_mute_reason,
                u.pvp_points, u.checkin_streak, u.checkin_best_streak, u.last_checkin_date,
                u.pvp_ready_miss_count, u.pvp_queue_ban_until,
                COALESCE(p.display_rank, 'user') AS display_rank,
@@ -683,6 +689,13 @@ pub(crate) async fn snapshot_user_by_id(pool: &PgPool, user_id: i32) -> Option<V
     snap.insert("is_muted".into(), json!(row.get::<bool, _>("is_muted")));
     snap.insert("admin_tier".into(), json!(row.get::<String, _>("admin_tier")));
     snap.insert("media_quota_bytes".into(), json!(row.get::<Option<i64>, _>("media_quota_bytes")));
+    snap.insert("storage_quota_bytes".into(), json!(row.get::<Option<i64>, _>("storage_quota_bytes")));
+    snap.insert("is_verified".into(), json!(row.get::<bool, _>("is_verified")));
+    snap.insert("verified_at".into(), json!(row.get::<Option<DateTime<Utc>>, _>("verified_at")));
+    snap.insert("verified_method".into(), json!(row.get::<String, _>("verified_method")));
+    snap.insert("chat_allow_dm".into(), json!(row.get::<String, _>("chat_allow_dm")));
+    snap.insert("chat_muted_until".into(), json!(row.get::<Option<DateTime<Utc>>, _>("chat_muted_until")));
+    snap.insert("chat_mute_reason".into(), json!(row.get::<String, _>("chat_mute_reason")));
     snap.insert("pvp_points".into(), json!(row.get::<i32, _>("pvp_points")));
     snap.insert("checkin_streak".into(), json!(row.get::<i32, _>("checkin_streak")));
     snap.insert("checkin_best_streak".into(), json!(row.get::<i32, _>("checkin_best_streak")));
@@ -725,6 +738,8 @@ pub(crate) async fn snapshot_site_settings(pool: &PgPool) -> Value {
     let media_base_url = super::media::get_media_base_url(pool).await;
     let (configured_base_url, effective_base_url) = get_dynamic_base_url(pool).await;
     let pvp_cfg = super::pvp::load_pvp_settings(pool).await;
+    let chat_cfg = super::chat::load_chat_settings(pool).await;
+    let verified_quota = super::media::get_verified_storage_quota_bytes(pool).await;
     cfg.media_base_url = Some(media_base_url.clone());
     cfg.base_url = Some(effective_base_url.clone());
 
@@ -751,6 +766,16 @@ pub(crate) async fn snapshot_site_settings(pool: &PgPool) -> Value {
     snap.insert("pvp_ready_penalty_base_secs".into(), json!(pvp_cfg.ready_penalty_base_secs));
     snap.insert("pvp_ready_penalty_max_secs".into(), json!(pvp_cfg.ready_penalty_max_secs));
     snap.insert("daily_checkin_rewards".into(), json!(pvp_cfg.daily_checkin_rewards));
+    snap.insert("verified_storage_quota_bytes".into(), json!(verified_quota));
+    snap.insert("chat_enabled".into(), json!(chat_cfg.chat_enabled));
+    snap.insert("chat_global_enabled".into(), json!(chat_cfg.chat_global_enabled));
+    snap.insert("chat_dm_enabled".into(), json!(chat_cfg.chat_dm_enabled));
+    snap.insert("chat_org_enabled".into(), json!(chat_cfg.chat_org_enabled));
+    snap.insert("chat_pvp_enabled".into(), json!(chat_cfg.chat_pvp_enabled));
+    snap.insert("chat_contest_enabled".into(), json!(chat_cfg.chat_contest_enabled));
+    snap.insert("chat_max_message_len".into(), json!(chat_cfg.chat_max_message_len));
+    snap.insert("chat_rate_limit_count".into(), json!(chat_cfg.chat_rate_limit_count));
+    snap.insert("chat_rate_limit_window_secs".into(), json!(chat_cfg.chat_rate_limit_window_secs));
     sanitize_audit_snapshot(Value::Object(snap))
 }
 
@@ -2371,6 +2396,16 @@ async fn revert_contest_tx(
     let registration_start = json_dt_opt(t, "registration_start");
     let registration_end = json_dt_opt(t, "registration_end");
     let deleted_at = json_dt_opt(t, "deleted_at");
+    let lock_external_chat = t
+        .get("lock_external_chat")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let contest_chat_mode = t
+        .get("contest_chat_mode")
+        .and_then(|v| v.as_str())
+        .and_then(tyyoj_shared::ContestChatMode::from_str_opt)
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_else(|| "clarification_only".to_string());
 
     let existing_id: Option<i32> = sqlx::query_scalar(
         "SELECT id FROM contests WHERE key = $1 ORDER BY deleted_at NULLS FIRST, id DESC LIMIT 1",
@@ -2401,7 +2436,9 @@ async fn revert_contest_tx(
                 og_image = $42, logo_override_image = $43, pinned = $44,
                 disallow_common_name = $45, max_team_size = $46, disallow_virtual = $47,
                 contest_lock = $48, locked_after = $49, registration_start = $50,
-                registration_end = $51, deleted_at = $52, updated_at = NOW()
+                registration_end = $51, deleted_at = $52,
+                lock_external_chat = $53, contest_chat_mode = $54,
+                updated_at = NOW()
             WHERE id = $1
             "#,
         )
@@ -2457,6 +2494,8 @@ async fn revert_contest_tx(
         .bind(registration_start)
         .bind(registration_end)
         .bind(deleted_at)
+        .bind(lock_external_chat)
+        .bind(&contest_chat_mode)
         .execute(&mut **tx)
         .await
         .map_err(|e| format!("Failed updating contest '{}': {}", key, e))?;
@@ -2478,7 +2517,8 @@ async fn revert_contest_tx(
                 is_organization_private, organization_id, is_official,
                 og_image, logo_override_image, pinned, disallow_common_name,
                 max_team_size, disallow_virtual, contest_lock, locked_after,
-                registration_start, registration_end, deleted_at
+                registration_start, registration_end, deleted_at,
+                lock_external_chat, contest_chat_mode
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
@@ -2494,7 +2534,8 @@ async fn revert_contest_tx(
                 $39, $40, $41,
                 $42, $43, $44, $45,
                 $46, $47, $48, $49,
-                $50, $51, $52
+                $50, $51, $52,
+                $53, $54
             )
             RETURNING id
             "#,
@@ -2551,6 +2592,8 @@ async fn revert_contest_tx(
         .bind(registration_start)
         .bind(registration_end)
         .bind(deleted_at)
+        .bind(lock_external_chat)
+        .bind(&contest_chat_mode)
         .fetch_one(&mut **tx)
         .await
         .map_err(|e| format!("Failed recreating contest '{}': {}", key, e))?
@@ -2772,6 +2815,42 @@ async fn revert_user_tx(
             format!("Failed restoring user attributes: {}", e),
         )
     })?;
+
+    if let Some(is_verified) = target.get("is_verified").and_then(|v| v.as_bool()) {
+        let verified_at: Option<DateTime<Utc>> = target
+            .get("verified_at")
+            .and_then(|v| v.as_str())
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        let verified_method = target
+            .get("verified_method")
+            .and_then(|v| v.as_str())
+            .unwrap_or(if is_verified { "manual_admin" } else { "" });
+        let storage_quota_bytes = target.get("storage_quota_bytes").and_then(|v| v.as_i64());
+        sqlx::query(
+            r#"
+            UPDATE users
+            SET is_verified = $2,
+                verified_at = $3,
+                verified_method = $4,
+                storage_quota_bytes = $5
+            WHERE id = $1
+            "#,
+        )
+        .bind(target_id)
+        .bind(is_verified)
+        .bind(verified_at)
+        .bind(verified_method)
+        .bind(storage_quota_bytes)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed restoring verified state: {}", e),
+            )
+        })?;
+    }
 
     if let (Some(pvp_pts), Some(streak), Some(best_streak)) = (
         target.get("pvp_points").and_then(|v| v.as_i64()).and_then(|n| i32::try_from(n).ok()),
@@ -3009,6 +3088,33 @@ async fn revert_site_settings_tx(
                 .await
                 .map_err(|e| format!("Failed restoring PvP settings: {}", e))?;
         }
+    }
+
+    if target.get("chat_enabled").is_some() {
+        let existing_chat = super::chat::load_chat_settings(&mut **tx).await;
+        let restored_chat = super::chat::ChatSettings {
+            chat_enabled: target.get("chat_enabled").and_then(|v| v.as_bool()).unwrap_or(existing_chat.chat_enabled),
+            chat_global_enabled: target.get("chat_global_enabled").and_then(|v| v.as_bool()).unwrap_or(existing_chat.chat_global_enabled),
+            chat_dm_enabled: target.get("chat_dm_enabled").and_then(|v| v.as_bool()).unwrap_or(existing_chat.chat_dm_enabled),
+            chat_org_enabled: target.get("chat_org_enabled").and_then(|v| v.as_bool()).unwrap_or(existing_chat.chat_org_enabled),
+            chat_pvp_enabled: target.get("chat_pvp_enabled").and_then(|v| v.as_bool()).unwrap_or(existing_chat.chat_pvp_enabled),
+            chat_contest_enabled: target.get("chat_contest_enabled").and_then(|v| v.as_bool()).unwrap_or(existing_chat.chat_contest_enabled),
+            chat_max_message_len: target
+                .get("chat_max_message_len")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(existing_chat.chat_max_message_len),
+            chat_rate_limit_count: target
+                .get("chat_rate_limit_count")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as u32)
+                .unwrap_or(existing_chat.chat_rate_limit_count),
+            chat_rate_limit_window_secs: target
+                .get("chat_rate_limit_window_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(existing_chat.chat_rate_limit_window_secs),
+        };
+        super::chat::persist_chat_settings_tx(tx, &restored_chat).await?;
     }
 
     let next_cfg = SiteConfig {

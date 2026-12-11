@@ -94,6 +94,8 @@ pub fn router(pool: PgPool) -> Router {
         .route("/activate/{key}", get(activate))
         .route("/logout", post(logout))
         .route("/tokens", post(create_token).get(list_tokens))
+        .route("/verification-status", get(verification_status))
+        .route("/verification/smtp/request", post(request_smtp_verification))
         .with_state(pool)
 }
 
@@ -123,7 +125,8 @@ pub(crate) async fn login(
     let user = sqlx::query(
         r#"
         SELECT u.id, u.username, u.email, u.password_hash, u.is_active, u.is_banned, u.is_staff, u.is_superuser,
-               COALESCE(u.admin_tier, 'none') AS admin_tier, u.media_quota_bytes,
+               u.is_verified, u.verified_at, COALESCE(u.verified_method, '') AS verified_method,
+               COALESCE(u.admin_tier, 'none') AS admin_tier, u.media_quota_bytes, u.storage_quota_bytes,
                COALESCE(p.rating, 0) AS rating,
                COALESCE(p.ip_allowlist, '') AS ip_allowlist
         FROM users u
@@ -201,8 +204,11 @@ pub(crate) async fn login(
                         "email": u.get::<String, _>("email"),
                         "is_staff": u.get::<bool, _>("is_staff"),
                         "is_superuser": u.get::<bool, _>("is_superuser"),
+                        "is_verified": u.get::<bool, _>("is_verified"),
+                        "verified_at": u.get::<Option<chrono::DateTime<chrono::Utc>>, _>("verified_at"),
+                        "verified_method": u.get::<String, _>("verified_method"),
                         "admin_tier": u.get::<String, _>("admin_tier"),
-                        "media_quota_bytes": u.get::<Option<i64>, _>("media_quota_bytes"),
+                        "media_quota_bytes": u.get::<Option<i64>, _>("storage_quota_bytes").or_else(|| u.get::<Option<i64>, _>("media_quota_bytes")),
                         "rating": u.get::<i32, _>("rating"),
                     }
                 }))
@@ -394,6 +400,9 @@ pub(crate) async fn register(
             "last_name": clean_last,
             "is_staff": false,
             "is_superuser": false,
+            "is_verified": false,
+            "verified_at": null,
+            "verified_method": "",
             "is_active": true,
             "is_banned": false,
             "is_muted": false,
@@ -498,4 +507,61 @@ async fn list_tokens(user: AuthUser, State(pool): State<PgPool>) -> axum::respon
                 .into_response()
         }
     }
+}
+
+/// `GET /api/v2/auth/verification-status` — returns caller Verified status, storage quota, and SMTP placeholder state.
+async fn verification_status(
+    user: AuthUser,
+    State(pool): State<PgPool>,
+) -> impl IntoResponse {
+    let mut inner = super::media::fetch_user_media_quota_summary(&pool, &user).await;
+    let smtp_status = inner
+        .get("smtp_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or(tyyoj_shared::SMTP_VERIFICATION_STATUS_IN_DEVELOPMENT)
+        .to_string();
+    let smtp_obj = serde_json::json!({
+        "available": false,
+        "status": smtp_status,
+    });
+    if let Some(obj) = inner.as_object_mut() {
+        obj.insert("smtp_verification".into(), smtp_obj.clone());
+    }
+
+    Json(serde_json::json!({
+        "status": "success",
+        "is_verified": inner.get("is_verified").cloned().unwrap_or(serde_json::json!(user.is_verified)),
+        "verified_at": inner.get("verified_at").cloned().unwrap_or(serde_json::Value::Null),
+        "verified_method": inner.get("verified_method").cloned().unwrap_or(serde_json::json!("")),
+        "smtp_status": smtp_status,
+        "smtp_verification": smtp_obj,
+        "is_unlimited": inner.get("is_unlimited").cloned().unwrap_or(serde_json::json!(false)),
+        "can_upload": inner.get("can_upload").cloned().unwrap_or(serde_json::json!(false)),
+        "used_bytes": inner.get("used_bytes").cloned().unwrap_or(serde_json::json!(0)),
+        "quota_bytes": inner.get("quota_bytes").cloned().unwrap_or(serde_json::Value::Null),
+        "remaining_bytes": inner.get("remaining_bytes").cloned().unwrap_or(serde_json::Value::Null),
+        "data": inner,
+    }))
+    .into_response()
+}
+
+/// `POST /api/v2/auth/verification/smtp/request` — SMTP verification placeholder (`501 Not Implemented`).
+async fn request_smtp_verification(
+    _user: AuthUser,
+    State(pool): State<PgPool>,
+) -> impl IntoResponse {
+    let smtp_status = super::media::get_smtp_verification_status(&pool).await;
+    let msg = "Email (SMTP) verification is currently in development. Administrators can verify accounts manually.";
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(serde_json::json!({
+            "code": "SMTP_VERIFICATION_IN_DEVELOPMENT",
+            "status": smtp_status,
+            "smtp_status": smtp_status,
+            "available": false,
+            "message": msg,
+            "error": msg,
+        })),
+    )
+        .into_response()
 }

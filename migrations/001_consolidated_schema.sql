@@ -31,6 +31,14 @@ CREATE TABLE IF NOT EXISTS users (
     pvp_ready_miss_count INTEGER NOT NULL DEFAULT 0,
     pvp_ready_miss_date DATE NULL,
     pvp_queue_ban_until TIMESTAMPTZ NULL,
+    is_verified BOOLEAN NOT NULL DEFAULT FALSE,
+    verified_at TIMESTAMPTZ NULL,
+    verified_by_user_id INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+    verified_method VARCHAR(24) NOT NULL DEFAULT '',
+    storage_quota_bytes BIGINT NULL,
+    chat_allow_dm VARCHAR(16) NOT NULL DEFAULT 'everyone',
+    chat_muted_until TIMESTAMPTZ NULL,
+    chat_mute_reason TEXT NOT NULL DEFAULT '',
     date_joined TIMESTAMPTZ DEFAULT NOW() NOT NULL
 );
 
@@ -479,12 +487,15 @@ CREATE TABLE IF NOT EXISTS contests (
     locked_after TIMESTAMPTZ NULL,
     registration_start TIMESTAMPTZ NULL,
     registration_end TIMESTAMPTZ NULL,
+    lock_external_chat BOOLEAN NOT NULL DEFAULT TRUE,
+    contest_chat_mode VARCHAR(24) NOT NULL DEFAULT 'clarification_only',
     deleted_at TIMESTAMPTZ NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     CONSTRAINT chk_contests_scoreboard_visibility CHECK (scoreboard_visibility IN ('contest', 'public', 'users')),
     CONSTRAINT chk_contests_points_precision CHECK (points_precision >= 0 AND points_precision <= 6),
-    CONSTRAINT chk_contests_system_test_status CHECK (system_test_status IN ('idle', 'pending', 'running', 'completed', 'failed'))
+    CONSTRAINT chk_contests_system_test_status CHECK (system_test_status IN ('idle', 'pending', 'running', 'completed', 'failed')),
+    CONSTRAINT chk_contests_chat_mode CHECK (contest_chat_mode IN ('clarification_only', 'open'))
 );
 
 CREATE TABLE IF NOT EXISTS judge_contesttranslation (
@@ -922,13 +933,22 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 CREATE TABLE IF NOT EXISTS media_files (
     id CHAR(64) PRIMARY KEY,
     uploader_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    owner_user_id INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+    source_context VARCHAR(24) NOT NULL DEFAULT 'admin',
     original_filename TEXT NOT NULL,
     stored_path TEXT NOT NULL,
     content_type VARCHAR(255) NOT NULL DEFAULT 'application/octet-stream',
+    mime_type VARCHAR(64) NOT NULL DEFAULT 'image/webp',
     file_size BIGINT NOT NULL CHECK (file_size >= 0),
+    original_size_bytes BIGINT NOT NULL DEFAULT 0 CHECK (original_size_bytes >= 0),
+    size_bytes BIGINT NOT NULL DEFAULT 0 CHECK (size_bytes >= 0),
+    width INTEGER NOT NULL DEFAULT 0 CHECK (width >= 0),
+    height INTEGER NOT NULL DEFAULT 0 CHECK (height >= 0),
+    is_animated BOOLEAN NOT NULL DEFAULT FALSE,
     sha256_hash CHAR(64) NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT media_files_id_hex_check CHECK (id ~ '^[0-9a-f]{64}$')
+    CONSTRAINT media_files_id_hex_check CHECK (id ~ '^[0-9a-f]{64}$'),
+    CONSTRAINT chk_media_files_source_context CHECK (source_context IN ('admin', 'public_vault', 'chat'))
 );
 
 CREATE TABLE IF NOT EXISTS user_avatars (
@@ -972,7 +992,18 @@ VALUES
     ('pvp_ready_penalty_base_secs', '15'),
     ('pvp_ready_penalty_max_secs', '86400'),
     ('checkin_enabled', 'true'),
-    ('daily_checkin_rewards', '[10, 15, 20, 25, 30, 40, 60]')
+    ('daily_checkin_rewards', '[10, 15, 20, 25, 30, 40, 60]'),
+    ('verified_storage_quota_bytes', '52428800'),
+    ('smtp_verification_status', 'in_development'),
+    ('chat_enabled', 'true'),
+    ('chat_global_enabled', 'true'),
+    ('chat_dm_enabled', 'true'),
+    ('chat_org_enabled', 'true'),
+    ('chat_pvp_enabled', 'true'),
+    ('chat_contest_enabled', 'true'),
+    ('chat_max_message_len', '4000'),
+    ('chat_rate_limit_count', '5'),
+    ('chat_rate_limit_window_secs', '5')
 ON CONFLICT (key) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS cloudflared_config (
@@ -1164,3 +1195,99 @@ CREATE INDEX IF NOT EXISTS idx_pvp_match_participants_forfeit
     ON pvp_match_participants(forfeit_deadline) WHERE forfeit_deadline IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_submissions_pvp_match_user_submitted
     ON submissions(pvp_match_id, user_id, submitted_at) WHERE pvp_match_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_media_files_owner_created
+    ON media_files(owner_user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_media_files_context_created
+    ON media_files(source_context, created_at DESC);
+
+-- 5-Channel Realtime Chat, Anti-Cheat Isolation & Moderation Tables
+CREATE TABLE IF NOT EXISTS chat_channels (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    channel_type VARCHAR(24) NOT NULL,
+    channel_key VARCHAR(128) NOT NULL UNIQUE,
+    title VARCHAR(160) NOT NULL DEFAULT '',
+    organization_id INTEGER NULL REFERENCES organizations(id) ON DELETE CASCADE,
+    contest_id INTEGER NULL REFERENCES contests(id) ON DELETE CASCADE,
+    pvp_match_id UUID NULL REFERENCES pvp_matches(id) ON DELETE CASCADE,
+    is_locked BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    last_message_at TIMESTAMPTZ NULL,
+    CONSTRAINT chk_chat_channels_type CHECK (channel_type IN ('global', 'dm', 'org', 'pvp', 'contest'))
+);
+
+CREATE TABLE IF NOT EXISTS chat_channel_members (
+    channel_id UUID NOT NULL REFERENCES chat_channels(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    last_read_message_id BIGINT NOT NULL DEFAULT 0,
+    muted_until TIMESTAMPTZ NULL,
+    joined_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (channel_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id BIGSERIAL PRIMARY KEY,
+    channel_id UUID NOT NULL REFERENCES chat_channels(id) ON DELETE CASCADE,
+    sender_user_id INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+    visibility VARCHAR(24) NOT NULL DEFAULT 'public',
+    clarification_owner_id INTEGER NULL REFERENCES users(id) ON DELETE CASCADE,
+    reply_to_message_id BIGINT NULL REFERENCES chat_messages(id) ON DELETE SET NULL,
+    content TEXT NOT NULL DEFAULT '',
+    attachment_media_id VARCHAR(128) NULL,
+    attachment_url TEXT NULL,
+    attachment_width INTEGER NOT NULL DEFAULT 0,
+    attachment_height INTEGER NOT NULL DEFAULT 0,
+    attachment_is_animated BOOLEAN NOT NULL DEFAULT FALSE,
+    is_pinned BOOLEAN NOT NULL DEFAULT FALSE,
+    pinned_by_user_id INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+    edited_at TIMESTAMPTZ NULL,
+    deleted_at TIMESTAMPTZ NULL,
+    deleted_by_user_id INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT chk_chat_messages_visibility CHECK (visibility IN ('public', 'announcement', 'clarification'))
+);
+
+CREATE TABLE IF NOT EXISTS chat_message_reactions (
+    message_id BIGINT NOT NULL REFERENCES chat_messages(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    emoji VARCHAR(32) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (message_id, user_id, emoji)
+);
+
+CREATE TABLE IF NOT EXISTS chat_user_blocks (
+    blocker_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    blocked_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (blocker_user_id, blocked_user_id),
+    CONSTRAINT chk_chat_blocks_no_self CHECK (blocker_user_id <> blocked_user_id)
+);
+
+CREATE TABLE IF NOT EXISTS chat_mutes (
+    id BIGSERIAL PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    channel_id UUID NULL REFERENCES chat_channels(id) ON DELETE CASCADE,
+    muted_by_user_id INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    expires_at TIMESTAMPTZ NULL,
+    lifted_at TIMESTAMPTZ NULL,
+    lifted_by_user_id INTEGER NULL REFERENCES users(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_chat_channels_type_last_msg
+    ON chat_channels(channel_type, last_message_at DESC NULLS LAST);
+CREATE INDEX IF NOT EXISTS idx_chat_channel_members_user
+    ON chat_channel_members(user_id, channel_id);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_channel_id_desc
+    ON chat_messages(channel_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_pinned
+    ON chat_messages(channel_id, is_pinned) WHERE is_pinned = TRUE;
+CREATE INDEX IF NOT EXISTS idx_chat_messages_clarification
+    ON chat_messages(channel_id, clarification_owner_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_mutes_active
+    ON chat_mutes(user_id, lifted_at, expires_at);
+
+INSERT INTO chat_channels (channel_type, channel_key, title)
+VALUES ('global', 'global:lobby', 'Global Lobby')
+ON CONFLICT (channel_key) DO NOTHING;

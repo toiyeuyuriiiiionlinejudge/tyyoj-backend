@@ -125,6 +125,18 @@ pub async fn error_logger_middleware(
         .await
         .unwrap_or_default();
     let parsed_json: Option<Value> = serde_json::from_slice(&body_bytes).ok();
+    if status == StatusCode::NOT_IMPLEMENTED
+        && parsed_json
+            .as_ref()
+            .and_then(|v| v.get("code"))
+            .and_then(|v| v.as_str())
+            == Some("SMTP_VERIFICATION_IN_DEVELOPMENT")
+    {
+        let mut out = Response::new(Body::from(body_bytes));
+        *out.status_mut() = status;
+        copy_safe_headers(&orig_headers, out.headers_mut());
+        return out;
+    }
     let body_error_text = parsed_json
         .as_ref()
         .and_then(|v| v.get("error").or_else(|| v.get("message")))
@@ -235,6 +247,20 @@ pub async fn error_logger_middleware(
             "required_points",
             "pvp_points",
             "checked_in_today",
+            "used_bytes",
+            "quota_bytes",
+            "required_bytes",
+            "remaining_bytes",
+            "expires_at",
+            "reason",
+            "retry_after_secs",
+            "lock_reason",
+            "match_id",
+            "contest_key",
+            "contest_name",
+            "smtp_status",
+            "available",
+            "message",
         ] {
             if let Some(val) = orig_obj.get(key) {
                 obj.insert(key.into(), val.clone());

@@ -40,6 +40,7 @@ pub struct AdminCreateUserPayload {
     pub is_active: bool,
     pub admin_tier: Option<String>,
     pub media_quota_bytes: Option<i64>,
+    pub is_verified: Option<bool>,
     #[serde(default)]
     pub use_default_quota: bool,
     #[serde(default)]
@@ -79,6 +80,7 @@ pub struct AdminUpdateUserPayload {
     pub is_staff: Option<bool>,
     pub admin_tier: Option<String>,
     pub media_quota_bytes: Option<i64>,
+    pub is_verified: Option<bool>,
     #[serde(default)]
     pub use_default_quota: bool,
     pub group_ids: Option<Vec<i32>>,
@@ -387,9 +389,10 @@ async fn load_user_detail_json(
         r#"
         SELECT u.id, u.username, u.first_name, u.last_name, u.email, u.password_hash,
                u.is_active, u.is_staff, u.is_superuser, u.is_banned, u.is_muted,
+               u.is_verified, u.verified_at, COALESCE(u.verified_method, '') AS verified_method,
                COALESCE(u.admin_tier, 'none') AS admin_tier,
-               u.media_quota_bytes, u.last_login, u.date_joined,
-               COALESCE((SELECT SUM(m.file_size)::bigint FROM media_files m WHERE m.uploader_id = u.id), 0)::bigint AS media_used_bytes,
+               u.media_quota_bytes, u.storage_quota_bytes, u.last_login, u.date_joined,
+               COALESCE((SELECT SUM(COALESCE(NULLIF(m.size_bytes, 0), m.file_size))::bigint FROM media_files m WHERE COALESCE(m.owner_user_id, m.uploader_id::int) = u.id), 0)::bigint AS media_used_bytes,
                COALESCE(p.avatar_url, '') AS avatar_url,
                COALESCE(p.display_rank, 'user') AS display_rank,
                COALESCE(p.display_name_override, '') AS display_name_override,
@@ -517,10 +520,20 @@ async fn load_user_detail_json(
     let pw_hash: String = u.get("password_hash");
     let admin_tier: String = u.get("admin_tier");
     let db_quota: Option<i64> = u.get("media_quota_bytes");
+    let storage_ov: Option<i64> = u.get("storage_quota_bytes");
     let is_staff: bool = u.get("is_staff");
     let is_superuser: bool = u.get("is_superuser");
-    let effective_quota =
-        super::media::effective_quota_for_user(&admin_tier, db_quota, is_staff, is_superuser);
+    let is_verified: bool = u.get("is_verified");
+    let configured_verified_quota = super::media::get_verified_storage_quota_bytes(pool).await;
+    let effective_quota = super::media::effective_storage_quota_for_user(
+        &admin_tier,
+        storage_ov,
+        db_quota,
+        is_staff,
+        is_superuser,
+        is_verified,
+        configured_verified_quota,
+    );
 
     Ok(Some(serde_json::json!({
         "user": {
@@ -534,7 +547,11 @@ async fn load_user_detail_json(
             "is_superuser": is_superuser,
             "is_banned": u.get::<bool, _>("is_banned"),
             "is_muted": u.get::<bool, _>("is_muted"),
+            "is_verified": is_verified,
+            "verified_at": u.get::<Option<chrono::DateTime<chrono::Utc>>, _>("verified_at"),
+            "verified_method": u.get::<String, _>("verified_method"),
             "admin_tier": admin_tier,
+            "storage_quota_bytes": effective_quota,
             "media_quota_bytes": effective_quota,
             "media_used_bytes": u.get::<i64, _>("media_used_bytes"),
             "last_login": u.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_login"),
@@ -641,17 +658,18 @@ pub async fn list_admin_users(
 
     let rows = sqlx::query(
         r#"
-        SELECT u.id, u.username, COALESCE(u.first_name, '') AS first_name,
-               COALESCE(u.last_name, '') AS last_name, u.email,
+        SELECT u.id, COALESCE(u.first_name, '') AS first_name,
+               COALESCE(u.last_name, '') AS last_name, u.username, u.email,
                u.is_active, u.is_staff, u.is_superuser, u.is_banned, u.is_muted,
+               u.is_verified, u.verified_at, COALESCE(u.verified_method, '') AS verified_method,
                COALESCE(u.admin_tier, 'none') AS admin_tier,
-               u.media_quota_bytes, u.last_login, u.date_joined,
+               u.media_quota_bytes, u.storage_quota_bytes, u.last_login, u.date_joined,
                COALESCE(p.avatar_url, '') AS avatar_url,
                COALESCE(p.display_name_override, '') AS display_name_override,
                COALESCE(p.comment_mute, FALSE) AS comment_mute,
                COALESCE(p.is_unlisted, FALSE) AS is_unlisted,
                COALESCE(u2fa.enabled, FALSE) AS totp_enabled,
-               COALESCE((SELECT SUM(m.file_size)::bigint FROM media_files m WHERE m.uploader_id = u.id), 0)::bigint AS media_used_bytes,
+               COALESCE((SELECT SUM(COALESCE(NULLIF(m.size_bytes, 0), m.file_size))::bigint FROM media_files m WHERE COALESCE(m.owner_user_id, m.uploader_id::int) = u.id), 0)::bigint AS media_used_bytes,
                COALESCE(ARRAY(
                    SELECT pr.codename
                    FROM user_permissions up
@@ -692,6 +710,7 @@ pub async fn list_admin_users(
     .fetch_all(&pool)
     .await;
 
+    let configured_verified_quota = super::media::get_verified_storage_quota_bytes(&pool).await;
     match rows {
         Ok(users) => {
             let data: Vec<_> = users
@@ -699,13 +718,18 @@ pub async fn list_admin_users(
                 .map(|u| {
                     let admin_tier: String = u.get("admin_tier");
                     let db_quota: Option<i64> = u.get("media_quota_bytes");
+                    let storage_ov: Option<i64> = u.get("storage_quota_bytes");
                     let is_staff: bool = u.get("is_staff");
                     let is_superuser: bool = u.get("is_superuser");
-                    let effective_quota = super::media::effective_quota_for_user(
+                    let is_verified: bool = u.get("is_verified");
+                    let effective_quota = super::media::effective_storage_quota_for_user(
                         &admin_tier,
+                        storage_ov,
                         db_quota,
                         is_staff,
                         is_superuser,
+                        is_verified,
+                        configured_verified_quota,
                     );
                     serde_json::json!({
                         "id": u.get::<i32, _>("id"),
@@ -720,10 +744,14 @@ pub async fn list_admin_users(
                         "is_superuser": is_superuser,
                         "is_banned": u.get::<bool, _>("is_banned"),
                         "is_muted": u.get::<bool, _>("is_muted"),
+                        "is_verified": is_verified,
+                        "verified_at": u.get::<Option<chrono::DateTime<chrono::Utc>>, _>("verified_at"),
+                        "verified_method": u.get::<String, _>("verified_method"),
                         "comment_mute": u.get::<bool, _>("comment_mute"),
                         "is_unlisted": u.get::<bool, _>("is_unlisted"),
                         "totp_enabled": u.get::<bool, _>("totp_enabled"),
                         "admin_tier": admin_tier,
+                        "storage_quota_bytes": effective_quota,
                         "media_quota_bytes": effective_quota,
                         "media_used_bytes": u.get::<i64, _>("media_used_bytes"),
                         "last_login": u.get::<Option<chrono::DateTime<chrono::Utc>>, _>("last_login"),
@@ -840,10 +868,19 @@ pub async fn create_admin_user(
     };
 
     let comment_mute = payload.comment_mute.unwrap_or(false);
+    let init_verified = payload.is_verified.unwrap_or(false);
     let inserted = sqlx::query(
         r#"
-        INSERT INTO users (username, first_name, last_name, email, password_hash, is_active, is_staff, is_superuser, is_muted, admin_tier, media_quota_bytes)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+        INSERT INTO users (
+            username, first_name, last_name, email, password_hash, is_active, is_staff,
+            is_superuser, is_muted, admin_tier, media_quota_bytes,
+            is_verified, verified_at, verified_by_user_id, verified_method
+        )
+        VALUES (
+            $1, $2, $3, $4, $5, $6, $7,
+            $8, $9, $10, $11,
+            $12, CASE WHEN $12 THEN NOW() ELSE NULL END, CASE WHEN $12 THEN $13 ELSE NULL END, CASE WHEN $12 THEN 'manual_admin' ELSE '' END
+        )
         RETURNING id
         "#,
     )
@@ -858,6 +895,8 @@ pub async fn create_admin_user(
     .bind(comment_mute)
     .bind(&admin_tier)
     .bind(quota_bytes)
+    .bind(init_verified)
+    .bind(actor.id)
     .fetch_one(&mut *tx)
     .await;
 
@@ -1020,6 +1059,7 @@ pub async fn update_admin_user(
         r#"
         SELECT u.id, u.username, u.first_name, u.last_name, u.email,
                u.is_active, u.is_staff, u.is_superuser, u.is_banned, u.is_muted,
+               u.is_verified,
                COALESCE(u.admin_tier, 'none') AS admin_tier,
                u.media_quota_bytes,
                COALESCE(p.ban_reason, '') AS ban_reason
@@ -1171,6 +1211,9 @@ pub async fn update_admin_user(
     let next_muted = payload
         .comment_mute
         .unwrap_or_else(|| row.get::<bool, _>("is_muted"));
+    let existing_verified: bool = row.get("is_verified");
+    let next_verified = payload.is_verified.unwrap_or(existing_verified);
+    let verified_changed = next_verified != existing_verified;
 
     if let Err(e) = sqlx::query(
         r#"
@@ -1185,7 +1228,11 @@ pub async fn update_admin_user(
             is_banned = $9,
             is_muted = $10,
             admin_tier = $11,
-            media_quota_bytes = $12
+            media_quota_bytes = $12,
+            is_verified = $13,
+            verified_at = CASE WHEN $14 THEN (CASE WHEN $13 THEN NOW() ELSE NULL END) ELSE verified_at END,
+            verified_by_user_id = CASE WHEN $14 THEN (CASE WHEN $13 THEN $15 ELSE NULL END) ELSE verified_by_user_id END,
+            verified_method = CASE WHEN $14 THEN (CASE WHEN $13 THEN 'manual_admin' ELSE '' END) ELSE verified_method END
         WHERE id = $1
         "#,
     )
@@ -1201,6 +1248,9 @@ pub async fn update_admin_user(
     .bind(next_muted)
     .bind(next_tier_str)
     .bind(next_quota)
+    .bind(next_verified)
+    .bind(verified_changed)
+    .bind(actor.id)
     .execute(&mut *tx)
     .await
     {
@@ -1790,6 +1840,164 @@ pub async fn create_admin_group(
         })),
     )
         .into_response()
+}
+
+/// Request payload for `PUT /api/v2/admin/users/{id}/verified`.
+#[derive(Debug, Deserialize)]
+pub struct AdminSetVerifiedPayload {
+    pub is_verified: bool,
+    pub reason: Option<String>,
+}
+
+/// `PUT /api/v2/admin/users/{id}/verified` — grants or revokes the Verified User role (50 MiB quota)
+/// cleanly with mandatory owner protection and `admin_audit_logs` diff snapshot.
+pub async fn set_admin_user_verified(
+    RequireStaff(actor): RequireStaff,
+    headers: HeaderMap,
+    State(pool): State<PgPool>,
+    Path(id_or_username): Path<String>,
+    AppJson(payload): AppJson<AdminSetVerifiedPayload>,
+) -> impl IntoResponse {
+    if !actor.is_privileged_admin() && !actor.has_perm("change_user") {
+        return sanitized_error(
+            StatusCode::FORBIDDEN,
+            "Administrator permission 'change_user' required",
+        )
+        .into_response();
+    }
+
+    let trimmed = id_or_username.trim();
+    let target_row = if let Ok(uid) = trimmed.parse::<i32>() {
+        sqlx::query(
+            "SELECT id, username, COALESCE(admin_tier, 'none') AS admin_tier FROM users WHERE id = $1",
+        )
+        .bind(uid)
+        .fetch_optional(&pool)
+        .await
+    } else {
+        sqlx::query(
+            "SELECT id, username, COALESCE(admin_tier, 'none') AS admin_tier FROM users WHERE username = $1",
+        )
+        .bind(trimmed)
+        .fetch_optional(&pool)
+        .await
+    };
+
+    let (target_id, target_username, target_tier) = match target_row {
+        Ok(Some(r)) => (
+            r.get::<i32, _>("id"),
+            r.get::<String, _>("username"),
+            r.get::<String, _>("admin_tier"),
+        ),
+        Ok(None) => return json_err(StatusCode::NOT_FOUND, "User not found"),
+        Err(e) => return sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+
+    if target_tier == "owner" && !actor.is_owner() {
+        return sanitized_error(
+            StatusCode::FORBIDDEN,
+            "Non-owner cannot modify owner verified status",
+        )
+        .into_response();
+    }
+
+    let before_snap = super::audit_logs::snapshot_user_by_id(&pool, target_id).await;
+    let updated = sqlx::query(
+        r#"
+        UPDATE users
+        SET is_verified = $2,
+            verified_at = CASE WHEN $2 THEN NOW() ELSE NULL END,
+            verified_by_user_id = CASE WHEN $2 THEN $3 ELSE NULL END,
+            verified_method = CASE WHEN $2 THEN 'manual_admin' ELSE '' END
+        WHERE id = $1
+        RETURNING is_verified, verified_at, verified_method
+        "#,
+    )
+    .bind(target_id)
+    .bind(payload.is_verified)
+    .bind(actor.id)
+    .fetch_one(&pool)
+    .await;
+
+    let (is_verified, verified_at, verified_method) = match updated {
+        Ok(r) => (
+            r.get::<bool, _>("is_verified"),
+            r.get::<Option<chrono::DateTime<chrono::Utc>>, _>("verified_at"),
+            r.get::<String, _>("verified_method"),
+        ),
+        Err(e) => return sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+
+    let after_snap = super::audit_logs::snapshot_user_by_id(&pool, target_id).await;
+    let clean_reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let summary = if is_verified {
+        format!("Verified user {}", target_username)
+    } else {
+        format!("Revoked verified status for account {}", target_username)
+    };
+    crate::audit::record_admin_audit_best_effort(
+        &pool,
+        crate::audit::AuditLogInput::for_actor(
+            &actor,
+            Some(&headers),
+            "update",
+            "user",
+            target_id.to_string(),
+            target_username.clone(),
+            summary,
+        )
+        .with_snapshots(before_snap, after_snap, true)
+        .with_metadata(serde_json::json!({
+            "action": if is_verified { "grant_verified" } else { "revoke_verified" },
+            "reason": clean_reason,
+        })),
+    )
+    .await;
+    crate::utils::redis_cache::invalidate_rankings_cache().await;
+
+    match load_user_detail_json(&pool, target_id).await {
+        Ok(Some(mut data)) => {
+            let eff_quota = data
+                .get("user")
+                .and_then(|u| u.get("storage_quota_bytes"))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if let Some(obj) = data.as_object_mut() {
+                obj.insert("id".into(), serde_json::json!(target_id));
+                obj.insert("username".into(), serde_json::json!(target_username));
+                obj.insert("is_verified".into(), serde_json::json!(is_verified));
+                obj.insert("verified_at".into(), serde_json::json!(verified_at));
+                obj.insert("verified_method".into(), serde_json::json!(verified_method));
+                obj.insert("storage_quota_bytes".into(), eff_quota.clone());
+                obj.insert("media_quota_bytes".into(), eff_quota.clone());
+            }
+            Json(serde_json::json!({
+                "status": "success",
+                "is_verified": is_verified,
+                "verified_at": verified_at,
+                "verified_method": verified_method,
+                "storage_quota_bytes": eff_quota,
+                "data": data,
+            }))
+            .into_response()
+        }
+        _ => Json(serde_json::json!({
+            "status": "success",
+            "data": {
+                "id": target_id,
+                "username": target_username,
+                "is_verified": is_verified,
+                "verified_at": verified_at,
+                "verified_method": verified_method,
+            }
+        }))
+        .into_response(),
+    }
 }
 
 #[cfg(test)]

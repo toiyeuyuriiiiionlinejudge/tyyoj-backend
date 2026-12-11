@@ -74,8 +74,13 @@ pub struct AuthUser {
     pub is_active: bool,
     pub is_banned: bool,
     pub is_muted: bool,
+    pub is_verified: bool,
     pub admin_tier: String,
     pub media_quota_bytes: Option<i64>,
+    pub storage_quota_bytes: Option<i64>,
+    pub chat_allow_dm: String,
+    pub chat_muted_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub chat_mute_reason: String,
     pub permissions: HashSet<String>,
     pub token: String,
 }
@@ -297,7 +302,9 @@ async fn authenticate_parts(parts: &Parts, pool: &PgPool) -> Result<AuthUser, (S
     let row = sqlx::query(
         r#"
         SELECT u.id, u.username, u.email, u.is_staff, u.is_superuser, u.is_active, u.is_banned, u.is_muted,
-               COALESCE(u.admin_tier, 'none') AS admin_tier, u.media_quota_bytes,
+               u.is_verified, COALESCE(u.admin_tier, 'none') AS admin_tier, u.media_quota_bytes,
+               u.storage_quota_bytes, COALESCE(u.chat_allow_dm, 'everyone') AS chat_allow_dm,
+               u.chat_muted_until, COALESCE(u.chat_mute_reason, '') AS chat_mute_reason,
                COALESCE(p.comment_mute, FALSE) AS comment_mute,
                COALESCE(p.ip_allowlist, '') AS ip_allowlist
         FROM user_tokens ut
@@ -368,8 +375,13 @@ async fn authenticate_parts(parts: &Parts, pool: &PgPool) -> Result<AuthUser, (S
         is_active,
         is_banned,
         is_muted: effective_muted,
+        is_verified: row.get("is_verified"),
         admin_tier: row.get("admin_tier"),
         media_quota_bytes: row.get("media_quota_bytes"),
+        storage_quota_bytes: row.get("storage_quota_bytes"),
+        chat_allow_dm: row.get("chat_allow_dm"),
+        chat_muted_until: row.get("chat_muted_until"),
+        chat_mute_reason: row.get("chat_mute_reason"),
         permissions,
         token,
     })

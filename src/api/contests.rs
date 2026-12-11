@@ -141,6 +141,8 @@ pub struct ContestFullPayload {
     pub anticheat_similarity_threshold: Option<f64>,
     pub anticheat_flag_threshold: Option<i32>,
     pub anticheat_ban_duration_minutes: Option<i32>,
+    pub lock_external_chat: Option<bool>,
+    pub contest_chat_mode: Option<String>,
 }
 
 /// Optional JSON body accepted by `POST /api/v2/contest/{key}/anticheat/bans/{user_id}/ban`.
@@ -1909,6 +1911,8 @@ pub async fn get_contest(
                c.max_team_size, c.disallow_virtual,
                c.anticheat_enabled, c.anticheat_auto_ban, c.anticheat_similarity_threshold,
                c.anticheat_flag_threshold, c.anticheat_ban_duration_minutes,
+               COALESCE(c.lock_external_chat, TRUE) AS lock_external_chat,
+               COALESCE(c.contest_chat_mode, 'clarification_only') AS contest_chat_mode,
                o.slug AS org_slug, o.name AS org_name, o.short_name AS org_short_name
         FROM contests c
         LEFT JOIN judge_contesttranslation ct ON ct.contest_id = c.id AND ct.lang = $2
@@ -2449,6 +2453,15 @@ pub async fn get_contest(
     data_obj.insert("system_test_completed".into(), serde_json::json!(c.get::<i32, _>("system_test_completed")));
     data_obj.insert("show_resource_usage".into(), serde_json::json!(c.get::<bool, _>("show_resource_usage")));
     data_obj.insert("use_clarifications".into(), serde_json::json!(c.get::<bool, _>("use_clarifications")));
+    data_obj.insert("lock_external_chat".into(), serde_json::json!(c.get::<bool, _>("lock_external_chat")));
+    let raw_cmode: String = c.get("contest_chat_mode");
+    let effective_chat_mode = if Utc::now() < end_time && raw_cmode == "clarification_only" {
+        "clarification_only"
+    } else {
+        "open"
+    };
+    data_obj.insert("contest_chat_mode".into(), serde_json::json!(raw_cmode));
+    data_obj.insert("effective_chat_mode".into(), serde_json::json!(effective_chat_mode));
     data_obj.insert("enable_team_formation".into(), serde_json::json!(c.get::<bool, _>("enable_team_formation")));
     data_obj.insert("allow_list_participants".into(), serde_json::json!(allow_list_participants));
     data_obj.insert("scoreboard_visibility".into(), serde_json::json!(c.get::<String, _>("scoreboard_visibility")));
@@ -2644,6 +2657,14 @@ pub async fn create_contest_inner(
     let system_test_pretest_passed_only =
         payload.system_test_pretest_passed_only.unwrap_or(true);
     let count_pretest_points = payload.count_pretest_points.unwrap_or(false);
+    let lock_external_chat = payload.lock_external_chat.unwrap_or(true);
+    let contest_chat_mode = match payload.contest_chat_mode.as_deref() {
+        Some(raw) => match tyyoj_shared::ContestChatMode::from_str_opt(raw) {
+            Some(m) => m.as_str().to_string(),
+            None => return bad_req("contest_chat_mode must be 'clarification_only' or 'open'"),
+        },
+        None => "clarification_only".to_string(),
+    };
 
     let mut tx = match pool.begin().await {
         Ok(t) => t,
@@ -2665,7 +2686,8 @@ pub async fn create_contest_inner(
             is_official, official_ranking_csv, ranking_access_code, access_code,
             og_image, logo_override_image, pinned, disallow_common_name, max_team_size, disallow_virtual,
             anticheat_enabled, anticheat_auto_ban, anticheat_similarity_threshold,
-            anticheat_flag_threshold, anticheat_ban_duration_minutes
+            anticheat_flag_threshold, anticheat_ban_duration_minutes,
+            lock_external_chat, contest_chat_mode
         )
         VALUES (
             $1, $2, $3, $4, $5, $6, $7,
@@ -2679,7 +2701,8 @@ pub async fn create_contest_inner(
             $36, $37, $38, $39, $40,
             $41, $42, $43, $44,
             $45, $46, $47, $48, $49, $50,
-            $51, $52, $53, $54, $55
+            $51, $52, $53, $54, $55,
+            $60, $61
         )
         RETURNING id
         "#,
@@ -2750,6 +2773,8 @@ pub async fn create_contest_inner(
     .bind(auto_system_test)
     .bind(system_test_pretest_passed_only)
     .bind(count_pretest_points)
+    .bind(lock_external_chat)
+    .bind(&contest_chat_mode)
     .fetch_one(&mut *tx)
     .await;
 
@@ -4063,6 +4088,8 @@ pub async fn get_admin_contest(
                og_image, logo_override_image, pinned, disallow_common_name, max_team_size, disallow_virtual,
                anticheat_enabled, anticheat_auto_ban, anticheat_similarity_threshold,
                anticheat_flag_threshold, anticheat_ban_duration_minutes,
+               COALESCE(lock_external_chat, TRUE) AS lock_external_chat,
+               COALESCE(contest_chat_mode, 'clarification_only') AS contest_chat_mode,
                deleted_at
         FROM contests
         WHERE key = $1
@@ -4200,6 +4227,8 @@ pub async fn get_admin_contest(
     data_obj.insert("system_test_completed".into(), serde_json::json!(c.get::<i32, _>("system_test_completed")));
     data_obj.insert("show_resource_usage".into(), serde_json::json!(c.get::<bool, _>("show_resource_usage")));
     data_obj.insert("use_clarifications".into(), serde_json::json!(c.get::<bool, _>("use_clarifications")));
+    data_obj.insert("lock_external_chat".into(), serde_json::json!(c.get::<bool, _>("lock_external_chat")));
+    data_obj.insert("contest_chat_mode".into(), serde_json::json!(c.get::<String, _>("contest_chat_mode")));
     data_obj.insert("enable_team_formation".into(), serde_json::json!(c.get::<bool, _>("enable_team_formation")));
     data_obj.insert("allow_list_participants".into(), serde_json::json!(c.get::<bool, _>("allow_list_participants")));
     data_obj.insert("scoreboard_visibility".into(), serde_json::json!(c.get::<String, _>("scoreboard_visibility")));
@@ -4443,6 +4472,13 @@ pub async fn update_admin_contest(
         .as_deref()
         .map(|s| crate::utils::sanitize::sanitize_rich_text(&truncate_str(s.trim(), 2000)));
     let next_enable_pretests = payload.enable_pretests.or(payload.run_pretests_only);
+    let next_contest_chat_mode = match payload.contest_chat_mode.as_deref() {
+        Some(raw) => match tyyoj_shared::ContestChatMode::from_str_opt(raw) {
+            Some(m) => Some(m.as_str().to_string()),
+            None => return bad_req("contest_chat_mode must be 'clarification_only' or 'open'"),
+        },
+        None => None,
+    };
 
     let upd = sqlx::query(
         r#"
@@ -4498,6 +4534,8 @@ pub async fn update_admin_contest(
             anticheat_flag_threshold = COALESCE($46, anticheat_flag_threshold),
             anticheat_ban_duration_minutes = COALESCE($47, anticheat_ban_duration_minutes),
             testcase_visibility = COALESCE($48, testcase_visibility),
+            lock_external_chat = COALESCE($53, lock_external_chat),
+            contest_chat_mode = COALESCE($54, contest_chat_mode),
             updated_at = NOW()
         WHERE id = $1
         "#,
@@ -4559,6 +4597,8 @@ pub async fn update_admin_contest(
     .bind(payload.auto_system_test)
     .bind(payload.system_test_pretest_passed_only)
     .bind(payload.count_pretest_points)
+    .bind(payload.lock_external_chat)
+    .bind(next_contest_chat_mode.as_deref())
     .execute(&mut *tx)
     .await;
 

@@ -3613,6 +3613,7 @@ pub(crate) async fn fetch_pvp_leaderboard_payload(
         SELECT
             u.id,
             u.username,
+            u.is_verified,
             COALESCE(pr.avatar_url, '') AS avatar_url,
             COALESCE(pr.rating, 0) AS rating,
             u.pvp_points,
@@ -3654,6 +3655,7 @@ pub(crate) async fn fetch_pvp_leaderboard_payload(
                 "rank": offset + (idx as i64) + 1,
                 "user_id": r.get::<i32, _>("id"),
                 "username": r.get::<String, _>("username"),
+                "is_verified": r.get::<bool, _>("is_verified"),
                 "avatar_url": r.get::<String, _>("avatar_url"),
                 "rating": r.get::<i32, _>("rating"),
                 "pvp_points": r.get::<i32, _>("pvp_points"),
@@ -3709,6 +3711,7 @@ pub(crate) async fn fetch_streak_leaderboard_payload(
         SELECT
             u.id,
             u.username,
+            u.is_verified,
             COALESCE(pr.avatar_url, '') AS avatar_url,
             COALESCE(pr.rating, 0) AS rating,
             u.pvp_points,
@@ -3746,6 +3749,7 @@ pub(crate) async fn fetch_streak_leaderboard_payload(
                 "rank": offset + (idx as i64) + 1,
                 "user_id": r.get::<i32, _>("id"),
                 "username": r.get::<String, _>("username"),
+                "is_verified": r.get::<bool, _>("is_verified"),
                 "avatar_url": r.get::<String, _>("avatar_url"),
                 "rating": r.get::<i32, _>("rating"),
                 "pvp_points": r.get::<i32, _>("pvp_points"),

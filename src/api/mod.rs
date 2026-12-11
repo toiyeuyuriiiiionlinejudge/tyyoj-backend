@@ -8,6 +8,7 @@ pub mod auth_routes;
 pub mod avatars;
 pub mod backgrounds;
 pub mod blog;
+pub mod chat;
 pub mod cloudflared;
 pub mod contests;
 pub mod ide_cloud;
