@@ -81,6 +81,8 @@ pub struct SiteBrandingConfig {
     pub theme_color: String,
     pub default_locale: String,
     pub default_theme: String,
+    pub default_math_engine: String,
+    pub server_math_engine: String,
     pub footer_text: String,
     pub contact_email: String,
     pub github_url: String,
@@ -113,6 +115,12 @@ impl Default for SiteBrandingConfig {
             theme_color: DEFAULT_THEME_COLOR.to_string(),
             default_locale: "vi".to_string(),
             default_theme: "system".to_string(),
+            default_math_engine: env_non_empty("TYYOJ_DEFAULT_MATH_ENGINE")
+                .and_then(|v| normalize_user_math_engine(&v).map(str::to_string))
+                .unwrap_or_else(|| "katex".to_string()),
+            server_math_engine: env_non_empty("TYYOJ_MEDIA_MATH_ENGINE")
+                .and_then(|v| normalize_server_math_engine(&v).map(str::to_string))
+                .unwrap_or_else(|| "mathjax".to_string()),
             footer_text: DEFAULT_FOOTER_TEXT.to_string(),
             contact_email: String::new(),
             github_url: DEFAULT_GITHUB_URL.to_string(),
@@ -149,6 +157,8 @@ pub struct BrandingUpdatePayload {
     pub theme_color: Option<String>,
     pub default_locale: Option<String>,
     pub default_theme: Option<String>,
+    pub default_math_engine: Option<String>,
+    pub server_math_engine: Option<String>,
     pub footer_text: Option<String>,
     pub contact_email: Option<String>,
     pub github_url: Option<String>,
@@ -200,6 +210,32 @@ pub fn is_branding_locked_by_env() -> bool {
     env_non_empty("TYYOJ_ENV_LOCK_BRANDING")
         .map(|v| parse_bool_str(&v, false))
         .unwrap_or(false)
+}
+
+/// Validates and normalizes user-selectable math renderer preference.
+pub fn normalize_user_math_engine(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "katex" => Some("katex"),
+        "mathjax" => Some("mathjax"),
+        "mathoid" => Some("mathoid"),
+        "svg" => Some("svg"),
+        _ => None,
+    }
+}
+
+/// Validates and normalizes server-side SVG engine (`tyyoj-media`).
+pub fn normalize_server_math_engine(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mathjax" => Some("mathjax"),
+        "katex" => Some("katex"),
+        "auto" => Some("auto"),
+        _ => None,
+    }
+}
+
+/// Returns the active platform default `math_engine` for newly created profiles.
+pub async fn default_math_engine(pool: &PgPool) -> String {
+    get_site_branding(pool).await.default_math_engine
 }
 
 /// Resolves the canonical public origin from environment variables cleanly.
@@ -351,6 +387,12 @@ fn collect_env_branding_pairs() -> Vec<(&'static str, String)> {
             }
         })
         .unwrap_or_else(|| "system".to_string());
+    let default_math_engine = env_non_empty("TYYOJ_DEFAULT_MATH_ENGINE")
+        .and_then(|m| normalize_user_math_engine(&m).map(str::to_string))
+        .unwrap_or_else(|| "katex".to_string());
+    let server_math_engine = env_non_empty("TYYOJ_MEDIA_MATH_ENGINE")
+        .and_then(|m| normalize_server_math_engine(&m).map(str::to_string))
+        .unwrap_or_else(|| "mathjax".to_string());
     let footer_text = env_or_default("TYYOJ_FOOTER_TEXT", DEFAULT_FOOTER_TEXT);
     let contact_email = env_or_default("TYYOJ_CONTACT_EMAIL", "");
     let github_url = env_or_default("TYYOJ_GITHUB_URL", DEFAULT_GITHUB_URL);
@@ -378,6 +420,8 @@ fn collect_env_branding_pairs() -> Vec<(&'static str, String)> {
         ("site_theme_color", theme_color),
         ("default_locale", default_locale),
         ("default_theme", default_theme),
+        ("default_math_engine", default_math_engine),
+        ("server_math_engine", server_math_engine),
         ("footer_text", footer_text),
         ("contact_email", contact_email),
         ("github_url", github_url),
@@ -452,6 +496,23 @@ fn collect_env_feature_and_limit_pairs() -> Vec<(&'static str, String)> {
 /// When `TYYOJ_ENV_LOCK_BRANDING=true`, branding/SEO keys in `misc_config` are
 /// overwritten unconditionally from `.env.production` on every startup.
 pub async fn sync_env_config_defaults(pool: &PgPool) {
+    // Keep math_engine CHECK constraint aligned on live upgrades from older releases.
+    if let Err(e) = sqlx::query(
+        r#"
+        DO $$
+        BEGIN
+            ALTER TABLE profiles DROP CONSTRAINT IF EXISTS chk_profiles_math_engine;
+            ALTER TABLE profiles ADD CONSTRAINT chk_profiles_math_engine
+                CHECK (math_engine IN ('katex', 'mathjax', 'mathoid', 'svg'));
+        END $$;
+        "#,
+    )
+    .execute(pool)
+    .await
+    {
+        tracing::warn!(error = %e, "Failed ensuring profiles.math_engine check constraint");
+    }
+
     let locked = is_branding_locked_by_env();
     let branding_pairs = collect_env_branding_pairs();
 
@@ -582,6 +643,16 @@ async fn load_site_branding_from_db(pool: &PgPool) -> SiteBrandingConfig {
             if matches!(lower.as_str(), "light" | "dark" | "system") {
                 cfg.default_theme = lower;
             }
+        }
+        if let Some(v) = get_non_empty("default_math_engine")
+            && let Some(norm) = normalize_user_math_engine(&v)
+        {
+            cfg.default_math_engine = norm.to_string();
+        }
+        if let Some(v) = get_non_empty("server_math_engine")
+            && let Some(norm) = normalize_server_math_engine(&v)
+        {
+            cfg.server_math_engine = norm.to_string();
         }
         if let Some(v) = get_raw("footer_text") {
             cfg.footer_text = v;
@@ -769,6 +840,28 @@ pub async fn update_admin_branding(
                 .into_response();
         }
         updates.push(("default_theme", lower));
+    }
+    if let Some(ref me) = payload.default_math_engine {
+        let Some(norm) = normalize_user_math_engine(me) else {
+            return crate::error::AppError::bad_request(
+                "branding",
+                "default_math_engine must be katex, mathjax, mathoid, or svg",
+                "Bộ kết xuất công thức mặc định phải là katex, mathjax, mathoid hoặc svg",
+            )
+            .into_response();
+        };
+        updates.push(("default_math_engine", norm.to_string()));
+    }
+    if let Some(ref sme) = payload.server_math_engine {
+        let Some(norm) = normalize_server_math_engine(sme) else {
+            return crate::error::AppError::bad_request(
+                "branding",
+                "server_math_engine must be mathjax, katex, or auto",
+                "Bộ kết xuất phía máy chủ phải là mathjax, katex hoặc auto",
+            )
+            .into_response();
+        };
+        updates.push(("server_math_engine", norm.to_string()));
     }
     if let Some(ref base) = payload.public_base_url {
         let trimmed = base.trim().trim_end_matches('/');
@@ -1275,5 +1368,19 @@ mod tests {
         );
         assert!(validate_optional_asset_ref("javascript:alert(1)", "Logo").is_err());
         assert!(validate_optional_asset_ref("//evil.example/x.png", "Logo").is_err());
+    }
+
+    #[test]
+    fn validates_math_engine_options() {
+        assert_eq!(normalize_user_math_engine("KaTeX"), Some("katex"));
+        assert_eq!(normalize_user_math_engine("mathjax"), Some("mathjax"));
+        assert_eq!(normalize_user_math_engine("mathoid"), Some("mathoid"));
+        assert_eq!(normalize_user_math_engine("svg"), Some("svg"));
+        assert!(normalize_user_math_engine("script").is_none());
+
+        assert_eq!(normalize_server_math_engine("MathJax"), Some("mathjax"));
+        assert_eq!(normalize_server_math_engine("katex"), Some("katex"));
+        assert_eq!(normalize_server_math_engine("auto"), Some("auto"));
+        assert!(normalize_server_math_engine("svg").is_none());
     }
 }

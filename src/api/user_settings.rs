@@ -200,14 +200,16 @@ impl Default for OwnerSettingsData {
 }
 
 pub async fn ensure_profile_row(pool: &PgPool, user_id: i32) {
+    let default_engine = crate::branding::default_math_engine(pool).await;
     let _ = sqlx::query(
         r#"
-        INSERT INTO profiles (user_id)
-        VALUES ($1)
+        INSERT INTO profiles (user_id, math_engine)
+        VALUES ($1, $2)
         ON CONFLICT (user_id) DO NOTHING
         "#,
     )
     .bind(user_id)
+    .bind(default_engine)
     .execute(pool)
     .await;
 }
@@ -303,13 +305,12 @@ pub async fn apply_user_settings_update(
 
     let mut math_engine: Option<String> = None;
     if let Some(ref engine) = payload.math_engine {
-        let me = engine.trim().to_lowercase();
-        if me != "katex" && me != "mathoid" {
+        let Some(norm) = crate::branding::normalize_user_math_engine(engine) else {
             return Err(Box::new(bad_req(
-                "Invalid math engine. Allowed: katex, mathoid.",
+                "Invalid math engine. Allowed: katex, mathjax, mathoid, svg.",
             )));
-        }
-        math_engine = Some(me);
+        };
+        math_engine = Some(norm.to_string());
     }
 
     let mut first_name: Option<String> = None;

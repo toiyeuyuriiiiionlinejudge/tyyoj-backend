@@ -1783,6 +1783,7 @@ CREATE TABLE public.profiles (
     website_url character varying(512) DEFAULT ''::character varying NOT NULL,
     CONSTRAINT chk_profiles_background_blur CHECK (((background_blur >= 0) AND (background_blur <= 24))),
     CONSTRAINT chk_profiles_background_opacity CHECK (((background_opacity >= 20) AND (background_opacity <= 95))),
+    CONSTRAINT chk_profiles_math_engine CHECK (((math_engine)::text = ANY (ARRAY['katex'::text, 'mathjax'::text, 'mathoid'::text, 'svg'::text]))),
     CONSTRAINT profiles_background_blur_check CHECK (((background_blur >= 0) AND (background_blur <= 24))),
     CONSTRAINT profiles_background_opacity_check CHECK (((background_opacity >= 20) AND (background_opacity <= 95)))
 );

@@ -362,14 +362,16 @@ pub(crate) async fn register(
     };
 
     let row_id: i32 = row.get("id");
+    let default_math_engine = crate::branding::default_math_engine(&pool).await;
     if let Err(e) = sqlx::query(
         r#"
-        INSERT INTO profiles (user_id, display_rank, points, rating)
-        VALUES ($1, 'user', 0.0, 0)
+        INSERT INTO profiles (user_id, display_rank, points, rating, math_engine)
+        VALUES ($1, 'user', 0.0, 0, $2)
         ON CONFLICT (user_id) DO NOTHING
         "#,
     )
     .bind(row_id)
+    .bind(default_math_engine)
     .execute(&mut *tx)
     .await
     {

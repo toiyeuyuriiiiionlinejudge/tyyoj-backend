@@ -933,6 +933,18 @@ pub async fn create_admin_user(
         .filter(|b| !b.is_empty())
         .collect();
     let initial_rating = payload.rating.unwrap_or(0).max(0);
+    let create_math_engine = match payload.math_engine.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let Some(norm) = crate::branding::normalize_user_math_engine(raw) else {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid math_engine. Allowed: katex, mathjax, mathoid, svg.",
+                );
+            };
+            norm.to_string()
+        }
+        _ => crate::branding::default_math_engine(&pool).await,
+    };
     if let Err(e) = sqlx::query(
         r#"
         INSERT INTO profiles (
@@ -972,7 +984,7 @@ pub async fn create_admin_user(
             .unwrap_or("github-light")
             .trim(),
     )
-    .bind(payload.math_engine.as_deref().unwrap_or("katex").trim())
+    .bind(&create_math_engine)
     .bind(comment_mute)
     .bind(payload.is_unlisted.unwrap_or(false))
     .bind(payload.allow_tagging.unwrap_or(true))
@@ -1316,6 +1328,19 @@ pub async fn update_admin_user(
             .execute(&mut *tx)
             .await;
 
+    let update_math_engine: Option<String> = match payload.math_engine.as_deref() {
+        Some(raw) => {
+            let Some(norm) = crate::branding::normalize_user_math_engine(raw) else {
+                return json_err(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid math_engine. Allowed: katex, mathjax, mathoid, svg.",
+                );
+            };
+            Some(norm.to_string())
+        }
+        None => None,
+    };
+
     let clean_badges: Option<Vec<String>> = payload.badges.map(|list| {
         list.into_iter()
             .map(|b| b.trim().to_string())
@@ -1370,7 +1395,7 @@ pub async fn update_admin_user(
     .bind(payload.language.as_deref().map(str::trim))
     .bind(payload.default_language.as_deref().map(str::trim))
     .bind(payload.ace_theme.as_deref().map(str::trim))
-    .bind(payload.math_engine.as_deref().map(str::trim))
+    .bind(update_math_engine.as_deref())
     .bind(payload.comment_mute)
     .bind(payload.is_unlisted)
     .bind(payload.allow_tagging)
