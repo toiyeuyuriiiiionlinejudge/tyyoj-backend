@@ -1,0 +1,12 @@
+# Runtime image for prebuilt tyyoj-backend (Rust binary compiled on CI)
+FROM docker.io/library/debian:13-slim
+RUN DEBIAN_FRONTEND=noninteractive apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl libssl3 podman-remote tzdata && \
+    ln -sf /usr/bin/podman-remote /usr/bin/podman && \
+    rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY dist-bin/tyyoj-backend /app/tyyoj-backend
+COPY tyyoj-backend/assets /app/assets
+RUN chmod 0755 /app/tyyoj-backend
+EXPOSE 8000 9999
+CMD ["/app/tyyoj-backend"]

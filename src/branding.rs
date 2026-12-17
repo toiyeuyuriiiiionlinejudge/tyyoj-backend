@@ -713,10 +713,14 @@ fn apply_branding_map(
             cfg.site_short_name = v;
         }
         let db_nav_title = get_non_empty("navbar_title");
+        let has_explicit_db_nav_title = map.contains_key("navbar_title");
         cfg.navbar_title = resolve_navbar_title_value(
-            db_nav_title
-                .as_deref()
-                .or_else(|| (!cfg.navbar_title.is_empty() && cfg.navbar_title != DEFAULT_SITE_SHORT_NAME).then_some(cfg.navbar_title.as_str())),
+            db_nav_title.as_deref().or_else(|| {
+                (!has_explicit_db_nav_title
+                    && !cfg.navbar_title.is_empty()
+                    && cfg.navbar_title != DEFAULT_SITE_SHORT_NAME)
+                    .then_some(cfg.navbar_title.as_str())
+            }),
             &cfg.site_short_name,
         );
         if let Some(v) = get_raw("navbar_subtitle") {
@@ -1571,5 +1575,21 @@ mod tests {
         let resolved = apply_branding_map(env_base, &db_map, false);
         assert_eq!(resolved.navbar_title, "Toi Yêu Yuriiiii");
         assert_eq!(resolved.navbar_subtitle, "");
+    }
+
+    #[test]
+    fn cleared_navbar_title_in_db_falls_back_to_short_name_not_env() {
+        let env_base = SiteBrandingConfig {
+            site_short_name: "TYYOJ".to_string(),
+            navbar_title: "CustomEnv".to_string(),
+            navbar_subtitle: "Online Judge".to_string(),
+            ..SiteBrandingConfig::default()
+        };
+        let mut db_map = HashMap::new();
+        db_map.insert("site_short_name".to_string(), "tyyoj".to_string());
+        db_map.insert("navbar_title".to_string(), String::new());
+
+        let resolved = apply_branding_map(env_base, &db_map, false);
+        assert_eq!(resolved.navbar_title, "tyyoj");
     }
 }
