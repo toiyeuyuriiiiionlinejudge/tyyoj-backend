@@ -14,6 +14,7 @@ pub mod contests;
 pub mod entity_lookup;
 pub mod ide_cloud;
 pub mod judge_watchdog;
+pub mod managed_runners;
 pub mod media;
 pub mod organizations;
 pub mod podman_socket;

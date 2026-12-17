@@ -202,10 +202,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Reset stale online markers left over from previous runs or baseline schema seed
+    // Reset stale online markers left over from previous runs
     let _ = sqlx::query("UPDATE judge_judge SET online = FALSE, load = 0.0 WHERE online = TRUE")
         .execute(&pool)
         .await;
+    let _ = sqlx::query(
+        "UPDATE ide_runners SET is_online = FALSE, active_jobs = 0 WHERE is_online = TRUE OR active_jobs <> 0",
+    )
+    .execute(&pool)
+    .await;
 
     // Background expired chunk upload session cleanup every 5 minutes
     let cleanup_pool = pool.clone();
@@ -230,6 +235,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     api::v2_routes::spawn_priority_job_scheduler(pool.clone());
     api::contests::spawn_contest_system_test_scheduler(pool.clone());
     api::judge_watchdog::spawn_judge_watchdog(pool.clone());
+    api::managed_runners::spawn_ide_runner_watchdog(pool.clone());
     api::pvp::spawn_pvp_watchdog(pool.clone());
 
     // Synchronize live judge connect/disconnect events with PostgreSQL & Socket.IO realtime rooms

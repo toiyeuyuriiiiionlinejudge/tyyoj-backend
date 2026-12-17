@@ -1073,7 +1073,7 @@ async fn run_watchdog_tick(pool: &PgPool, cfg: WatchdogConfig) {
         r#"
         SELECT id, name, COALESCE(container_name, '') AS container_name, online
         FROM judge_judge
-        WHERE auto_start = TRUE AND is_blocked = FALSE
+        WHERE auto_start = TRUE AND is_blocked = FALSE AND desired_state = 'running'
         ORDER BY id ASC
         "#,
     )
@@ -1115,7 +1115,7 @@ async fn run_watchdog_tick(pool: &PgPool, cfg: WatchdogConfig) {
         tokio::spawn(async move {
             let _guard = attempt_guard;
             let still_enabled: Option<bool> = sqlx::query_scalar(
-                "SELECT auto_start FROM judge_judge WHERE id = $1 AND is_blocked = FALSE",
+                "SELECT auto_start FROM judge_judge WHERE id = $1 AND is_blocked = FALSE AND desired_state = 'running'",
             )
             .bind(judge_id)
             .fetch_optional(&pool_cloned)

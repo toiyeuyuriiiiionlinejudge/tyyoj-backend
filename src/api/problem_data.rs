@@ -137,7 +137,8 @@ pub(crate) async fn compile_and_store_problem_checker(
     let _ = fs::remove_file(&bin_path);
 
     let source_text = String::from_utf8_lossy(source_bytes).to_string();
-    let compile_res = crate::ide_runner::compile_checker_code(&base_chk, &source_text).await;
+    let compile_res =
+        crate::ide_runner::compile_checker_code_for_pool(pool, &base_chk, &source_text).await;
     match compile_res {
         Ok(out) => {
             if out.valid {

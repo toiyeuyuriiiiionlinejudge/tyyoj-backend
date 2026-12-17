@@ -353,6 +353,16 @@ pub fn frontend_dist_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/srv/tyyoj/frontend/dist"))
 }
 
+/// Clears in-memory, sitemap, and Redis branding/SSR caches synchronously.
+pub async fn invalidate_branding_cache_async() {
+    if let Ok(mut guard) = BRANDING_CACHE.write() {
+        *guard = None;
+    }
+    crate::seo::invalidate_sitemap_cache();
+    crate::utils::redis_cache::cache_del(BRANDING_CACHE_KEY).await;
+    crate::utils::redis_cache::invalidate_ssr_cache().await;
+}
+
 /// Invalidates in-memory and Redis branding caches so updates reflect immediately.
 pub fn invalidate_branding_cache() {
     if let Ok(mut guard) = BRANDING_CACHE.write() {
@@ -831,10 +841,16 @@ pub async fn get_site_branding(pool: &PgPool) -> SiteBrandingConfig {
 /// `GET /api/v2/site/config` (public): exposes whole-site branding, SEO settings, and feature flags.
 pub async fn get_public_site_config(State(pool): State<PgPool>) -> impl IntoResponse {
     let cfg = get_site_branding(&pool).await;
-    Json(serde_json::json!({
-        "status": "success",
-        "data": cfg,
-    }))
+    (
+        [
+            (header::CACHE_CONTROL, "no-store, no-cache, max-age=0, must-revalidate"),
+            (header::PRAGMA, "no-cache"),
+        ],
+        Json(serde_json::json!({
+            "status": "success",
+            "data": cfg,
+        })),
+    )
 }
 
 fn has_branding_admin_permission(user: &AuthUser) -> bool {
@@ -1028,7 +1044,7 @@ pub async fn update_admin_branding(
         }
     }
 
-    invalidate_branding_cache();
+    invalidate_branding_cache_async().await;
     let fresh = load_site_branding_from_db(&pool).await;
     sync_legacy_site_config(&fresh);
     if let Ok(mut guard) = BRANDING_CACHE.write() {
@@ -1051,11 +1067,17 @@ pub async fn update_admin_branding(
     )
     .await;
 
-    Json(serde_json::json!({
-        "status": "success",
-        "data": fresh,
-    }))
-    .into_response()
+    (
+        [
+            (header::CACHE_CONTROL, "no-store, no-cache, max-age=0, must-revalidate"),
+            (header::PRAGMA, "no-cache"),
+        ],
+        Json(serde_json::json!({
+            "status": "success",
+            "data": fresh,
+        })),
+    )
+        .into_response()
 }
 
 /// Encodes PNG-in-ICO container containing `16x16` and `32x32` icon entries.
@@ -1342,7 +1364,7 @@ pub async fn upload_branding_asset(
         _ => {}
     }
 
-    invalidate_branding_cache();
+    invalidate_branding_cache_async().await;
     let fresh = load_site_branding_from_db(&pool).await;
     sync_legacy_site_config(&fresh);
     if let Ok(mut guard) = BRANDING_CACHE.write() {
@@ -1365,11 +1387,17 @@ pub async fn upload_branding_asset(
     )
     .await;
 
-    Json(serde_json::json!({
-        "status": "success",
-        "data": fresh,
-    }))
-    .into_response()
+    (
+        [
+            (header::CACHE_CONTROL, "no-store, no-cache, max-age=0, must-revalidate"),
+            (header::PRAGMA, "no-cache"),
+        ],
+        Json(serde_json::json!({
+            "status": "success",
+            "data": fresh,
+        })),
+    )
+        .into_response()
 }
 
 /// `GET /branding/{file}`: serves processed branding assets from persistent storage or bundled fallbacks.
@@ -1525,5 +1553,23 @@ mod tests {
         let locked_cfg = apply_branding_map(base, &custom, true);
         assert_eq!(locked_cfg.navbar_title, "LockedBrand");
         assert_eq!(locked_cfg.navbar_subtitle, "EnvJudge");
+    }
+
+    #[test]
+    fn preserves_saved_navbar_title_over_env_default_when_unlocked() {
+        let env_base = SiteBrandingConfig {
+            site_short_name: "TYYOJ".to_string(),
+            navbar_title: "TYYOJ".to_string(),
+            navbar_subtitle: "Online Judge".to_string(),
+            ..SiteBrandingConfig::default()
+        };
+        let mut db_map = HashMap::new();
+        db_map.insert("site_short_name".to_string(), "TYYOJ".to_string());
+        db_map.insert("navbar_title".to_string(), "Toi Yêu Yuriiiii".to_string());
+        db_map.insert("navbar_subtitle".to_string(), String::new());
+
+        let resolved = apply_branding_map(env_base, &db_map, false);
+        assert_eq!(resolved.navbar_title, "Toi Yêu Yuriiiii");
+        assert_eq!(resolved.navbar_subtitle, "");
     }
 }

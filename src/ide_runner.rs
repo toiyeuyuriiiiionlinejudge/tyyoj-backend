@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::error::{AppError, ErrorDiagnostics};
@@ -163,6 +164,146 @@ fn shared_http_client() -> &'static reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+
+static ROUND_ROBIN_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug, Clone)]
+struct CandidateRunner {
+    id: Option<i32>,
+    name: String,
+    endpoint_url: String,
+    auth_token: String,
+    active_jobs: i32,
+    concurrency: i32,
+}
+
+fn rank_candidate_runners(mut runners: Vec<CandidateRunner>, rr_cursor: usize) -> Vec<CandidateRunner> {
+    let n = runners.len();
+    if n <= 1 {
+        return runners;
+    }
+    runners.rotate_left(rr_cursor % n);
+    runners.sort_by(|a, b| {
+        let a_avail = a.active_jobs < a.concurrency.max(1);
+        let b_avail = b.active_jobs < b.concurrency.max(1);
+        b_avail.cmp(&a_avail).then_with(|| {
+            let a_ratio = f64::from(a.active_jobs) / f64::from(a.concurrency.max(1));
+            let b_ratio = f64::from(b.active_jobs) / f64::from(b.concurrency.max(1));
+            a_ratio
+                .partial_cmp(&b_ratio)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    runners
+}
+
+struct ActiveRunnerJobGuard {
+    pool: PgPool,
+    runner_id: Option<i32>,
+}
+
+impl ActiveRunnerJobGuard {
+    async fn acquire(pool: &PgPool, runner_id: Option<i32>) -> Self {
+        if let Some(id) = runner_id {
+            let _ = sqlx::query("UPDATE ide_runners SET active_jobs = active_jobs + 1 WHERE id = $1")
+                .bind(id)
+                .execute(pool)
+                .await;
+        }
+        Self {
+            pool: pool.clone(),
+            runner_id,
+        }
+    }
+}
+
+impl Drop for ActiveRunnerJobGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.runner_id {
+            let pool = self.pool.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = sqlx::query(
+                        "UPDATE ide_runners SET active_jobs = GREATEST(active_jobs - 1, 0) WHERE id = $1",
+                    )
+                    .bind(id)
+                    .execute(&pool)
+                    .await;
+                });
+            }
+        }
+    }
+}
+
+/// Returns `true` when `IDE_RUNNER_URL` or `TYYOJ_IDE_RUNNER_URL` is explicitly configured
+/// for standalone/legacy single-runner deployments without rows in `ide_runners`.
+pub fn has_explicit_legacy_runner_env() -> bool {
+    std::env::var("IDE_RUNNER_URL")
+        .or_else(|_| std::env::var("TYYOJ_IDE_RUNNER_URL"))
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty())
+}
+
+fn no_ide_runner_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error_code": "NO_IDE_RUNNER_AVAILABLE",
+            "error": "No Live Code IDE runner is currently online. Please create or start an IDE runner in Admin -> Judges & Runners.",
+            "error_vi": "Chưa có máy chạy Live Code IDE nào đang hoạt động. Vui lòng tạo hoặc khởi động máy chạy trong Quản trị -> Máy chấm.",
+        })),
+    )
+        .into_response()
+}
+
+async fn select_candidate_runners(pool: &PgPool) -> Vec<CandidateRunner> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, name, endpoint_url, auth_token, active_jobs, concurrency
+        FROM ide_runners
+        WHERE is_online = TRUE AND is_blocked = FALSE
+        ORDER BY id ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    if !rows.is_empty() {
+        let list: Vec<CandidateRunner> = rows
+            .into_iter()
+            .map(|r| CandidateRunner {
+                id: Some(r.get("id")),
+                name: r.get("name"),
+                endpoint_url: r.get("endpoint_url"),
+                auth_token: r.get("auth_token"),
+                active_jobs: r.get("active_jobs"),
+                concurrency: r.get("concurrency"),
+            })
+            .collect();
+        let seq = ROUND_ROBIN_SEQ.fetch_add(1, Ordering::Relaxed);
+        return rank_candidate_runners(list, seq);
+    }
+
+    let configured_count: i64 = sqlx::query_scalar("SELECT COUNT(*)::bigint FROM ide_runners")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+    if configured_count == 0
+        && has_explicit_legacy_runner_env()
+        && let Ok(secret) = resolve_runner_secret()
+    {
+        return vec![CandidateRunner {
+            id: None,
+            name: "legacy-env-runner".to_string(),
+            endpoint_url: resolve_runner_base_url(),
+            auth_token: secret,
+            active_jobs: 0,
+            concurrency: 2,
+        }];
+    }
+    Vec::new()
 }
 
 fn resolve_runner_base_url() -> String {
@@ -511,18 +652,10 @@ pub async fn run_live_ide(
         Err(resp) => return *resp,
     };
 
-    let secret = match resolve_runner_secret() {
-        Ok(s) => s,
-        Err(msg) => {
-            return ide_service_error(
-                "ide_runner_config",
-                msg.to_string(),
-                None,
-                json!({ "language": lang }),
-            )
-            .into_response();
-        }
-    };
+    let candidates = select_candidate_runners(&pool).await;
+    if candidates.is_empty() {
+        return no_ide_runner_response();
+    }
 
     let tests_proxy = payload.testcases.as_ref().map(|cases| {
         cases
@@ -561,55 +694,96 @@ pub async fn run_live_ide(
         }
     };
 
-    let base_url = resolve_runner_base_url();
-    let run_url = format!("{}/run", base_url);
-    let resp = match shared_http_client()
-        .post(&run_url)
-        .header("Content-Type", "application/json")
-        .header("X-IDE-Runner-Secret", &secret)
-        .body(body_bytes)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
+    let mut chosen_base_url = String::new();
+    let mut raw_bytes_opt: Option<Vec<u8>> = None;
+    let mut last_connect_err: Option<(String, String)> = None;
+
+    for candidate in &candidates {
+        let _guard = ActiveRunnerJobGuard::acquire(&pool, candidate.id).await;
+        let run_url = format!("{}/run", candidate.endpoint_url.trim_end_matches('/'));
+        chosen_base_url = candidate.endpoint_url.clone();
+        let resp = match shared_http_client()
+            .post(&run_url)
+            .header("Content-Type", "application/json")
+            .header("X-IDE-Runner-Secret", &candidate.auth_token)
+            .body(body_bytes.clone())
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                if let Some(rid) = candidate.id {
+                    let _ = sqlx::query("UPDATE ide_runners SET is_online = FALSE WHERE id = $1")
+                        .bind(rid)
+                        .execute(&pool)
+                        .await;
+                }
+                tracing::warn!(runner = %candidate.name, error = %err, "IDE runner unreachable, failing over if another runner is available");
+                last_connect_err = Some((run_url, err.to_string()));
+                continue;
+            }
+        };
+
+        let http_status = resp.status();
+        let raw_bytes = match resp.bytes().await {
+            Ok(b) => b.to_vec(),
+            Err(err) => {
+                if let Some(rid) = candidate.id {
+                    let _ = sqlx::query("UPDATE ide_runners SET is_online = FALSE WHERE id = $1")
+                        .bind(rid)
+                        .execute(&pool)
+                        .await;
+                }
+                last_connect_err = Some((run_url, err.to_string()));
+                continue;
+            }
+        };
+        if http_status.is_server_error() {
+            if let Some(rid) = candidate.id {
+                let _ = sqlx::query("UPDATE ide_runners SET is_online = FALSE WHERE id = $1")
+                    .bind(rid)
+                    .execute(&pool)
+                    .await;
+            }
+            let preview = String::from_utf8_lossy(&raw_bytes)
+                .chars()
+                .take(512)
+                .collect::<String>();
+            last_connect_err = Some((run_url, format!("HTTP {} {}", http_status.as_u16(), preview)));
+            continue;
+        }
+        if !http_status.is_success() {
+            let body_text = String::from_utf8_lossy(&raw_bytes);
+            return ide_service_error(
+                "ide_runner_http_status",
+                format!(
+                    "tyyoj-ide-runner returned unexpected HTTP {} ({})",
+                    http_status.as_u16(),
+                    run_url
+                ),
+                Some(body_text.chars().take(1024).collect()),
+                json!({ "http_status": http_status.as_u16(), "runner_url": chosen_base_url, "language": lang }),
+            )
+            .into_response();
+        }
+        raw_bytes_opt = Some(raw_bytes);
+        break;
+    }
+
+    let Some(raw_bytes) = raw_bytes_opt else {
+        if let Some((run_url, detail)) = last_connect_err {
             return ide_service_error(
                 "ide_runner_http_connect",
-                format!("Failed calling tyyoj-ide-runner at {}: {}", run_url, err),
-                Some(err.to_string()),
-                json!({ "runner_url": base_url, "language": lang, "problem_code": payload.problem_code }),
+                format!("All online IDE runners failed during execution (last tried {}): {}", run_url, detail),
+                Some(detail),
+                json!({ "runner_url": chosen_base_url, "language": lang, "problem_code": payload.problem_code }),
             )
             .into_response();
         }
+        return no_ide_runner_response();
     };
-
-    let http_status = resp.status();
-    let raw_bytes = match resp.bytes().await {
-        Ok(b) => b,
-        Err(err) => {
-            return ide_service_error(
-                "ide_runner_http_read",
-                format!("Failed reading HTTP response body ({}): {}", run_url, err),
-                Some(err.to_string()),
-                json!({ "runner_url": base_url, "language": lang }),
-            )
-            .into_response();
-        }
-    };
-    if !http_status.is_success() {
-        let body_text = String::from_utf8_lossy(&raw_bytes);
-        return ide_service_error(
-            "ide_runner_http_status",
-            format!(
-                "tyyoj-ide-runner returned unexpected HTTP {} ({})",
-                http_status.as_u16(),
-                run_url
-            ),
-            Some(body_text.chars().take(1024).collect()),
-            json!({ "http_status": http_status.as_u16(), "runner_url": base_url, "language": lang }),
-        )
-        .into_response();
-    }
+    let base_url = chosen_base_url;
+    let run_url = format!("{}/run", base_url.trim_end_matches('/'));
 
     let runner_res: ProxyRunnerResponse = match serde_json::from_slice(&raw_bytes) {
         Ok(parsed) => parsed,
@@ -748,114 +922,150 @@ struct RunnerCompileCheckerResponse {
 }
 
 /// Delegates immediate compilation of a custom C++/C/Pascal checker source file
-/// to the isolated `tyyoj-ide-runner` service (`POST /compile-checker`).
-pub async fn compile_checker_code(
+/// to the managed Live Code IDE runner pool (`POST /compile-checker`), with least-loaded failover.
+pub async fn compile_checker_code_for_pool(
+    pool: &PgPool,
     filename: &str,
     source_code: &str,
 ) -> Result<CheckerCompileOutcome, Box<AppError>> {
-    let secret = resolve_runner_secret().map_err(|msg| {
-        Box::new(AppError::with_diagnostics(
-            StatusCode::INTERNAL_SERVER_ERROR,
+    let candidates = select_candidate_runners(pool).await;
+    if candidates.is_empty() {
+        return Err(Box::new(AppError::with_diagnostics(
+            StatusCode::SERVICE_UNAVAILABLE,
             "problem",
-            "Checker compilation runner secret is not configured.",
-            msg.to_string(),
+            "No online Live Code IDE runner is available to compile the custom checker.",
+            "No active runner row found in ide_runners (configured=0 or all offline/blocked).",
             ErrorDiagnostics {
-                step: Some("checker_runner_secret".into()),
+                step: Some("checker_runner_unavailable".into()),
+                hint: Some("Create or start an IDE runner in Admin -> Judges & Runners.".into()),
                 ..Default::default()
             },
-        ))
-    })?;
+        )));
+    }
 
-    let url = format!("{}/compile-checker", resolve_runner_base_url());
     let req_bytes = serde_json::to_vec(&json!({
         "filename": filename,
         "source_code": source_code,
     }))
     .unwrap_or_default();
 
-    let resp = tokio::time::timeout(
-        Duration::from_secs(30),
-        shared_http_client()
-            .post(&url)
-            .header("x-ide-runner-secret", &secret)
-            .header("content-type", "application/json")
-            .body(req_bytes)
-            .send(),
-    )
-    .await
-    .map_err(|_| {
+    let mut last_err: Option<Box<AppError>> = None;
+    for candidate in &candidates {
+        let _guard = ActiveRunnerJobGuard::acquire(pool, candidate.id).await;
+        let url = format!("{}/compile-checker", candidate.endpoint_url.trim_end_matches('/'));
+        let resp = match tokio::time::timeout(
+            Duration::from_secs(30),
+            shared_http_client()
+                .post(&url)
+                .header("x-ide-runner-secret", &candidate.auth_token)
+                .header("content-type", "application/json")
+                .body(req_bytes.clone())
+                .send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                if let Some(rid) = candidate.id {
+                    let _ = sqlx::query("UPDATE ide_runners SET is_online = FALSE WHERE id = $1")
+                        .bind(rid)
+                        .execute(pool)
+                        .await;
+                }
+                last_err = Some(Box::new(ide_service_error(
+                    "checker_runner_unreachable",
+                    format!("Failed contacting {} for checker compilation: {}", url, e),
+                    Some(e.to_string()),
+                    json!({ "filename": filename }),
+                )));
+                continue;
+            }
+            Err(_) => {
+                last_err = Some(Box::new(ide_service_error(
+                    "checker_runner_timeout",
+                    format!("Timed out contacting {} for checker compilation", url),
+                    None,
+                    json!({ "filename": filename }),
+                )));
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(|e| {
+            Box::new(ide_service_error(
+                "checker_runner_read",
+                format!("Failed reading checker compile response ({url}): {e}"),
+                Some(e.to_string()),
+                json!({ "filename": filename, "http_status": status.as_u16() }),
+            ))
+        })?;
+        if status.is_server_error() {
+            if let Some(rid) = candidate.id {
+                let _ = sqlx::query("UPDATE ide_runners SET is_online = FALSE WHERE id = $1")
+                    .bind(rid)
+                    .execute(pool)
+                    .await;
+            }
+            let preview = String::from_utf8_lossy(&bytes).chars().take(512).collect::<String>();
+            last_err = Some(Box::new(ide_service_error(
+                "checker_runner_http_error",
+                format!("Runner returned HTTP {} during checker compilation: {}", status, preview),
+                Some(preview),
+                json!({ "filename": filename, "http_status": status.as_u16() }),
+            )));
+            continue;
+        }
+        if !status.is_success() {
+            let preview = String::from_utf8_lossy(&bytes).chars().take(512).collect::<String>();
+            return Err(Box::new(ide_service_error(
+                "checker_runner_http_error",
+                format!("Runner returned HTTP {} during checker compilation: {}", status, preview),
+                Some(preview),
+                json!({ "filename": filename, "http_status": status.as_u16() }),
+            )));
+        }
+
+        let parsed: RunnerCompileCheckerResponse = serde_json::from_slice(&bytes).map_err(|e| {
+            Box::new(ide_service_error(
+                "checker_runner_json",
+                format!("Invalid JSON returned by checker compiler ({url}): {e}"),
+                Some(e.to_string()),
+                json!({ "filename": filename }),
+            ))
+        })?;
+
+        let binary_bytes = match parsed.binary_hex {
+            Some(ref hex_str) if parsed.valid => {
+                Some(tyyoj_shared::safety::decode_hex(hex_str).map_err(|e| {
+                    Box::new(AppError::internal(
+                        "problem",
+                        format!("Failed decoding compiled checker binary: {}", e),
+                        Some("decode_checker_binary"),
+                        None,
+                    ))
+                })?)
+            }
+            _ => None,
+        };
+
+        return Ok(CheckerCompileOutcome {
+            valid: parsed.valid,
+            status: parsed.status,
+            compile_time_ms: parsed.compile_time_ms,
+            compiler_output: parsed.compiler_output,
+            binary_bytes,
+        });
+    }
+
+    Err(last_err.unwrap_or_else(|| {
         Box::new(ide_service_error(
-            "checker_runner_timeout",
-            format!("Timed out contacting {} for checker compilation", url),
+            "checker_runner_unavailable",
+            "All online IDE runners failed compiling custom checker.".to_string(),
             None,
             json!({ "filename": filename }),
         ))
-    })?
-    .map_err(|e| {
-        Box::new(ide_service_error(
-            "checker_runner_unreachable",
-            format!("Failed contacting {} for checker compilation: {}", url, e),
-            Some(e.to_string()),
-            json!({ "filename": filename }),
-        ))
-    })?;
-
-    let status = resp.status();
-    let bytes = resp.bytes().await.map_err(|e| {
-        Box::new(ide_service_error(
-            "checker_runner_read",
-            format!("Failed reading checker compile response ({url}): {e}"),
-            Some(e.to_string()),
-            json!({ "filename": filename, "http_status": status.as_u16() }),
-        ))
-    })?;
-
-    if !status.is_success() {
-        let preview = String::from_utf8_lossy(&bytes)
-            .chars()
-            .take(512)
-            .collect::<String>();
-        return Err(Box::new(ide_service_error(
-            "checker_runner_http_error",
-            format!(
-                "Runner returned HTTP {} during checker compilation: {}",
-                status, preview
-            ),
-            Some(preview),
-            json!({ "filename": filename, "http_status": status.as_u16() }),
-        )));
-    }
-
-    let parsed: RunnerCompileCheckerResponse = serde_json::from_slice(&bytes).map_err(|e| {
-        Box::new(ide_service_error(
-            "checker_runner_json",
-            format!("Invalid JSON returned by checker compiler ({url}): {e}"),
-            Some(e.to_string()),
-            json!({ "filename": filename }),
-        ))
-    })?;
-
-    let binary_bytes = match parsed.binary_hex {
-        Some(ref hex_str) if parsed.valid => {
-            Some(tyyoj_shared::safety::decode_hex(hex_str).map_err(|e| {
-                Box::new(AppError::internal(
-                    "problem",
-                    format!("Failed decoding compiled checker binary: {}", e),
-                    Some("decode_checker_binary"),
-                    None,
-                ))
-            })?)
-        }
-        _ => None,
-    };
-
-    Ok(CheckerCompileOutcome {
-        valid: parsed.valid,
-        status: parsed.status,
-        compile_time_ms: parsed.compile_time_ms,
-        compiler_output: parsed.compiler_output,
-        binary_bytes,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -869,5 +1079,27 @@ mod tests {
         assert_eq!(map_runner_status_to_api("IE"), "IE");
         assert!(normalize_output_compare("42   \r\n\r\n", "42\n"));
         assert!(!normalize_output_compare("41\n", "42\n"));
+    }
+
+    #[test]
+    fn load_balancer_picks_least_loaded_then_round_robin() {
+        let mk = |id: i32, active: i32, conc: i32| CandidateRunner {
+            id: Some(id),
+            name: format!("r{id}"),
+            endpoint_url: format!("http://r{id}:8090"),
+            auth_token: "tok".into(),
+            active_jobs: active,
+            concurrency: conc,
+        };
+        let list = vec![mk(1, 2, 2), mk(2, 0, 2), mk(3, 1, 4)];
+        let ordered = rank_candidate_runners(list, 0);
+        // r2 has 0/2 = 0.0, r3 has 1/4 = 0.25, r1 is full (2/2)
+        assert_eq!(ordered.iter().map(|r| r.id.unwrap()).collect::<Vec<_>>(), vec![2, 3, 1]);
+
+        let tied = vec![mk(10, 0, 2), mk(20, 0, 2)];
+        let rot0 = rank_candidate_runners(tied.clone(), 0);
+        let rot1 = rank_candidate_runners(tied, 1);
+        assert_eq!(rot0[0].id, Some(10));
+        assert_eq!(rot1[0].id, Some(20));
     }
 }

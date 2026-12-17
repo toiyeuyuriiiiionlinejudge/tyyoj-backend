@@ -718,16 +718,6 @@ pub fn judge_container_exists(judge_name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Removes any `tyyoj-judge-<name>` container best-effort without failing caller API mutations.
-pub fn remove_judge_container(judge_name: &str) -> bool {
-    let bin = podman_bin();
-    let cname = judge_container_name(judge_name);
-    Command::new(&bin)
-        .args(["rm", "-f", &cname])
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
 /// Resolves dynamic image/network/volume settings, builds snippets, and optionally spawns `tyyoj-judge-<name>`.
 pub fn inspect_and_provision_judge(
     judge_name: &str,

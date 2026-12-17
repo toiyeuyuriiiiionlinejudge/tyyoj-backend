@@ -153,6 +153,16 @@ pub struct AdminJudgePayload {
     #[serde(default)]
     pub grading_slots: Option<i32>,
     #[serde(default)]
+    pub concurrency: Option<i32>,
+    #[serde(default)]
+    pub memory_limit_mb: Option<i32>,
+    #[serde(default)]
+    pub cpu_limit: Option<f64>,
+    #[serde(default)]
+    pub pids_limit: Option<i32>,
+    #[serde(default)]
+    pub start_immediately: Option<bool>,
+    #[serde(default)]
     pub auto_start_container: Option<bool>,
     #[serde(default)]
     pub auto_start: Option<bool>,
@@ -173,6 +183,16 @@ pub struct UpdateAdminJudgePayload {
     #[serde(default, alias = "languages")]
     pub supported_languages: Option<Vec<String>>,
     pub grading_slots: Option<i32>,
+    #[serde(default)]
+    pub concurrency: Option<i32>,
+    #[serde(default)]
+    pub memory_limit_mb: Option<i32>,
+    #[serde(default)]
+    pub cpu_limit: Option<f64>,
+    #[serde(default)]
+    pub pids_limit: Option<i32>,
+    #[serde(default)]
+    pub recreate_container: Option<bool>,
     #[serde(default)]
     pub auto_start: Option<bool>,
     #[serde(default)]
@@ -501,6 +521,18 @@ pub fn router(pool: PgPool) -> Router {
             put(update_judge_auto_start).patch(update_judge_auto_start),
         )
         .route("/judges/{id}/start", post(start_admin_judge))
+        .route(
+            "/judges/{id}/stop",
+            post(super::managed_runners::stop_admin_judge),
+        )
+        .route(
+            "/judges/{id}/restart",
+            post(super::managed_runners::restart_admin_judge),
+        )
+        .route(
+            "/judges/{id}/recreate",
+            post(super::managed_runners::recreate_admin_judge),
+        )
         .route("/judges/{id}/regenerate-key", post(regenerate_judge_key))
         .route(
             "/judges/{id}/provision-container",
@@ -511,6 +543,41 @@ pub fn router(pool: PgPool) -> Router {
             post(provision_judge_container_handler),
         )
         .route("/judge/{name}/toggle-block", post(toggle_block_judge))
+        .route(
+            "/ide-runners",
+            get(super::managed_runners::list_ide_runners)
+                .post(super::managed_runners::create_ide_runner),
+        )
+        .route(
+            "/ide-runners/{id}",
+            put(super::managed_runners::update_ide_runner)
+                .patch(super::managed_runners::update_ide_runner)
+                .delete(super::managed_runners::delete_ide_runner),
+        )
+        .route(
+            "/ide-runners/{id}/start",
+            post(super::managed_runners::start_ide_runner),
+        )
+        .route(
+            "/ide-runners/{id}/stop",
+            post(super::managed_runners::stop_ide_runner),
+        )
+        .route(
+            "/ide-runners/{id}/restart",
+            post(super::managed_runners::restart_ide_runner),
+        )
+        .route(
+            "/ide-runners/{id}/recreate",
+            post(super::managed_runners::recreate_ide_runner),
+        )
+        .route(
+            "/ide-runners/{id}/toggle-block",
+            post(super::managed_runners::toggle_block_ide_runner),
+        )
+        .route(
+            "/containers/reconcile",
+            post(super::managed_runners::reconcile_managed_containers_handler),
+        )
         .route("/languages", get(list_admin_languages))
         // Tickets & Config
         .route("/tickets", get(list_admin_tickets))
@@ -2082,8 +2149,10 @@ async fn provision_judge_sync(
 
 macro_rules! judge_admin_cols {
     () => {
-        "id, name, is_blocked, online, ping_ms, load, description, grading_slots, languages, \
-         COALESCE(auth_key_prefix, '') AS key_prefix, auto_start, \
+        "id, name, is_blocked, online, ping_ms, load, description, grading_slots, \
+         concurrency, memory_limit_mb, cpu_limit, pids_limit, managed_container, \
+         desired_state, COALESCE(image_ref, 'localhost/tyyoj-judge:latest') AS image_ref, \
+         languages, COALESCE(auth_key_prefix, '') AS key_prefix, auto_start, \
          COALESCE(container_name, '') AS container_name, auto_start_disabled_by_crash, \
          last_auto_start_at, last_crash_at, \
          COALESCE(last_crash_reason, '') AS last_crash_reason, \
@@ -2113,6 +2182,13 @@ fn judge_row_to_json(j: &sqlx::postgres::PgRow) -> serde_json::Value {
         "load": j.get::<f64, _>("load"),
         "description": j.get::<String, _>("description"),
         "grading_slots": j.get::<i32, _>("grading_slots"),
+        "concurrency": j.get::<i32, _>("concurrency"),
+        "memory_limit_mb": j.get::<i32, _>("memory_limit_mb"),
+        "cpu_limit": j.get::<f64, _>("cpu_limit"),
+        "pids_limit": j.get::<i32, _>("pids_limit"),
+        "managed_container": j.get::<bool, _>("managed_container"),
+        "desired_state": j.get::<String, _>("desired_state"),
+        "image_ref": j.get::<String, _>("image_ref"),
         "languages": j.get::<serde_json::Value, _>("languages"),
         "key_prefix": j.get::<String, _>("key_prefix"),
         "auto_start": j.get::<bool, _>("auto_start"),
@@ -2309,7 +2385,11 @@ async fn create_admin_judge(
         },
         None => String::new(),
     };
-    let auto_start_watchdog = payload.auto_start.unwrap_or(false);
+    let auto_start_watchdog = payload.auto_start.unwrap_or(true);
+    let start_immediately = payload
+        .start_immediately
+        .or(payload.auto_start_container)
+        .unwrap_or(true);
     let raw_desc = payload
         .description
         .as_deref()
@@ -2322,7 +2402,25 @@ async fn create_admin_judge(
         Err(err) => return err.into_response(),
     };
     let is_blocked = payload.is_blocked.unwrap_or(false);
-    let grading_slots = payload.grading_slots.unwrap_or(2).clamp(1, 64);
+    let (concurrency, memory_limit_mb, cpu_limit, pids_limit) =
+        super::managed_runners::clamp_judge_resources(
+            payload.concurrency.or(payload.grading_slots),
+            payload.memory_limit_mb,
+            payload.cpu_limit,
+            payload.pids_limit,
+        );
+    let grading_slots = concurrency;
+    let desired_state = if start_immediately && !is_blocked {
+        "running"
+    } else {
+        "stopped"
+    };
+    let effective_cname = if container_name.is_empty() {
+        super::podman_util::judge_container_name(&name)
+    } else {
+        container_name.clone()
+    };
+    let image_ref = super::managed_runners::default_judge_image();
 
     let exists =
         sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM judge_judge WHERE name = $1)")
@@ -2344,9 +2442,10 @@ async fn create_admin_judge(
     let res = sqlx::query(concat!(
         "INSERT INTO judge_judge (",
         " name, auth_key, auth_key_hash, auth_key_prefix,",
-        " is_blocked, description, grading_slots, languages,",
-        " auto_start, container_name",
-        ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING ",
+        " is_blocked, description, grading_slots, concurrency, memory_limit_mb,",
+        " cpu_limit, pids_limit, managed_container, desired_state, image_ref,",
+        " languages, auto_start, container_name",
+        ") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, TRUE, $12, $13, $14, $15, $16) RETURNING ",
         judge_admin_cols!()
     ))
     .bind(&name)
@@ -2356,9 +2455,15 @@ async fn create_admin_judge(
     .bind(is_blocked)
     .bind(&description)
     .bind(grading_slots)
+    .bind(concurrency)
+    .bind(memory_limit_mb)
+    .bind(cpu_limit)
+    .bind(pids_limit)
+    .bind(desired_state)
+    .bind(&image_ref)
     .bind(&langs_json)
     .bind(auto_start_watchdog)
-    .bind(&container_name)
+    .bind(&effective_cname)
     .fetch_one(&pool)
     .await;
 
@@ -2366,27 +2471,47 @@ async fn create_admin_judge(
         Ok(r) => {
             let mut judge = judge_row_to_json(&r);
             let id: i32 = r.get("id");
-            let auto_start_provision = payload.auto_start_container.unwrap_or(true);
-            let (judge_yml, outcome) =
-                provision_judge_sync(&name, &plaintext_key, auto_start_provision).await;
-            if container_name.is_empty() && outcome.container_provisioned {
-                let _ = sqlx::query(
-                    "UPDATE judge_judge SET container_name = $2 WHERE id = $1 AND container_name = ''",
+            let cli_bin = super::podman_util::podman_bin();
+            let spec = super::managed_runners::build_judge_container_spec(
+                &cli_bin,
+                id,
+                &name,
+                &effective_cname,
+                &plaintext_key,
+                &image_ref,
+                super::managed_runners::WorkerLimits {
+                    concurrency,
+                    memory_limit_mb,
+                    cpu_limit,
+                    pids_limit,
+                },
+            )
+            .await;
+            let (container_provisioned, container_error) =
+                match super::podman_socket::provision_managed_container(
+                    &cli_bin,
+                    &spec,
+                    start_immediately && !is_blocked,
                 )
-                .bind(id)
-                .bind(&outcome.container_name)
-                .execute(&pool)
-                .await;
-                if let Some(map) = judge.as_object_mut() {
-                    map.insert(
-                        "container_name".into(),
-                        serde_json::json!(outcome.container_name),
-                    );
-                    map.insert(
-                        "effective_container_name".into(),
-                        serde_json::json!(outcome.container_name),
-                    );
-                }
+                .await
+                {
+                    Ok(()) => (true, None),
+                    Err(err) => (false, Some(err.admin_detail)),
+                };
+            let (_, snippet_outcome) = provision_judge_sync(&name, &plaintext_key, false).await;
+            let (judge_yml, podman_command) = (
+                format!(
+                    "name: \"{}\"\nbridge_host: \"tyyoj-backend\"\nbridge_port: 9999\nauth_key: \"{}\"\nproblems_dir: \"/var/problems\"\n",
+                    name, plaintext_key
+                ),
+                snippet_outcome.podman_command,
+            );
+            if let Some(map) = judge.as_object_mut() {
+                map.insert("container_name".into(), serde_json::json!(effective_cname));
+                map.insert(
+                    "effective_container_name".into(),
+                    serde_json::json!(effective_cname),
+                );
             }
             crate::realtime::emit_judge_status_snapshot(&pool, Some(&name), None).await;
             let after_snap = super::audit_logs::snapshot_judge_by_id(&pool, id).await;
@@ -2399,7 +2524,7 @@ async fn create_admin_judge(
                     "judge",
                     id.to_string(),
                     name.clone(),
-                    format!("Created judge server {}", name),
+                    format!("Created judge server {} ({}MB / {:.1} CPU)", name, memory_limit_mb, cpu_limit),
                 )
                 .with_snapshots(None, after_snap, true),
             )
@@ -2413,10 +2538,10 @@ async fn create_admin_judge(
                     "judge": judge,
                     "auth_key": plaintext_key,
                     "judge_yml": judge_yml,
-                    "podman_command": outcome.podman_command,
-                    "container_provisioned": outcome.container_provisioned,
-                    "container_name": outcome.container_name,
-                    "container_error": outcome.container_error,
+                    "podman_command": podman_command,
+                    "container_provisioned": container_provisioned,
+                    "container_name": effective_cname,
+                    "container_error": container_error,
                 })),
             )
                 .into_response()
@@ -2459,7 +2584,11 @@ async fn update_admin_judge(
         },
         None => None,
     };
-    let slots = payload.grading_slots.map(|v| v.clamp(1, 64));
+    let req_concurrency = payload.concurrency.or(payload.grading_slots);
+    let slots = req_concurrency.map(|v| v.clamp(1, 32));
+    let mem_mb = payload.memory_limit_mb.map(|v| v.clamp(256, 65536));
+    let cpu = payload.cpu_limit.map(|v| v.clamp(0.5, 64.0));
+    let pids = payload.pids_limit.map(|v| v.clamp(64, 4096));
     let before_snap = super::audit_logs::snapshot_judge_by_id(&pool, id).await;
 
     let res = sqlx::query(concat!(
@@ -2468,22 +2597,26 @@ async fn update_admin_judge(
         " is_blocked = COALESCE($3, is_blocked),",
         " languages = COALESCE($4, languages),",
         " grading_slots = COALESCE($5, grading_slots),",
-        " auto_start = COALESCE($6, auto_start),",
-        " container_name = COALESCE($7, container_name),",
+        " concurrency = COALESCE($5, concurrency),",
+        " memory_limit_mb = COALESCE($6, memory_limit_mb),",
+        " cpu_limit = COALESCE($7, cpu_limit),",
+        " pids_limit = COALESCE($8, pids_limit),",
+        " auto_start = COALESCE($9, auto_start),",
+        " container_name = COALESCE($10, container_name),",
         " auto_start_disabled_by_crash = CASE",
-        "     WHEN ($6 = TRUE) OR ($7 IS NOT NULL AND auto_start = TRUE) THEN FALSE",
+        "     WHEN ($9 = TRUE) OR ($10 IS NOT NULL AND auto_start = TRUE) THEN FALSE",
         "     ELSE auto_start_disabled_by_crash",
         " END,",
         " last_crash_at = CASE",
-        "     WHEN ($6 = TRUE) OR ($7 IS NOT NULL AND auto_start = TRUE) THEN NULL",
+        "     WHEN ($9 = TRUE) OR ($10 IS NOT NULL AND auto_start = TRUE) THEN NULL",
         "     ELSE last_crash_at",
         " END,",
         " last_crash_reason = CASE",
-        "     WHEN ($6 = TRUE) OR ($7 IS NOT NULL AND auto_start = TRUE) THEN ''",
+        "     WHEN ($9 = TRUE) OR ($10 IS NOT NULL AND auto_start = TRUE) THEN ''",
         "     ELSE last_crash_reason",
         " END,",
         " last_crash_error_id = CASE",
-        "     WHEN ($6 = TRUE) OR ($7 IS NOT NULL AND auto_start = TRUE) THEN ''",
+        "     WHEN ($9 = TRUE) OR ($10 IS NOT NULL AND auto_start = TRUE) THEN ''",
         "     ELSE last_crash_error_id",
         " END",
         " WHERE id = $1 RETURNING ",
@@ -2494,6 +2627,9 @@ async fn update_admin_judge(
     .bind(payload.is_blocked)
     .bind(langs_json)
     .bind(slots)
+    .bind(mem_mb)
+    .bind(cpu)
+    .bind(pids)
     .bind(payload.auto_start)
     .bind(valid_container_name)
     .fetch_optional(&pool)
@@ -2503,8 +2639,24 @@ async fn update_admin_judge(
         Ok(Some(row)) => {
             let name: String = row.get("name");
             let blocked: bool = row.get("is_blocked");
+            let managed: bool = row.get("managed_container");
+            let desired_state: String = row.get("desired_state");
             if blocked && let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
                 dispatcher.disconnect_judge(&name);
+            }
+            let limits_updated = slots.is_some()
+                || mem_mb.is_some()
+                || cpu.is_some()
+                || pids.is_some()
+                || payload.recreate_container.unwrap_or(false);
+            if managed && limits_updated && desired_state == "running" && !blocked {
+                let _ = super::managed_runners::recreate_admin_judge(
+                    user.clone(),
+                    headers.clone(),
+                    State(pool.clone()),
+                    Path(id),
+                )
+                .await;
             }
             crate::realtime::emit_judge_status_snapshot(&pool, Some(&name), None).await;
             let after_snap = super::audit_logs::snapshot_judge_by_id(&pool, id).await;
@@ -2657,6 +2809,11 @@ async fn start_admin_judge(
     if is_blocked {
         return crate::error::bad_req("Judge is currently blocked; unblock it before starting.");
     }
+
+    let _ = sqlx::query("UPDATE judge_judge SET desired_state = 'running' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await;
 
     let Some(_guard) = super::judge_watchdog::JudgeAttemptGuard::try_acquire(id) else {
         return crate::error::json_error_msg(
@@ -2884,6 +3041,7 @@ async fn delete_admin_judge(
     headers: HeaderMap,
     State(pool): State<PgPool>,
     Path(id): Path<i32>,
+    Query(q): Query<super::managed_runners::DeleteQuery>,
 ) -> impl IntoResponse {
     if !is_privileged_judge_operator(&user) {
         return crate::error::forbidden(
@@ -2891,7 +3049,9 @@ async fn delete_admin_judge(
         );
     }
 
-    let existing = match sqlx::query("SELECT name, online FROM judge_judge WHERE id = $1")
+    let existing = match sqlx::query(
+        "SELECT name, COALESCE(container_name, '') AS container_name, online FROM judge_judge WHERE id = $1",
+    )
         .bind(id)
         .fetch_optional(&pool)
         .await
@@ -2905,15 +3065,17 @@ async fn delete_admin_judge(
     };
 
     let target_name: String = existing.get("name");
+    let stored_cname: String = existing.get("container_name");
     let db_online: bool = existing.get("online");
+    let force = q.force.unwrap_or(false);
     let is_live_online = match crate::bridge::get_judge_dispatcher() {
         Some(d) => d.is_judge_online(&target_name),
         None => db_online,
     };
-    if is_live_online {
+    if is_live_online && !force {
         return crate::error::json_error_msg(
             StatusCode::CONFLICT,
-            "Cannot delete an online judge server. Stop or disconnect the judge first.",
+            "Cannot delete an online judge server. Stop the judge first (or pass force=true).",
         );
     }
 
@@ -2929,12 +3091,18 @@ async fn delete_admin_judge(
             if let Some(dispatcher) = crate::bridge::get_judge_dispatcher() {
                 dispatcher.disconnect_judge(&name);
             }
-            let name_for_cleanup = name.clone();
-            let container_removed = tokio::task::spawn_blocking(move || {
-                super::podman_util::remove_judge_container(&name_for_cleanup)
-            })
+            let effective_cname = if stored_cname.trim().is_empty() {
+                super::podman_util::judge_container_name(&name)
+            } else {
+                stored_cname
+            };
+            let cli_bin = super::podman_util::podman_bin();
+            let container_removed = super::podman_socket::stop_and_remove_container(
+                &cli_bin,
+                &effective_cname,
+            )
             .await
-            .unwrap_or(false);
+            .is_ok();
             crate::realtime::emit_judge_status_snapshot(&pool, None, None).await;
             crate::audit::record_admin_audit_best_effort(
                 &pool,

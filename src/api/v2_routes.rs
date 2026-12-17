@@ -631,38 +631,78 @@ pub async fn fetch_public_health_summary(pool: &PgPool) -> serde_json::Value {
     {
         return hit;
     }
-    let online_judges: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM judge_judge WHERE online = TRUE AND is_blocked = FALSE",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap_or(0);
+    let (online_judges, configured_judges, online_ide_runners, configured_ide_runners) = tokio::join!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*)::bigint FROM judge_judge WHERE online = TRUE AND is_blocked = FALSE",
+        )
+        .fetch_one(pool),
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*)::bigint FROM judge_judge").fetch_one(pool),
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*)::bigint FROM ide_runners WHERE is_online = TRUE AND is_blocked = FALSE",
+        )
+        .fetch_one(pool),
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*)::bigint FROM ide_runners").fetch_one(pool),
+    );
+    let online_j = online_judges.unwrap_or(0);
+    let total_j = configured_judges.unwrap_or(0);
+    let online_r = online_ide_runners.unwrap_or(0);
+    let total_r = configured_ide_runners.unwrap_or(0);
     let payload = serde_json::json!({
         "status": "ok",
-        "online_judges": online_judges,
+        "online_judges": online_j,
+        "configured_judges": total_j,
+        "online_ide_runners": online_r,
+        "configured_ide_runners": total_r,
     });
     crate::utils::redis_cache::cache_set_json_jittered(cache_key, &payload, 15, 5).await;
     payload
 }
 
 /// Public platform health check (`GET /api/health` and `GET /api/v2/health`)
-/// probing PostgreSQL, Redis, active online judge counts, and runtime environment.
+/// probing PostgreSQL, Redis, active judges, managed Live IDE runners, and runtime environment.
 async fn health_check(State(pool): State<PgPool>) -> impl IntoResponse {
-    let (db_res, redis_ok, ide_ok) = tokio::join!(
+    let (db_res, redis_ok) = tokio::join!(
         sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&pool),
         crate::utils::redis_cache::ping_redis(),
-        crate::ide_runner::ping_ide_runner(),
     );
     let db_ok = db_res.is_ok();
-    let online_judges: i64 = if db_ok {
-        sqlx::query_scalar(
-            "SELECT COUNT(*)::bigint FROM judge_judge WHERE online = TRUE AND is_blocked = FALSE",
+    let (online_judges, configured_judges, online_ide_runners, configured_ide_runners) = if db_ok {
+        let (oj, cj, orun, crun) = tokio::join!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*)::bigint FROM judge_judge WHERE online = TRUE AND is_blocked = FALSE",
+            )
+            .fetch_one(&pool),
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*)::bigint FROM judge_judge")
+                .fetch_one(&pool),
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*)::bigint FROM ide_runners WHERE is_online = TRUE AND is_blocked = FALSE",
+            )
+            .fetch_one(&pool),
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*)::bigint FROM ide_runners")
+                .fetch_one(&pool),
+        );
+        (
+            oj.unwrap_or(0),
+            cj.unwrap_or(0),
+            orun.unwrap_or(0),
+            crun.unwrap_or(0),
         )
-        .fetch_one(&pool)
-        .await
-        .unwrap_or(0)
     } else {
-        0
+        (0, 0, 0, 0)
+    };
+
+    let (effective_online_runners, ide_runner_state) = if online_ide_runners > 0 {
+        (online_ide_runners, "up")
+    } else if configured_ide_runners == 0 {
+        if crate::ide_runner::has_explicit_legacy_runner_env()
+            && crate::ide_runner::ping_ide_runner().await
+        {
+            (1, "up")
+        } else {
+            (0, "none")
+        }
+    } else {
+        (0, "degraded")
     };
 
     let status = if db_ok && redis_ok {
@@ -685,8 +725,11 @@ async fn health_check(State(pool): State<PgPool>) -> impl IntoResponse {
             "environment": current_tyyoj_env(),
             "database": if db_ok { "up" } else { "down" },
             "redis": if redis_ok { "up" } else { "down" },
-            "ide_runner": if ide_ok { "up" } else { "down" },
+            "ide_runner": ide_runner_state,
             "online_judges": online_judges,
+            "configured_judges": configured_judges,
+            "online_ide_runners": effective_online_runners,
+            "configured_ide_runners": configured_ide_runners,
         })),
     )
         .into_response()

@@ -746,6 +746,20 @@ pub fn is_judge_container_summary(c: &PodmanContainerSummary) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case("judge"))
 }
 
+/// Returns true if the Podman container entry belongs to a managed Live Code IDE Runner.
+pub fn is_ide_runner_container_summary(c: &PodmanContainerSummary) -> bool {
+    let lname = c.name.to_ascii_lowercase();
+    let limage = c.image.to_ascii_lowercase();
+    lname.starts_with("tyyoj-ide-runner")
+        || limage.contains("tyyoj-ide-runner")
+        || c.labels
+            .get("com.docker.compose.service")
+            .is_some_and(|s| s.to_ascii_lowercase().contains("ide-runner"))
+        || c.labels
+            .get("tyyoj.role")
+            .is_some_and(|s| s.eq_ignore_ascii_case("ide-runner"))
+}
+
 /// Lists container names cleanly via socket or CLI.
 pub async fn list_running_container_names(cli_bin: &str) -> Vec<String> {
     if let Some(sock) = resolve_podman_socket_path()
@@ -1268,13 +1282,16 @@ async fn existing_container_lifecycle_op(
     step: &str,
 ) -> PodmanOpResult<()> {
     if let Some(sock) = verify_podman_runtime_available(cli_bin).await? {
-        let suffix = if action == "restart" {
-            "/restart?t=3"
-        } else {
-            "/start"
+        let suffix = match action {
+            "restart" => "/restart?t=3",
+            "stop" => "/stop?t=5",
+            _ => "/start",
         };
         let path = format!("/containers/{}{}", percent_encode_component(cname), suffix);
         let resp = socket_http_request(&sock, "POST", &path, None, step, SOCKET_OP_TIMEOUT).await?;
+        if action == "stop" && resp.status == 304 {
+            return Ok(());
+        }
         if resp.status == 404 {
             let msg = extract_podman_error_message(&resp.body);
             return Err(Box::new(PodmanOpError {
@@ -1315,6 +1332,8 @@ async fn existing_container_lifecycle_op(
         let mut cmd = Command::new(&bin);
         if action_owned == "restart" {
             cmd.args(["restart", "-t", "3", &cname_owned]);
+        } else if action_owned == "stop" {
+            cmd.args(["stop", "--ignore", "-t", "5", &cname_owned]);
         } else {
             cmd.args(["start", &cname_owned]);
         }
@@ -1388,6 +1407,11 @@ pub async fn restart_existing_container(cli_bin: &str, cname: &str) -> PodmanOpR
     existing_container_lifecycle_op(cli_bin, cname, "restart", "restart_container").await
 }
 
+/// Stops an existing container cleanly via Podman socket API or CLI fallback.
+pub async fn stop_existing_container(cli_bin: &str, cname: &str) -> PodmanOpResult<()> {
+    existing_container_lifecycle_op(cli_bin, cname, "stop", "stop_container").await
+}
+
 /// Stops and removes `cname` via Unix socket (with CLI fallback).
 pub async fn stop_and_remove_container(cli_bin: &str, cname: &str) -> PodmanOpResult<()> {
     if let Some(sock) = verify_podman_runtime_available(cli_bin).await? {
@@ -1400,6 +1424,504 @@ pub async fn stop_and_remove_container(cli_bin: &str, cname: &str) -> PodmanOpRe
     })
     .await;
     Ok(())
+}
+
+/// Parameters for provisioning a 1-to-1 managed Podman worker container (Judge or IDE Runner).
+#[derive(Debug, Clone)]
+pub struct ManagedContainerSpec {
+    pub container_name: String,
+    pub role: String,
+    pub entity_id: i32,
+    pub entity_name: String,
+    pub image: String,
+    pub network: String,
+    pub network_internal: bool,
+    pub env_vars: Vec<String>,
+    pub binds: Vec<String>,
+    pub memory_limit_mb: i32,
+    pub cpu_limit: f64,
+    pub pids_limit: i32,
+    pub cap_drop: Vec<String>,
+    pub cap_add: Vec<String>,
+    pub security_opt: Vec<String>,
+    pub read_only_rootfs: bool,
+    pub tmpfs_mounts: Vec<(String, String)>,
+}
+
+/// Returns raw inspected container JSON (`GET /containers/{id}/json`), if present.
+pub async fn inspect_container_raw_json(cli_bin: &str, cname: &str) -> Option<Value> {
+    if let Some(sock) = resolve_podman_socket_path() {
+        let path = format!("/containers/{}/json", percent_encode_component(cname));
+        let resp =
+            socket_http_request(&sock, "GET", &path, None, "inspect_raw", SOCKET_OP_TIMEOUT)
+                .await
+                .ok()?;
+        if resp.status >= 400 {
+            return None;
+        }
+        return serde_json::from_slice::<Value>(&resp.body).ok();
+    }
+    let bin = cli_bin.to_string();
+    let cname_owned = cname.to_string();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(&bin)
+            .args(["inspect", &cname_owned])
+            .output()
+    })
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: Value = serde_json::from_slice(&out.stdout).ok()?;
+    if let Some(arr) = val.as_array() {
+        arr.first().cloned()
+    } else {
+        Some(val)
+    }
+}
+
+/// Extracts an environment variable value from an existing container's `.Config.Env`.
+pub async fn inspect_container_env_value(
+    cli_bin: &str,
+    cname: &str,
+    key: &str,
+) -> Option<String> {
+    let raw = inspect_container_raw_json(cli_bin, cname).await?;
+    let prefix = format!("{key}=");
+    let arr = raw.get("Config")?.get("Env")?.as_array()?;
+    for item in arr {
+        if let Some(entry) = item.as_str()
+            && let Some(val) = entry.strip_prefix(&prefix)
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Inspects a local image's immutable ID/digest so upgrades detect rebuilt or pulled `:latest` tags.
+pub async fn inspect_local_image_id(cli_bin: &str, image: &str) -> Option<String> {
+    if let Some(sock) = resolve_podman_socket_path() {
+        let path = format!("/images/{}/json", percent_encode_component(image));
+        let resp =
+            socket_http_request(&sock, "GET", &path, None, "inspect_image", SOCKET_OP_TIMEOUT)
+                .await
+                .ok()?;
+        if resp.status == 200 {
+            let val: Value = serde_json::from_slice(&resp.body).ok()?;
+            if let Some(id) = val.get("Id").and_then(|v| v.as_str()) {
+                return Some(id.to_string());
+            }
+        }
+        return None;
+    }
+    let bin = cli_bin.to_string();
+    let img_owned = image.to_string();
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(&bin)
+            .args(["image", "inspect", "--format", "{{.Id}}", &img_owned])
+            .output()
+    })
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Inspects the running backend container via socket/CLI to discover host volume for `/var/problems`.
+pub async fn resolve_backend_problems_volume(cli_bin: &str) -> String {
+    if Path::new("/run/.containerenv").exists() {
+        let mut candidates = Vec::new();
+        if let Ok(h) = std::env::var("HOSTNAME") {
+            let t = h.trim();
+            if !t.is_empty() {
+                candidates.push(t.to_string());
+            }
+        }
+        for preset in ["tyyoj-backend-prod", "tyyoj-backend", "tyyoj-backend-test"] {
+            if !candidates.iter().any(|c| c == preset) {
+                candidates.push(preset.to_string());
+            }
+        }
+        for cname in candidates {
+            if let Some(raw) = inspect_container_raw_json(cli_bin, &cname).await
+                && let Some(mounts) = raw.get("Mounts").and_then(|m| m.as_array())
+            {
+                for m in mounts {
+                    let dest = m
+                        .get("Destination")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim_end_matches('/');
+                    if dest == "/var/problems" {
+                        if let Some(name) = m.get("Name").and_then(|v| v.as_str())
+                            && !name.trim().is_empty()
+                        {
+                            return name.trim().to_string();
+                        }
+                        if let Some(src) = m.get("Source").and_then(|v| v.as_str())
+                            && !src.trim().is_empty()
+                        {
+                            return src.trim().to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "tyyoj_problems_data".to_string()
+}
+
+/// Inspects the running backend container via socket/CLI to discover primary bridge network.
+pub async fn resolve_backend_network(cli_bin: &str) -> String {
+    if let Ok(explicit) = std::env::var("TYYOJ_PROD_NETWORK") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if Path::new("/run/.containerenv").exists() {
+        for preset in ["tyyoj-net-prod", "tyyoj-net", "tyyoj-net-test"] {
+            if let Some(raw) = inspect_container_raw_json(cli_bin, "tyyoj-backend-prod").await
+                && let Some(nets) = raw
+                    .get("NetworkSettings")
+                    .and_then(|n| n.get("Networks"))
+                    .and_then(|m| m.as_object())
+                && nets.contains_key(preset)
+            {
+                return preset.to_string();
+            }
+        }
+    }
+    if let Ok(env_val) = std::env::var("TYYOJ_ENV")
+        && env_val.trim().eq_ignore_ascii_case("test")
+    {
+        return "tyyoj-net-test".to_string();
+    }
+    "tyyoj-net-prod".to_string()
+}
+
+async fn ensure_socket_network(sock: &Path, network: &str, internal: bool) -> PodmanOpResult<()> {
+    let check_path = format!("/networks/{}", percent_encode_component(network));
+    let check = socket_http_request(
+        sock,
+        "GET",
+        &check_path,
+        None,
+        "verify_network",
+        SOCKET_OP_TIMEOUT,
+    )
+    .await?;
+    if check.status == 200 {
+        return Ok(());
+    }
+    if check.status != 404 {
+        let msg = extract_podman_error_message(&check.body);
+        return Err(Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: "verify_network".to_string(),
+            exit_code: Some(i64::from(check.status)),
+            stderr: msg.clone(),
+            stdout: String::new(),
+            admin_detail: format!("GET {} failed: HTTP {} {}", check_path, check.status, msg),
+            user_summary: format!("Failed verifying Podman network '{}'.", network),
+            hint: "Verify Podman daemon permissions and networks.".to_string(),
+        }));
+    }
+    let body = json!({
+        "Name": network,
+        "Driver": "bridge",
+        "Internal": internal,
+    });
+    let created = socket_http_request(
+        sock,
+        "POST",
+        "/networks/create",
+        Some(&body),
+        "create_network",
+        SOCKET_OP_TIMEOUT,
+    )
+    .await?;
+    if created.status >= 400 && created.status != 409 {
+        let msg = extract_podman_error_message(&created.body);
+        return Err(Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: "create_network".to_string(),
+            exit_code: Some(i64::from(created.status)),
+            stderr: msg.clone(),
+            stdout: String::new(),
+            admin_detail: format!("POST /networks/create returned HTTP {}: {}", created.status, msg),
+            user_summary: format!("Failed creating Podman network '{}'.", network),
+            hint: "Create the Podman network manually or check socket permissions.".to_string(),
+        }));
+    }
+    Ok(())
+}
+
+/// Provisions a 1-to-1 managed Podman worker container with explicit resource limits and labels.
+///
+/// Requires the image to exist locally (no implicit remote registry pull during creation) and sets
+/// `RestartPolicy: no` so crash circuit-breaking remains under backend watchdog control.
+pub async fn provision_managed_container(
+    cli_bin: &str,
+    spec: &ManagedContainerSpec,
+    start_immediately: bool,
+) -> PodmanOpResult<()> {
+    let maybe_sock = verify_podman_runtime_available(cli_bin).await?;
+
+    if let Some(sock) = maybe_sock {
+        // Require local image without pulling remote tags silently.
+        let check_path = format!("/images/{}/json", percent_encode_component(&spec.image));
+        let img_check = socket_http_request(
+            &sock,
+            "GET",
+            &check_path,
+            None,
+            "verify_image",
+            SOCKET_OP_TIMEOUT,
+        )
+        .await?;
+        if img_check.status != 200 {
+            let msg = extract_podman_error_message(&img_check.body);
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: "verify_image".to_string(),
+                exit_code: Some(i64::from(img_check.status)),
+                stderr: msg,
+                stdout: String::new(),
+                admin_detail: format!("Required local image '{}' is not present in Podman store", spec.image),
+                user_summary: format!("Local container image '{}' was not found.", spec.image),
+                hint: format!("Pull or build '{}' and retry.", spec.image),
+            }));
+        }
+
+        ensure_socket_network(&sock, &spec.network, spec.network_internal).await?;
+        remove_existing_socket_container(&sock, &spec.container_name).await?;
+
+        let mem_bytes = i64::from(spec.memory_limit_mb.clamp(128, 131072)) * 1024 * 1024;
+        let nano_cpus = (spec.cpu_limit.clamp(0.25, 64.0) * 1_000_000_000.0).round() as i64;
+        let pids = i64::from(spec.pids_limit.clamp(32, 8192));
+
+        let mut labels = serde_json::Map::new();
+        labels.insert("tyyoj.managed".into(), json!("true"));
+        labels.insert("tyyoj.role".into(), json!(spec.role));
+        labels.insert("tyyoj.entity_id".into(), json!(spec.entity_id.to_string()));
+        labels.insert("tyyoj.entity_name".into(), json!(spec.entity_name));
+
+        let mut tmpfs = serde_json::Map::new();
+        for (path, opts) in &spec.tmpfs_mounts {
+            tmpfs.insert(path.clone(), json!(opts));
+        }
+
+        let mut endpoints_config = serde_json::Map::new();
+        endpoints_config.insert(spec.network.clone(), json!({}));
+
+        let create_body = json!({
+            "Image": spec.image,
+            "Env": spec.env_vars,
+            "Labels": labels,
+            "HostConfig": {
+                "RestartPolicy": { "Name": "no" },
+                "Memory": mem_bytes,
+                "MemorySwap": mem_bytes,
+                "NanoCpus": nano_cpus,
+                "PidsLimit": pids,
+                "ReadonlyRootfs": spec.read_only_rootfs,
+                "Tmpfs": tmpfs,
+                "CapDrop": spec.cap_drop,
+                "CapAdd": spec.cap_add,
+                "SecurityOpt": spec.security_opt,
+                "Binds": spec.binds,
+                "NetworkMode": spec.network,
+            },
+            "NetworkingConfig": {
+                "EndpointsConfig": endpoints_config
+            }
+        });
+
+        let create_path = format!(
+            "/containers/create?name={}",
+            percent_encode_component(&spec.container_name)
+        );
+        let created = socket_http_request(
+            &sock,
+            "POST",
+            &create_path,
+            Some(&create_body),
+            "create_container",
+            SOCKET_OP_TIMEOUT,
+        )
+        .await?;
+        if created.status >= 400 {
+            let err = extract_podman_error_message(&created.body);
+            return Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: "create_container".to_string(),
+                exit_code: Some(i64::from(created.status)),
+                stderr: err.clone(),
+                stdout: String::new(),
+                admin_detail: format!("POST {} failed (HTTP {}): {}", create_path, created.status, err),
+                user_summary: format!("Failed creating container '{}'.", spec.container_name),
+                hint: "Check Podman storage, cgroups v2, and SELinux/AppArmor settings.".to_string(),
+            }));
+        }
+
+        if start_immediately {
+            let start_path = format!(
+                "/containers/{}/start",
+                percent_encode_component(&spec.container_name)
+            );
+            let started = socket_http_request(
+                &sock,
+                "POST",
+                &start_path,
+                None,
+                "start_container",
+                SOCKET_OP_TIMEOUT,
+            )
+            .await?;
+            if started.status >= 400 {
+                let err = extract_podman_error_message(&started.body);
+                return Err(Box::new(PodmanOpError {
+                    status: StatusCode::BAD_GATEWAY,
+                    step: "start_container".to_string(),
+                    exit_code: Some(i64::from(started.status)),
+                    stderr: err.clone(),
+                    stdout: String::new(),
+                    admin_detail: format!("POST {} failed (HTTP {}): {}", start_path, started.status, err),
+                    user_summary: format!("Failed starting container '{}'.", spec.container_name),
+                    hint: "Inspect container logs and verify resource limits.".to_string(),
+                }));
+            }
+        }
+        return Ok(());
+    }
+
+    // CLI fallback path when Podman Unix socket is unavailable (e.g. host/mocked tests)
+    let bin = cli_bin.to_string();
+    let spec_c = spec.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let _ = Command::new(&bin)
+            .args(["rm", "-f", &spec_c.container_name])
+            .output();
+        if !Command::new(&bin)
+            .args(["network", "exists", &spec_c.network])
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let mut net_args = vec!["network", "create"];
+            if spec_c.network_internal {
+                net_args.push("--internal");
+            }
+            net_args.push(&spec_c.network);
+            let _ = Command::new(&bin).args(&net_args).output();
+        }
+        let subcmd = if start_immediately { "run" } else { "create" };
+        let mut args: Vec<String> = vec![
+            subcmd.into(),
+        ];
+        if start_immediately {
+            args.push("-d".into());
+        }
+        args.extend([
+            "--name".into(),
+            spec_c.container_name.clone(),
+            "--pull=never".into(),
+            "--restart=no".into(),
+            "--memory".into(),
+            format!("{}m", spec_c.memory_limit_mb.clamp(128, 131072)),
+            "--cpus".into(),
+            format!("{:.2}", spec_c.cpu_limit.clamp(0.25, 64.0)),
+            "--pids-limit".into(),
+            spec_c.pids_limit.clamp(32, 8192).to_string(),
+            "--label".into(),
+            "tyyoj.managed=true".into(),
+            "--label".into(),
+            format!("tyyoj.role={}", spec_c.role),
+            "--label".into(),
+            format!("tyyoj.entity_id={}", spec_c.entity_id),
+            "--label".into(),
+            format!("tyyoj.entity_name={}", spec_c.entity_name),
+            "--network".into(),
+            spec_c.network.clone(),
+        ]);
+        if spec_c.read_only_rootfs {
+            args.push("--read-only".into());
+        }
+        for (path, opts) in &spec_c.tmpfs_mounts {
+            args.push("--tmpfs".into());
+            args.push(format!("{path}:{opts}"));
+        }
+        for cap in &spec_c.cap_drop {
+            args.push("--cap-drop".into());
+            args.push(cap.clone());
+        }
+        for cap in &spec_c.cap_add {
+            args.push("--cap-add".into());
+            args.push(cap.clone());
+        }
+        for opt in &spec_c.security_opt {
+            args.push("--security-opt".into());
+            args.push(opt.clone());
+        }
+        for b in &spec_c.binds {
+            args.push("-v".into());
+            args.push(b.clone());
+        }
+        for e in &spec_c.env_vars {
+            args.push("-e".into());
+            args.push(e.clone());
+        }
+        args.push(spec_c.image.clone());
+        Command::new(&bin).args(&args).output()
+    })
+    .await
+    .map_err(|e| Box::new(PodmanOpError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        step: "create_container".to_string(),
+        exit_code: None,
+        stderr: e.to_string(),
+        stdout: String::new(),
+        admin_detail: format!("Container CLI task failed: {}", e),
+        user_summary: "Container provisioning failed.".to_string(),
+        hint: "Retry request.".to_string(),
+    }))?;
+
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => {
+            let stderr = redact_secrets(String::from_utf8_lossy(&o.stderr).trim());
+            Err(Box::new(PodmanOpError {
+                status: StatusCode::BAD_GATEWAY,
+                step: "create_container".to_string(),
+                exit_code: o.status.code().map(i64::from),
+                stderr: stderr.clone(),
+                stdout: String::new(),
+                admin_detail: format!("Podman create/run '{}' failed: {}", spec.container_name, stderr),
+                user_summary: format!("Failed provisioning container '{}'.", spec.container_name),
+                hint: "Check local image availability and Podman runtime logs.".to_string(),
+            }))
+        }
+        Err(e) => Err(Box::new(PodmanOpError {
+            status: StatusCode::BAD_GATEWAY,
+            step: "create_container".to_string(),
+            exit_code: e.raw_os_error().map(i64::from),
+            stderr: e.to_string(),
+            stdout: String::new(),
+            admin_detail: format!("Failed launching Podman CLI: {}", e),
+            user_summary: "Container runtime unavailable.".to_string(),
+            hint: "Ensure podman is installed or podman.sock is mounted.".to_string(),
+        })),
+    }
 }
 
 /// Reconciles `tyyoj-cloudflared`: verifies runtime socket/image/network, recreates
