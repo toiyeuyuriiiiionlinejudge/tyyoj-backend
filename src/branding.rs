@@ -26,6 +26,7 @@ const DEFAULT_DESCRIPTION: &str = "Toi Yêu Yuri Online Judge (TYYOJ) — High-p
 const DEFAULT_KEYWORDS: &str =
     "online judge,competitive programming,algorithms,informatics olympiad,code judge,tyyoj";
 const DEFAULT_THEME_COLOR: &str = "#ec4899";
+const DEFAULT_NAVBAR_SUBTITLE: &str = "Online Judge";
 const DEFAULT_FOOTER_TEXT: &str = "© 2026 Toi Yêu Yuri Online Judge (TYYOJ)";
 const DEFAULT_GITHUB_URL: &str = "https://github.com/toiyeuyuriiiiionlinejudge";
 const BRANDING_CACHE_KEY: &str = "tyyoj:site_branding:v1";
@@ -68,6 +69,8 @@ impl Default for SiteFeatureFlags {
 pub struct SiteBrandingConfig {
     pub site_name: String,
     pub site_short_name: String,
+    pub navbar_title: String,
+    pub navbar_subtitle: String,
     pub tagline: String,
     pub description: String,
     pub keywords: String,
@@ -102,6 +105,8 @@ impl Default for SiteBrandingConfig {
         Self {
             site_name: DEFAULT_SITE_NAME.to_string(),
             site_short_name: DEFAULT_SITE_SHORT_NAME.to_string(),
+            navbar_title: DEFAULT_SITE_SHORT_NAME.to_string(),
+            navbar_subtitle: DEFAULT_NAVBAR_SUBTITLE.to_string(),
             tagline: DEFAULT_TAGLINE.to_string(),
             description: DEFAULT_DESCRIPTION.to_string(),
             keywords: DEFAULT_KEYWORDS.to_string(),
@@ -148,6 +153,8 @@ impl Default for SiteBrandingConfig {
 pub struct BrandingUpdatePayload {
     pub site_name: Option<String>,
     pub site_short_name: Option<String>,
+    pub navbar_title: Option<String>,
+    pub navbar_subtitle: Option<String>,
     pub tagline: Option<String>,
     pub description: Option<String>,
     pub keywords: Option<String>,
@@ -195,6 +202,69 @@ fn env_non_empty(key: &str) -> Option<String> {
 
 fn env_or_default(key: &str, default_val: &str) -> String {
     env_non_empty(key).unwrap_or_else(|| default_val.to_string())
+}
+
+fn resolve_navbar_title_value(raw_title: Option<&str>, site_short_name: &str) -> String {
+    if let Some(title) = raw_title
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return title.chars().take(64).collect();
+    }
+    let fallback = site_short_name.trim();
+    if fallback.is_empty() {
+        DEFAULT_SITE_SHORT_NAME.to_string()
+    } else {
+        fallback.chars().take(64).collect()
+    }
+}
+
+fn resolve_env_navbar_subtitle() -> String {
+    match std::env::var("TYYOJ_NAVBAR_SUBTITLE") {
+        Ok(val) => sanitize_text_field(&val, 64).unwrap_or_default(),
+        Err(_) => DEFAULT_NAVBAR_SUBTITLE.to_string(),
+    }
+}
+
+fn branding_config_from_env() -> SiteBrandingConfig {
+    let site_short_name = env_or_default("TYYOJ_SITE_SHORT_NAME", DEFAULT_SITE_SHORT_NAME);
+    let raw_nav_title = std::env::var("TYYOJ_NAVBAR_TITLE").ok();
+    let default_locale = env_non_empty("TYYOJ_DEFAULT_LOCALE")
+        .map(|l| if l.eq_ignore_ascii_case("en") { "en" } else { "vi" }.to_string())
+        .unwrap_or_else(|| "vi".to_string());
+    let default_theme = env_non_empty("TYYOJ_DEFAULT_THEME")
+        .map(|t| {
+            let lower = t.to_ascii_lowercase();
+            if matches!(lower.as_str(), "light" | "dark" | "system") {
+                lower
+            } else {
+                "system".to_string()
+            }
+        })
+        .unwrap_or_else(|| "system".to_string());
+    let mut cfg = SiteBrandingConfig {
+        site_name: env_or_default("TYYOJ_SITE_NAME", DEFAULT_SITE_NAME),
+        site_short_name: site_short_name.clone(),
+        navbar_title: resolve_navbar_title_value(raw_nav_title.as_deref(), &site_short_name),
+        navbar_subtitle: resolve_env_navbar_subtitle(),
+        tagline: env_or_default("TYYOJ_SITE_TAGLINE", DEFAULT_TAGLINE),
+        description: env_or_default("TYYOJ_SITE_DESCRIPTION", DEFAULT_DESCRIPTION),
+        keywords: env_or_default("TYYOJ_SITE_KEYWORDS", DEFAULT_KEYWORDS),
+        logo_url: env_or_default("TYYOJ_SITE_LOGO_URL", "/logo.webp"),
+        favicon_url: env_or_default("TYYOJ_SITE_FAVICON_URL", "/favicon.ico"),
+        og_image_url: env_or_default("TYYOJ_SITE_OG_IMAGE_URL", "/og-image.png"),
+        default_locale,
+        default_theme,
+        footer_text: env_or_default("TYYOJ_FOOTER_TEXT", DEFAULT_FOOTER_TEXT),
+        contact_email: env_or_default("TYYOJ_CONTACT_EMAIL", ""),
+        github_url: env_or_default("TYYOJ_GITHUB_URL", DEFAULT_GITHUB_URL),
+        discord_url: env_or_default("TYYOJ_DISCORD_URL", ""),
+        ..SiteBrandingConfig::default()
+    };
+    if let Some(c) = env_non_empty("TYYOJ_SITE_THEME_COLOR").and_then(|c| validate_theme_color(&c).ok()) {
+        cfg.theme_color = c;
+    }
+    cfg
 }
 
 pub fn parse_bool_str(raw: &str, default_val: bool) -> bool {
@@ -362,9 +432,28 @@ async fn insert_misc_if_missing_or_empty(
     }
 }
 
+async fn insert_misc_if_missing(
+    pool: &PgPool,
+    key: &str,
+    val: &str,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT value FROM misc_config WHERE key = $1")
+            .bind(key)
+            .fetch_optional(pool)
+            .await?;
+    if existing.is_none() {
+        upsert_misc(pool, key, val).await?;
+    }
+    Ok(())
+}
+
 fn collect_env_branding_pairs() -> Vec<(&'static str, String)> {
     let site_name = env_or_default("TYYOJ_SITE_NAME", DEFAULT_SITE_NAME);
     let site_short_name = env_or_default("TYYOJ_SITE_SHORT_NAME", DEFAULT_SITE_SHORT_NAME);
+    let raw_nav_title = std::env::var("TYYOJ_NAVBAR_TITLE").ok();
+    let navbar_title = resolve_navbar_title_value(raw_nav_title.as_deref(), &site_short_name);
+    let navbar_subtitle = resolve_env_navbar_subtitle();
     let tagline = env_or_default("TYYOJ_SITE_TAGLINE", DEFAULT_TAGLINE);
     let description = env_or_default("TYYOJ_SITE_DESCRIPTION", DEFAULT_DESCRIPTION);
     let keywords = env_or_default("TYYOJ_SITE_KEYWORDS", DEFAULT_KEYWORDS);
@@ -411,6 +500,8 @@ fn collect_env_branding_pairs() -> Vec<(&'static str, String)> {
     vec![
         ("site_name", site_name),
         ("site_short_name", site_short_name),
+        ("navbar_title", navbar_title),
+        ("navbar_subtitle", navbar_subtitle),
         ("site_tagline", tagline),
         ("site_description", description),
         ("site_keywords", keywords),
@@ -519,6 +610,9 @@ pub async fn sync_env_config_defaults(pool: &PgPool) {
     for (k, v) in &branding_pairs {
         let res = if locked {
             upsert_misc(pool, k, v).await
+        } else if *k == "navbar_subtitle" {
+            // Preserve explicit empty string ("") when admin disables navbar Line 2.
+            insert_misc_if_missing(pool, k, v).await
         } else {
             insert_misc_if_missing_or_empty(pool, k, v).await
         };
@@ -570,7 +664,6 @@ fn sync_legacy_site_config(branding: &SiteBrandingConfig) {
 }
 
 async fn load_site_branding_from_db(pool: &PgPool) -> SiteBrandingConfig {
-    let mut cfg = SiteBrandingConfig::default();
     let rows = sqlx::query("SELECT key, value FROM misc_config")
         .fetch_all(pool)
         .await
@@ -583,6 +676,14 @@ async fn load_site_branding_from_db(pool: &PgPool) -> SiteBrandingConfig {
         map.insert(k, v);
     }
 
+    apply_branding_map(branding_config_from_env(), &map, is_branding_locked_by_env())
+}
+
+fn apply_branding_map(
+    mut cfg: SiteBrandingConfig,
+    map: &HashMap<String, String>,
+    locked: bool,
+) -> SiteBrandingConfig {
     let get_non_empty = |k: &str| -> Option<String> {
         map.get(k).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     };
@@ -593,12 +694,22 @@ async fn load_site_branding_from_db(pool: &PgPool) -> SiteBrandingConfig {
             .unwrap_or(default_val)
     };
 
-    if !is_branding_locked_by_env() {
+    if !locked {
         if let Some(v) = get_non_empty("site_name") {
             cfg.site_name = v;
         }
         if let Some(v) = get_non_empty("site_short_name") {
             cfg.site_short_name = v;
+        }
+        let db_nav_title = get_non_empty("navbar_title");
+        cfg.navbar_title = resolve_navbar_title_value(
+            db_nav_title
+                .as_deref()
+                .or_else(|| (!cfg.navbar_title.is_empty() && cfg.navbar_title != DEFAULT_SITE_SHORT_NAME).then_some(cfg.navbar_title.as_str())),
+            &cfg.site_short_name,
+        );
+        if let Some(v) = get_raw("navbar_subtitle") {
+            cfg.navbar_subtitle = v.chars().take(64).collect();
         }
         if let Some(v) = get_non_empty("site_tagline") {
             cfg.tagline = v;
@@ -783,6 +894,8 @@ pub async fn update_admin_branding(
         }
     }
     for (opt, db_k, max_len) in [
+        (&payload.navbar_title, "navbar_title", 64),
+        (&payload.navbar_subtitle, "navbar_subtitle", 64),
         (&payload.tagline, "site_tagline", 160),
         (&payload.description, "site_description", 320),
         (&payload.keywords, "site_keywords", 320),
@@ -1382,5 +1495,34 @@ mod tests {
         assert_eq!(normalize_server_math_engine("katex"), Some("katex"));
         assert_eq!(normalize_server_math_engine("auto"), Some("auto"));
         assert!(normalize_server_math_engine("svg").is_none());
+    }
+
+    #[test]
+    fn resolves_two_line_navbar_branding_and_empty_subtitle_handling() {
+        // Default fallback uses site_short_name + "Online Judge" when navbar keys are absent.
+        let mut map = HashMap::new();
+        map.insert("site_short_name".to_string(), "YuriOJ".to_string());
+        let defaulted = apply_branding_map(SiteBrandingConfig::default(), &map, false);
+        assert_eq!(defaulted.navbar_title, "YuriOJ");
+        assert_eq!(defaulted.navbar_subtitle, "Online Judge");
+
+        // Preserves exact casing and treats explicit "" subtitle as intentionally hidden (NOT "Online Judge").
+        let mut custom = HashMap::new();
+        custom.insert("site_short_name".to_string(), "TYYOJ".to_string());
+        custom.insert("navbar_title".to_string(), "Toi Yêu Yuriiiii".to_string());
+        custom.insert("navbar_subtitle".to_string(), String::new());
+        let hidden_line2 = apply_branding_map(SiteBrandingConfig::default(), &custom, false);
+        assert_eq!(hidden_line2.navbar_title, "Toi Yêu Yuriiiii");
+        assert_eq!(hidden_line2.navbar_subtitle, "");
+
+        // When locked by env, DB overrides for navbar branding are ignored.
+        let base = SiteBrandingConfig {
+            navbar_title: "LockedBrand".to_string(),
+            navbar_subtitle: "EnvJudge".to_string(),
+            ..SiteBrandingConfig::default()
+        };
+        let locked_cfg = apply_branding_map(base, &custom, true);
+        assert_eq!(locked_cfg.navbar_title, "LockedBrand");
+        assert_eq!(locked_cfg.navbar_subtitle, "EnvJudge");
     }
 }
