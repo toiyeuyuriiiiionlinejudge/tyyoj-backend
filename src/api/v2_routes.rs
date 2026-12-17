@@ -623,6 +623,28 @@ pub fn current_tyyoj_env() -> &'static str {
     }
 }
 
+/// Cached lightweight platform health summary shared between public `/api/v2/health` and Home SSR.
+pub async fn fetch_public_health_summary(pool: &PgPool) -> serde_json::Value {
+    let cache_key = "tyyoj:cache:health:pub";
+    if let Some(hit) =
+        crate::utils::redis_cache::cache_get_json::<serde_json::Value>(cache_key).await
+    {
+        return hit;
+    }
+    let online_judges: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM judge_judge WHERE online = TRUE AND is_blocked = FALSE",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap_or(0);
+    let payload = serde_json::json!({
+        "status": "ok",
+        "online_judges": online_judges,
+    });
+    crate::utils::redis_cache::cache_set_json_jittered(cache_key, &payload, 15, 5).await;
+    payload
+}
+
 /// Public platform health check (`GET /api/health` and `GET /api/v2/health`)
 /// probing PostgreSQL, Redis, active online judge counts, and runtime environment.
 async fn health_check(State(pool): State<PgPool>) -> impl IntoResponse {
@@ -1490,40 +1512,16 @@ async fn update_current_user(
     get_current_user(user, State(pool)).await.into_response()
 }
 
-// 2. Users
-async fn list_users(
-    State(pool): State<PgPool>,
-    Query(params): Query<PaginationQuery>,
-) -> impl IntoResponse {
-    let raw_tab = params
-        .tab
-        .as_deref()
-        .or(params.category.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_lowercase);
-    let tab = match raw_tab.as_deref() {
-        None | Some("overall") | Some("all") => "overall",
-        Some("pvp") => "pvp",
-        Some("streak") | Some("streaks") => "streak",
-        Some(_) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": "Invalid tab parameter. Allowed values: overall, pvp, streak"
-                })),
-            )
-                .into_response();
-        }
-    };
-
-    let (page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 100);
-    let search_raw = params
-        .search
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
+/// Cached public rankings loader shared between `/api/v2/rankings` and SSR hydration.
+pub async fn fetch_public_rankings_cached(
+    pool: &PgPool,
+    tab: &str,
+    sort: UserSortOrder,
+    page: i64,
+    limit: i64,
+    search_raw: Option<&str>,
+) -> Option<serde_json::Value> {
+    let offset = (page - 1).saturating_mul(limit);
     if tab == "pvp" || tab == "streak" {
         let cache_key = format!(
             "{}tab:{}:{}:{}:{}",
@@ -1533,19 +1531,12 @@ async fn list_users(
             limit,
             crate::utils::redis_cache::sha256_hex(search_raw.unwrap_or(""))
         );
-        if let Some(cached) =
-            crate::utils::redis_cache::cache_get_json::<serde_json::Value>(&cache_key).await
-        {
-            return Json(cached).into_response();
-        }
-        let pool_ref = &pool;
         let search_owned = search_raw.unwrap_or("").to_string();
-        let payload_opt = crate::utils::redis_cache::coalesce_cached(&cache_key, || async move {
+        return crate::utils::redis_cache::coalesce_cached(&cache_key, || async move {
             let res = if tab == "pvp" {
-                super::pvp::fetch_pvp_leaderboard_payload(pool_ref, limit, offset, &search_owned)
-                    .await
+                super::pvp::fetch_pvp_leaderboard_payload(pool, limit, offset, &search_owned).await
             } else {
-                super::pvp::fetch_streak_leaderboard_payload(pool_ref, limit, offset, &search_owned)
+                super::pvp::fetch_streak_leaderboard_payload(pool, limit, offset, &search_owned)
                     .await
             };
             Some((
@@ -1558,35 +1549,15 @@ async fn list_users(
                     "total": res.total,
                     "has_next": res.has_next,
                 }),
+                15,
                 5,
-                3,
             ))
         })
         .await;
-        return match payload_opt {
-            Some(body) => Json(body).into_response(),
-            None => crate::error::sanitized_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to query rankings",
-            )
-            .into_response(),
-        };
     }
-
-    let sort = match UserSortOrder::parse(params.sort_param()) {
-        Ok(s) => s,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": err })),
-            )
-                .into_response();
-        }
-    };
 
     let fetch_limit = limit + 1;
     let search_pattern = search_raw.map(|s| format!("%{}%", escape_like_pattern(s)));
-
     let cache_key = format!(
         "{}{}:{}:{}:{}",
         crate::utils::redis_cache::RANKS_CACHE_PREFIX,
@@ -1595,15 +1566,8 @@ async fn list_users(
         limit,
         crate::utils::redis_cache::sha256_hex(search_raw.unwrap_or(""))
     );
-    if let Some(cached) =
-        crate::utils::redis_cache::cache_get_json::<serde_json::Value>(&cache_key).await
-    {
-        return Json(cached).into_response();
-    }
-
-    let pool_ref = &pool;
     let search_ref = &search_pattern;
-    let payload_opt = crate::utils::redis_cache::coalesce_cached(&cache_key, || async move {
+    crate::utils::redis_cache::coalesce_cached(&cache_key, || async move {
         let rows = match sort {
             UserSortOrder::PointsDesc => {
                 sqlx::query(
@@ -1621,7 +1585,7 @@ async fn list_users(
                     "#,
                 )
                 .bind(search_ref.as_deref()).bind(fetch_limit).bind(offset)
-                .fetch_all(pool_ref).await
+                .fetch_all(pool).await
             }
             UserSortOrder::PointsAsc => {
                 sqlx::query(
@@ -1639,7 +1603,7 @@ async fn list_users(
                     "#,
                 )
                 .bind(search_ref.as_deref()).bind(fetch_limit).bind(offset)
-                .fetch_all(pool_ref).await
+                .fetch_all(pool).await
             }
             UserSortOrder::RatingDesc => {
                 sqlx::query(
@@ -1657,7 +1621,7 @@ async fn list_users(
                     "#,
                 )
                 .bind(search_ref.as_deref()).bind(fetch_limit).bind(offset)
-                .fetch_all(pool_ref).await
+                .fetch_all(pool).await
             }
             UserSortOrder::RatingAsc => {
                 sqlx::query(
@@ -1675,7 +1639,7 @@ async fn list_users(
                     "#,
                 )
                 .bind(search_ref.as_deref()).bind(fetch_limit).bind(offset)
-                .fetch_all(pool_ref).await
+                .fetch_all(pool).await
             }
             UserSortOrder::UsernameAsc => {
                 sqlx::query(
@@ -1693,7 +1657,7 @@ async fn list_users(
                     "#,
                 )
                 .bind(search_ref.as_deref()).bind(fetch_limit).bind(offset)
-                .fetch_all(pool_ref).await
+                .fetch_all(pool).await
             }
             UserSortOrder::UsernameDesc => {
                 sqlx::query(
@@ -1711,7 +1675,7 @@ async fn list_users(
                     "#,
                 )
                 .bind(search_ref.as_deref()).bind(fetch_limit).bind(offset)
-                .fetch_all(pool_ref).await
+                .fetch_all(pool).await
             }
         };
 
@@ -1744,17 +1708,75 @@ async fn list_users(
                         "limit": limit,
                         "has_next": has_next,
                     }),
-                    15,
-                    5,
+                    20,
+                    10,
                 ))
             }
             Err(_) => None,
         }
     })
-    .await;
+    .await
+}
 
-    match payload_opt {
-        Some(body) => Json(body).into_response(),
+// 2. Users
+async fn list_users(
+    State(pool): State<PgPool>,
+    Query(params): Query<PaginationQuery>,
+) -> impl IntoResponse {
+    let raw_tab = params
+        .tab
+        .as_deref()
+        .or(params.category.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let tab = match raw_tab.as_deref() {
+        None | Some("overall") | Some("all") => "overall",
+        Some("pvp") => "pvp",
+        Some("streak") | Some("streaks") => "streak",
+        Some(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Invalid tab parameter. Allowed values: overall, pvp, streak"
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let (page, limit, _offset) = pagination_bounds(params.page, params.limit, 50, 100);
+    let search_raw = params
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let sort = if tab == "overall" {
+        match UserSortOrder::parse(params.sort_param()) {
+            Ok(s) => s,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": err })),
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        UserSortOrder::PointsDesc
+    };
+
+    match fetch_public_rankings_cached(&pool, tab, sort, page, limit, search_raw).await {
+        Some(body) => (
+            StatusCode::OK,
+            [(
+                axum::http::header::CACHE_CONTROL,
+                "public, max-age=15, stale-while-revalidate=30",
+            )],
+            Json(body),
+        )
+            .into_response(),
         None => crate::error::sanitized_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to query rankings",
@@ -2386,6 +2408,193 @@ async fn fetch_problem_counts_summary(
     }
 }
 
+/// Parameters for cached anonymous problem directory queries shared with SSR hydration.
+pub struct PublicProblemsQueryParams<'a> {
+    pub lang: &'a str,
+    pub sort: ProblemSortOrder,
+    pub page: i64,
+    pub limit: i64,
+    pub search_clean: Option<&'a str>,
+    pub min_rating: Option<i32>,
+    pub max_rating: Option<i32>,
+    pub filter_type: Option<&'a str>,
+    pub filter_group: Option<&'a str>,
+    pub filter_tag: Option<&'a str>,
+    pub unrated_only: bool,
+    pub progress_key: &'a str,
+}
+
+/// Cached anonymous problem directory loader shared between `/api/v2/problems` and SSR hydration.
+pub async fn fetch_public_problems_cached_filtered(
+    pool: &PgPool,
+    q: &PublicProblemsQueryParams<'_>,
+) -> Option<serde_json::Value> {
+    let sort_key = q.sort.as_key();
+    let offset = (q.page - 1).saturating_mul(q.limit);
+    let fetch_limit = q.limit + 1;
+    let search_pattern = q
+        .search_clean
+        .map(|s| format!("%{}%", escape_like_pattern(s)));
+
+    let filter_sig = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}",
+        q.search_clean.unwrap_or(""),
+        q.min_rating.map(|v| v.to_string()).unwrap_or_default(),
+        q.max_rating.map(|v| v.to_string()).unwrap_or_default(),
+        q.filter_type.unwrap_or(""),
+        q.filter_group.unwrap_or(""),
+        q.filter_tag.unwrap_or(""),
+        q.unrated_only,
+        q.progress_key,
+    );
+    let cache_key = format!(
+        "{}{}:{}:{}:{}:{}:{}",
+        crate::utils::redis_cache::PROBS_LIST_CACHE_PREFIX,
+        super::shortnames::revision(pool).await,
+        q.lang,
+        sort_key,
+        q.page,
+        q.limit,
+        crate::utils::redis_cache::sha256_hex(&filter_sig),
+    );
+    if let Some(hit) =
+        crate::utils::redis_cache::cache_get_json::<serde_json::Value>(&cache_key).await
+    {
+        return Some(hit);
+    }
+
+    let sp_ref = &search_pattern;
+    crate::utils::redis_cache::coalesce_cached(&cache_key, || async move {
+        let rows = sqlx::query(
+            r#"
+            SELECT p.uid, p.code,
+                   COALESCE(pt.name, p.name) AS name,
+                   p.points,
+                   p.time_limit,
+                   p.memory_limit,
+                   p.is_public,
+                   p.is_organization_private,
+                   p.difficulty_rating,
+                   p.problem_group,
+                   p.problem_types,
+                   p.problem_tags,
+                   ARRAY(
+                       SELECT u2.username
+                       FROM problem_authors pa
+                       JOIN users u2 ON pa.user_id = u2.id
+                       WHERE pa.problem_id = p.id
+                       ORDER BY u2.username ASC
+                   ) AS authors
+            FROM problems p
+            LEFT JOIN judge_problemtranslation pt ON p.id = pt.problem_id AND pt.lang = $1
+            WHERE (p.is_public = TRUE AND p.is_organization_private = FALSE AND p.publish_date <= NOW())
+            AND ($2::text IS NULL OR p.code ILIKE $2 ESCAPE '\' OR COALESCE(pt.name, p.name) ILIKE $2 ESCAPE '\')
+            AND ($3::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating >= $3))
+            AND ($4::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating <= $4))
+            AND ($11::bool IS FALSE OR p.difficulty_rating IS NULL)
+            AND ($5::text IS NULL OR $5 = ANY(p.problem_types))
+            AND ($6::text IS NULL OR p.problem_group = $6)
+            AND ($7::text IS NULL OR $7 = ANY(p.problem_tags))
+            AND ($12 NOT IN ('partial', 'solved'))
+            ORDER BY
+                (CASE WHEN $8 = 'code_asc' THEN p.code END) ASC,
+                (CASE WHEN $8 = 'code_desc' THEN p.code END) DESC,
+                (CASE WHEN $8 = 'name_asc' THEN COALESCE(pt.name, p.name) END) ASC,
+                (CASE WHEN $8 = 'name_desc' THEN COALESCE(pt.name, p.name) END) DESC,
+                (CASE WHEN $8 = 'points_asc' THEN p.points END) ASC,
+                (CASE WHEN $8 = 'points_desc' THEN p.points END) DESC,
+                (CASE WHEN $8 = 'rating_asc' THEN p.difficulty_rating END) ASC NULLS LAST,
+                (CASE WHEN $8 = 'rating_desc' THEN p.difficulty_rating END) DESC NULLS LAST,
+                p.code ASC
+            LIMIT $9 OFFSET $10
+            "#,
+        )
+        .bind(q.lang)
+        .bind(sp_ref.as_deref())
+        .bind(q.min_rating)
+        .bind(q.max_rating)
+        .bind(q.filter_type)
+        .bind(q.filter_group)
+        .bind(q.filter_tag)
+        .bind(sort_key)
+        .bind(fetch_limit)
+        .bind(offset)
+        .bind(q.unrated_only)
+        .bind(q.progress_key)
+        .fetch_all(pool)
+        .await;
+
+        match rows {
+            Ok(mut problems) => {
+                let has_next = (problems.len() as i64) > q.limit;
+                problems.truncate(q.limit as usize);
+                let data: Vec<_> = problems.iter().map(|r| map_problem_list_row(r, false)).collect();
+                let counts = fetch_problem_counts_summary(
+                    pool,
+                    &ProblemCountsFilter {
+                        resolved_lang: q.lang,
+                        can_see_private: false,
+                        user_id: -1,
+                        search_pattern: sp_ref.as_deref(),
+                        min_rating: q.min_rating,
+                        max_rating: q.max_rating,
+                        unrated_only: q.unrated_only,
+                        filter_type: q.filter_type,
+                        filter_group: q.filter_group,
+                        filter_tag: q.filter_tag,
+                        progress_status: q.progress_key,
+                    },
+                )
+                .await;
+                Some((
+                    serde_json::json!({
+                        "status": "success",
+                        "data": data,
+                        "page": q.page,
+                        "limit": q.limit,
+                        "has_next": has_next,
+                        "total": counts["total"],
+                        "unrated_count": counts["unrated_count"],
+                        "track_counts": counts["track_counts"],
+                        "bracket_counts": counts["bracket_counts"],
+                    }),
+                    30,
+                    10,
+                ))
+            }
+            Err(_) => None,
+        }
+    })
+    .await
+}
+
+/// Convenience wrapper fetching the default public problems page for SSR hydration.
+pub async fn fetch_public_problems_cached(
+    pool: &PgPool,
+    lang: &str,
+    page: i64,
+    limit: i64,
+) -> Option<serde_json::Value> {
+    fetch_public_problems_cached_filtered(
+        pool,
+        &PublicProblemsQueryParams {
+            lang,
+            sort: ProblemSortOrder::CodeAsc,
+            page,
+            limit,
+            search_clean: None,
+            min_rating: None,
+            max_rating: None,
+            filter_type: None,
+            filter_group: None,
+            filter_tag: None,
+            unrated_only: false,
+            progress_key: "all",
+        },
+    )
+    .await
+}
+
 // 3. Problems with Object-Level Authorization & Rich Metadata
 async fn list_problems(
     auth: OptionalAuthUser,
@@ -2479,144 +2688,35 @@ async fn list_problems(
 
     let user_id = auth.0.as_ref().map(|u| u.id).unwrap_or(-1);
 
-    if auth.0.is_none() {
-        let filter_sig = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
-            search_clean.unwrap_or(""),
-            min_rating.map(|v| v.to_string()).unwrap_or_default(),
-            max_rating.map(|v| v.to_string()).unwrap_or_default(),
-            filter_type.as_deref().unwrap_or(""),
-            filter_group.as_deref().unwrap_or(""),
-            filter_tag.as_deref().unwrap_or(""),
-            unrated_only,
-            progress_key,
-        );
-        let cache_key = format!(
-            "{}{}:{}:{}:{}:{}:{}",
-            crate::utils::redis_cache::PROBS_LIST_CACHE_PREFIX,
-            super::shortnames::revision(&pool).await,
-            resolved_lang,
-            sort_key,
-            page,
-            limit,
-            crate::utils::redis_cache::sha256_hex(&filter_sig),
-        );
-        if let Some(hit) =
-            crate::utils::redis_cache::cache_get_json::<serde_json::Value>(&cache_key).await
-        {
-            return Json(hit).into_response();
-        }
-        let pool_ref = &pool;
-        let resolved_ref = &resolved_lang;
-        let sp_ref = &search_pattern;
-        let ft_ref = &filter_type;
-        let fg_ref = &filter_group;
-        let ftag_ref = &filter_tag;
-        if let Some(body) = crate::utils::redis_cache::coalesce_cached(&cache_key, || async move {
-            let rows = sqlx::query(
-                r#"
-                SELECT p.uid, p.code,
-                       COALESCE(pt.name, p.name) AS name,
-                       p.points,
-                       p.time_limit,
-                       p.memory_limit,
-                       p.is_public,
-                       p.is_organization_private,
-                       p.difficulty_rating,
-                       p.problem_group,
-                       p.problem_types,
-                       p.problem_tags,
-                       ARRAY(
-                           SELECT u2.username
-                           FROM problem_authors pa
-                           JOIN users u2 ON pa.user_id = u2.id
-                           WHERE pa.problem_id = p.id
-                           ORDER BY u2.username ASC
-                       ) AS authors
-                FROM problems p
-                LEFT JOIN judge_problemtranslation pt ON p.id = pt.problem_id AND pt.lang = $1
-                WHERE (p.is_public = TRUE AND p.is_organization_private = FALSE AND p.publish_date <= NOW())
-                AND ($2::text IS NULL OR p.code ILIKE $2 ESCAPE '\' OR COALESCE(pt.name, p.name) ILIKE $2 ESCAPE '\')
-                AND ($3::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating >= $3))
-                AND ($4::int IS NULL OR (p.difficulty_rating IS NOT NULL AND p.difficulty_rating <= $4))
-                AND ($11::bool IS FALSE OR p.difficulty_rating IS NULL)
-                AND ($5::text IS NULL OR $5 = ANY(p.problem_types))
-                AND ($6::text IS NULL OR p.problem_group = $6)
-                AND ($7::text IS NULL OR $7 = ANY(p.problem_tags))
-                AND ($12 NOT IN ('partial', 'solved'))
-                ORDER BY
-                    (CASE WHEN $8 = 'code_asc' THEN p.code END) ASC,
-                    (CASE WHEN $8 = 'code_desc' THEN p.code END) DESC,
-                    (CASE WHEN $8 = 'name_asc' THEN COALESCE(pt.name, p.name) END) ASC,
-                    (CASE WHEN $8 = 'name_desc' THEN COALESCE(pt.name, p.name) END) DESC,
-                    (CASE WHEN $8 = 'points_asc' THEN p.points END) ASC,
-                    (CASE WHEN $8 = 'points_desc' THEN p.points END) DESC,
-                    (CASE WHEN $8 = 'rating_asc' THEN p.difficulty_rating END) ASC NULLS LAST,
-                    (CASE WHEN $8 = 'rating_desc' THEN p.difficulty_rating END) DESC NULLS LAST,
-                    p.code ASC
-                LIMIT $9 OFFSET $10
-                "#,
-            )
-            .bind(resolved_ref)
-            .bind(sp_ref.as_deref())
-            .bind(min_rating)
-            .bind(max_rating)
-            .bind(ft_ref.as_deref())
-            .bind(fg_ref.as_deref())
-            .bind(ftag_ref.as_deref())
-            .bind(sort_key)
-            .bind(fetch_limit)
-            .bind(offset)
-            .bind(unrated_only)
-            .bind(progress_key)
-            .fetch_all(pool_ref)
-            .await;
-
-            match rows {
-                Ok(mut problems) => {
-                    let has_next = (problems.len() as i64) > limit;
-                    problems.truncate(limit as usize);
-                    let data: Vec<_> = problems.iter().map(|r| map_problem_list_row(r, false)).collect();
-                    let counts = fetch_problem_counts_summary(
-                        pool_ref,
-                        &ProblemCountsFilter {
-                            resolved_lang: resolved_ref,
-                            can_see_private: false,
-                            user_id: -1,
-                            search_pattern: sp_ref.as_deref(),
-                            min_rating,
-                            max_rating,
-                            unrated_only,
-                            filter_type: ft_ref.as_deref(),
-                            filter_group: fg_ref.as_deref(),
-                            filter_tag: ftag_ref.as_deref(),
-                            progress_status: progress_key,
-                        },
-                    )
-                    .await;
-                    Some((
-                        serde_json::json!({
-                            "status": "success",
-                            "data": data,
-                            "page": page,
-                            "limit": limit,
-                            "has_next": has_next,
-                            "total": counts["total"],
-                            "unrated_count": counts["unrated_count"],
-                            "track_counts": counts["track_counts"],
-                            "bracket_counts": counts["bracket_counts"],
-                        }),
-                        30,
-                        10,
-                    ))
-                }
-                Err(_) => None,
-            }
-        })
+    if auth.0.is_none()
+        && let Some(body) = fetch_public_problems_cached_filtered(
+            &pool,
+            &PublicProblemsQueryParams {
+                lang: &resolved_lang,
+                sort,
+                page,
+                limit,
+                search_clean,
+                min_rating,
+                max_rating,
+                filter_type: filter_type.as_deref(),
+                filter_group: filter_group.as_deref(),
+                filter_tag: filter_tag.as_deref(),
+                unrated_only,
+                progress_key,
+            },
+        )
         .await
-        {
-            return Json(body).into_response();
-        }
+    {
+        return (
+            StatusCode::OK,
+            [(
+                axum::http::header::CACHE_CONTROL,
+                "public, max-age=15, stale-while-revalidate=30",
+            )],
+            Json(body),
+        )
+            .into_response();
     }
 
     let rows = sqlx::query(

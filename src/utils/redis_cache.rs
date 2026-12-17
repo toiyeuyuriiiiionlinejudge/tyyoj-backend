@@ -341,11 +341,21 @@ pub const PROBS_LIST_CACHE_PREFIX: &str = "tyyoj:cache:probs:v1:";
 pub const RANKS_CACHE_PREFIX: &str = "tyyoj:cache:ranks:v1:";
 /// Prefix for cached contest scoreboards (`tyyoj:cache:sb:v1:{key}:...`).
 pub const SCOREBOARD_CACHE_PREFIX: &str = "tyyoj:cache:sb:v1:";
+/// Prefix for cached public contest listings (`tyyoj:cache:contests:v1:...`).
+pub const CONTESTS_LIST_CACHE_PREFIX: &str = "tyyoj:cache:contests:v1:";
+/// Prefix for cached anonymous SSR initial page payloads (`tyyoj:cache:ssr:v1:...`).
+pub const SSR_DATA_CACHE_PREFIX: &str = "tyyoj:cache:ssr:v1:";
+
+/// Invalidates all cached anonymous SSR initial hydration payloads.
+pub async fn invalidate_ssr_cache() {
+    cache_del_prefix(SSR_DATA_CACHE_PREFIX).await;
+}
 
 /// Invalidates all cached translations of a single problem and all public problem directory pages.
 pub async fn invalidate_problem_cache(problem_code: &str) {
     cache_del_prefix(&format!("{}{}:", PROB_CACHE_PREFIX, problem_code)).await;
     cache_del_prefix(PROBS_LIST_CACHE_PREFIX).await;
+    invalidate_ssr_cache().await;
 }
 
 /// Invalidates all cached contest scoreboard views for `contest_key`.
@@ -353,9 +363,16 @@ pub async fn invalidate_scoreboard_cache(contest_key: &str) {
     cache_del_prefix(&format!("{}{}:", SCOREBOARD_CACHE_PREFIX, contest_key)).await;
 }
 
+/// Invalidates all cached public contest listings and SSR payloads.
+pub async fn invalidate_contests_cache() {
+    cache_del_prefix(CONTESTS_LIST_CACHE_PREFIX).await;
+    invalidate_ssr_cache().await;
+}
+
 /// Invalidates all cached global user leaderboard/rankings pages.
 pub async fn invalidate_rankings_cache() {
     cache_del_prefix(RANKS_CACHE_PREFIX).await;
+    invalidate_ssr_cache().await;
 }
 
 /// Checks whether a session token digest is present on the Redis revocation blacklist.

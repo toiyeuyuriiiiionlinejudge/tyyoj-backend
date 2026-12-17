@@ -362,6 +362,7 @@ pub fn invalidate_branding_cache() {
     if tokio::runtime::Handle::try_current().is_ok() {
         tokio::spawn(async {
             crate::utils::redis_cache::cache_del(BRANDING_CACHE_KEY).await;
+            crate::utils::redis_cache::invalidate_ssr_cache().await;
         });
     }
 }

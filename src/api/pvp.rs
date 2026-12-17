@@ -324,6 +324,8 @@ pub async fn update_admin_pvp_settings(
         return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
     }
 
+    crate::utils::redis_cache::invalidate_rankings_cache().await;
+
     let after_snap = super::audit_logs::snapshot_site_settings(&pool).await;
     let actor_role = actor_role_label(&admin);
     let client_ip = extract_client_ip(&headers).unwrap_or_default();
@@ -549,6 +551,8 @@ pub async fn claim_daily_checkin(user: AuthUser, State(pool): State<PgPool>) -> 
     if let Err(e) = tx.commit().await {
         return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
     }
+
+    crate::utils::redis_cache::invalidate_rankings_cache().await;
 
     Json(json!({
         "status": "success",
@@ -1314,6 +1318,7 @@ pub(crate) async fn broadcast_pvp_match_snapshot(pool: &PgPool, match_id: Uuid, 
     crate::realtime::spawn_emit("pvp_match_update", rooms.clone(), payload.clone());
     if finished {
         crate::realtime::spawn_emit("pvp_match_finished", rooms, payload);
+        crate::utils::redis_cache::invalidate_rankings_cache().await;
     }
 }
 
@@ -2875,6 +2880,8 @@ pub async fn respond_pvp_ready_check(
         return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
     }
 
+    crate::utils::redis_cache::invalidate_rankings_cache().await;
+
     crate::realtime::spawn_emit(
         "pvp_ready_check_cancelled",
         ready_check_user_rooms(uid),
@@ -4073,6 +4080,8 @@ pub async fn update_admin_checkin_settings(
         return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
     }
 
+    crate::utils::redis_cache::invalidate_rankings_cache().await;
+
     let after_snap = super::audit_logs::snapshot_site_settings(&pool).await;
     let actor_role = actor_role_label(&admin);
     let client_ip = extract_client_ip(&headers).unwrap_or_default();
@@ -4227,6 +4236,8 @@ pub async fn adjust_admin_user_checkin(
     if let Err(e) = tx.commit().await {
         return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
     }
+
+    crate::utils::redis_cache::invalidate_rankings_cache().await;
 
     let after_snap = super::audit_logs::snapshot_user_by_id(&pool, target_user_id).await;
     let actor_role = actor_role_label(&admin);
@@ -4597,6 +4608,8 @@ pub async fn cancel_admin_pvp_match(
         return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
     }
 
+    crate::utils::redis_cache::invalidate_rankings_cache().await;
+
     broadcast_pvp_match_snapshot(&pool, match_id, true).await;
 
     let actor_role = actor_role_label(&admin);
@@ -4771,6 +4784,8 @@ pub async fn adjust_admin_user_pvp(
     if let Err(e) = tx.commit().await {
         return crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
     }
+
+    crate::utils::redis_cache::invalidate_rankings_cache().await;
 
     let after_snap = super::audit_logs::snapshot_user_by_id(&pool, target_user_id).await;
     let actor_role = actor_role_label(&admin);

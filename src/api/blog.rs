@@ -198,9 +198,11 @@ async fn can_user_edit_blog(
     false
 }
 
-/// Invalidates all cached public blog list, detail, and tag entries in Redis.
+/// Invalidates all cached public blog list, detail, SSR, and tag entries in Redis.
 pub async fn invalidate_blog_cache() {
     cache_del_prefix(BLOG_CACHE_PREFIX).await;
+    crate::utils::redis_cache::invalidate_ssr_cache().await;
+    crate::seo::invalidate_sitemap_cache();
 }
 
 fn fold_vietnamese_ascii(ch: char) -> Option<char> {
@@ -698,7 +700,19 @@ async fn execute_blog_list_query(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
 
-    let mut data_qb = QueryBuilder::<Postgres>::new(
+    let select_cols = if !filters.admin_mode && viewer.is_none() {
+        "SELECT b.id, b.user_id, b.slug, b.title AS base_title, b.summary AS base_summary, \
+         LEFT(b.content, 800) AS base_content, bt.title AS tr_title, bt.summary AS tr_summary, \
+         LEFT(bt.content, 800) AS tr_content, u.username AS primary_username, \
+         COALESCE(p.avatar_url, '') AS primary_avatar, b.organization_id::bigint AS organization_id, \
+         o.slug AS org_slug, o.name AS org_name, b.is_public, b.is_global, b.is_sticky, \
+         b.is_pinned, b.publish_after, b.og_image, b.created_at, b.updated_at \
+         FROM blogs b \
+         JOIN users u ON b.user_id = u.id \
+         LEFT JOIN profiles p ON p.user_id = u.id \
+         LEFT JOIN organizations o ON o.id = b.organization_id \
+         LEFT JOIN judge_blogposttranslation bt ON bt.blogpost_id = b.id AND bt.lang = "
+    } else {
         "SELECT b.id, b.user_id, b.slug, b.title AS base_title, b.summary AS base_summary, \
          b.content AS base_content, bt.title AS tr_title, bt.summary AS tr_summary, \
          bt.content AS tr_content, u.username AS primary_username, \
@@ -709,8 +723,9 @@ async fn execute_blog_list_query(
          JOIN users u ON b.user_id = u.id \
          LEFT JOIN profiles p ON p.user_id = u.id \
          LEFT JOIN organizations o ON o.id = b.organization_id \
-         LEFT JOIN judge_blogposttranslation bt ON bt.blogpost_id = b.id AND bt.lang = ",
-    );
+         LEFT JOIN judge_blogposttranslation bt ON bt.blogpost_id = b.id AND bt.lang = "
+    };
+    let mut data_qb = QueryBuilder::<Postgres>::new(select_cols);
     data_qb.push_bind(lang.to_string());
     push_blog_filters(&mut data_qb, filters, viewer_id, is_priv);
     data_qb.push(
@@ -740,6 +755,74 @@ async fn execute_blog_list_query(
             "has_next": has_next,
         }
     }))
+}
+
+/// Cached public blog feed loader shared between `/api/v2/blog` and SSR hydration.
+pub async fn fetch_public_blog_list_cached(
+    pool: &PgPool,
+    lang: &str,
+    global_only: bool,
+    per_page: i64,
+) -> Option<Value> {
+    let filters = BlogFilterState {
+        tag: None,
+        org: None,
+        search: None,
+        global_only,
+        visibility: None,
+        admin_mode: false,
+    };
+    let sig = format!("l={}|p=1|pp={}|g={}|t=|o=|q=", lang, per_page, global_only);
+    let cache_key = format!(
+        "{}list:pub:{}:{}",
+        BLOG_CACHE_PREFIX,
+        super::shortnames::revision(pool).await,
+        crate::utils::redis_cache::sha256_hex(&sig)
+    );
+    coalesce_cached(&cache_key, || async {
+        match execute_blog_list_query(pool, &filters, lang, None, 1, per_page, 0).await {
+            Ok(val) => Some((val, 45, 15)),
+            Err(_) => None,
+        }
+    })
+    .await
+}
+
+/// Cached anonymous blog metadata (tags + capability defaults) shared with SSR hydration.
+pub async fn fetch_public_blog_meta_cached(pool: &PgPool) -> Value {
+    let cache_key = format!("{}meta:pub", BLOG_CACHE_PREFIX);
+    if let Some(cached) = coalesce_cached(&cache_key, || async {
+        let tags = fetch_all_blog_tags(pool).await;
+        Some((
+            json!({
+                "status": "success",
+                "data": {
+                    "can_create": false,
+                    "can_set_global": false,
+                    "can_set_sticky": false,
+                    "admin_organizations": [],
+                    "tags": tags,
+                }
+            }),
+            45,
+            15,
+        ))
+    })
+    .await
+    {
+        return cached;
+    }
+    let tags = fetch_all_blog_tags(pool).await;
+    json!({
+        "status": "success",
+        "data": {
+            "can_create": false,
+            "can_set_global": false,
+            "can_set_sticky": false,
+            "admin_organizations": [],
+            "tags": tags,
+        }
+    })
 }
 
 /// Lists visible public and scheduled blog posts with filtering and pagination.
@@ -807,7 +890,15 @@ pub async fn list_blogs(
         })
         .await
         {
-            return (StatusCode::OK, Json(cached)).into_response();
+            return (
+                StatusCode::OK,
+                [(
+                    axum::http::header::CACHE_CONTROL,
+                    "public, max-age=15, stale-while-revalidate=30",
+                )],
+                Json(cached),
+            )
+                .into_response();
         }
     }
 
@@ -1090,22 +1181,21 @@ pub async fn get_blog_meta(
     auth: OptionalAuthUser,
     State(pool): State<PgPool>,
 ) -> impl IntoResponse {
-    let tags = fetch_all_blog_tags(&pool).await;
-    let Some(ref user) = auth.0 else {
+    if auth.0.is_none() {
+        let cached = fetch_public_blog_meta_cached(&pool).await;
         return (
             StatusCode::OK,
-            Json(json!({
-                "status": "success",
-                "data": {
-                    "can_create": false,
-                    "can_set_global": false,
-                    "can_set_sticky": false,
-                    "admin_organizations": [],
-                    "tags": tags,
-                }
-            })),
+            [(
+                axum::http::header::CACHE_CONTROL,
+                "public, max-age=15, stale-while-revalidate=30",
+            )],
+            Json(cached),
         )
             .into_response();
+    }
+    let tags = fetch_all_blog_tags(&pool).await;
+    let Some(ref user) = auth.0 else {
+        unreachable!();
     };
 
     let is_global = is_blog_global_editor(user);

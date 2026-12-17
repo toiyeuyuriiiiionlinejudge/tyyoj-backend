@@ -31,11 +31,18 @@ const DEFAULT_HTML_SHELL: &str = r#"<!doctype html>
 
 type CachedHtmlTemplate = (Option<SystemTime>, String);
 
+type CachedManifest = (Option<SystemTime>, std::collections::HashMap<String, Vec<String>>);
+
 static INDEX_HTML_CACHE: LazyLock<RwLock<Option<CachedHtmlTemplate>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+static VITE_MANIFEST_CACHE: LazyLock<RwLock<Option<CachedManifest>>> =
     LazyLock::new(|| RwLock::new(None));
 
 static SITEMAP_CACHE: LazyLock<RwLock<Option<(Instant, String, String)>>> =
     LazyLock::new(|| RwLock::new(None));
+
+const SSR_DATA_MAX_BYTES: usize = 65_536;
 
 #[derive(Debug, Clone)]
 struct RouteSeo {
@@ -71,6 +78,251 @@ fn load_index_html_template() -> String {
         *guard = Some((mtime, loaded.clone()));
     }
     loaded
+}
+
+fn parse_vite_manifest_preloads(raw: &str) -> std::collections::HashMap<String, Vec<String>> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(parsed) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw) else {
+        return map;
+    };
+    for (entry, val) in &parsed {
+        if let Some(file) = val.get("file").and_then(|v| v.as_str()) {
+            let mut assets = Vec::with_capacity(4);
+            assets.push(format!("/{}", file.trim_start_matches('/')));
+            if let Some(imports) = val.get("imports").and_then(|v| v.as_array()) {
+                for imp in imports {
+                    if let Some(imp_key) = imp.as_str()
+                        && imp_key != "index.html"
+                        && let Some(imp_file) = parsed
+                            .get(imp_key)
+                            .and_then(|iv| iv.get("file"))
+                            .and_then(|fv| fv.as_str())
+                    {
+                        let path = format!("/{}", imp_file.trim_start_matches('/'));
+                        if !assets.contains(&path) {
+                            assets.push(path);
+                        }
+                    }
+                }
+            }
+            map.insert(entry.clone(), assets);
+        }
+    }
+    map
+}
+
+fn load_route_preloads(route_key: &str, lang: &str) -> Vec<String> {
+    let manifest_path = branding::frontend_dist_dir()
+        .join(".vite")
+        .join("manifest.json");
+    let mtime = std::fs::metadata(&manifest_path)
+        .and_then(|m| m.modified())
+        .ok();
+
+    let manifest_map = if let Ok(guard) = VITE_MANIFEST_CACHE.read()
+        && let Some((cached_mtime, ref cached_map)) = *guard
+        && cached_mtime.is_some()
+        && cached_mtime == mtime
+    {
+        cached_map.clone()
+    } else if let Ok(raw) = std::fs::read_to_string(&manifest_path) {
+        let parsed = parse_vite_manifest_preloads(&raw);
+        if mtime.is_some()
+            && let Ok(mut guard) = VITE_MANIFEST_CACHE.write()
+        {
+            *guard = Some((mtime, parsed.clone()));
+        }
+        parsed
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    let mut out = Vec::new();
+    let view_entry = match route_key {
+        "/" => Some("src/views/HomeView.tsx"),
+        "/problems" => Some("src/views/ProblemsView.tsx"),
+        "/contests" => Some("src/views/ContestsView.tsx"),
+        "/ranking" => Some("src/views/UsersView.tsx"),
+        "/blog" => Some("src/views/BlogView.tsx"),
+        "/pvp" => Some("src/views/PvpHubView.tsx"),
+        _ => None,
+    };
+    if let Some(entry) = view_entry
+        && let Some(files) = manifest_map.get(entry)
+    {
+        for f in files {
+            if f.ends_with(".js") && !out.contains(f) {
+                out.push(f.clone());
+            }
+        }
+    }
+    let locale_entry = if lang == "en" {
+        "src/context/locales/en.ts"
+    } else {
+        "src/context/locales/vi.ts"
+    };
+    if let Some(files) = manifest_map.get(locale_entry) {
+        for f in files {
+            if f.ends_with(".js") && !out.contains(f) {
+                out.push(f.clone());
+            }
+        }
+    }
+
+    let mut font_keys = vec![
+        "node_modules/@fontsource/be-vietnam-pro/files/be-vietnam-pro-latin-400-normal.woff2",
+        "node_modules/@fontsource/playfair-display/files/playfair-display-latin-500-normal.woff2",
+    ];
+    if lang == "vi" {
+        font_keys.push(
+            "node_modules/@fontsource/be-vietnam-pro/files/be-vietnam-pro-vietnamese-400-normal.woff2",
+        );
+        font_keys.push(
+            "node_modules/@fontsource/playfair-display/files/playfair-display-vietnamese-500-normal.woff2",
+        );
+    }
+    for fk in font_keys {
+        if let Some(files) = manifest_map.get(fk) {
+            for f in files {
+                if f.ends_with(".woff2") && !out.contains(f) {
+                    out.push(f.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn normalize_ssr_data_route(raw_path: &str) -> Option<&'static str> {
+    let clean = raw_path.split('?').next().unwrap_or("/");
+    let trimmed = if clean == "/index.html" {
+        "/"
+    } else if clean.len() > 1 {
+        clean.trim_end_matches('/')
+    } else {
+        "/"
+    };
+    match trimmed {
+        "/" => Some("/"),
+        "/problems" => Some("/problems"),
+        "/contests" => Some("/contests"),
+        "/ranking" | "/rankings" | "/leaderboard" | "/users" => Some("/ranking"),
+        "/blog" => Some("/blog"),
+        "/pvp" => Some("/pvp"),
+        _ => None,
+    }
+}
+
+async fn fetch_ssr_initial_payload(
+    pool: &PgPool,
+    route: &str,
+    lang: &str,
+) -> Option<serde_json::Value> {
+    let cache_key = format!(
+        "{}{}:{}:{}",
+        crate::utils::redis_cache::SSR_DATA_CACHE_PREFIX,
+        crate::api::shortnames::revision(pool).await,
+        route,
+        lang
+    );
+    if let Some(hit) =
+        crate::utils::redis_cache::cache_get_json::<serde_json::Value>(&cache_key).await
+    {
+        return Some(hit);
+    }
+
+    let data = match route {
+        "/" => {
+            let cq = crate::api::contests::PublicContestsQuery {
+                lang,
+                category: "all",
+                limit: 3,
+                offset: 0,
+                search_raw: None,
+                tag_filter: None,
+                format_filter: None,
+            };
+            let (probs_res, contests_res, blogs_res, health_res) = tokio::join!(
+                crate::api::v2_routes::fetch_public_problems_cached(pool, lang, 1, 4),
+                crate::api::contests::fetch_public_contests_cached(pool, &cq),
+                crate::api::blog::fetch_public_blog_list_cached(pool, lang, true, 3),
+                crate::api::v2_routes::fetch_public_health_summary(pool),
+            );
+            json!({
+                "problems": probs_res.and_then(|v| v.get("data").cloned()).unwrap_or_else(|| json!([])),
+                "contests": contests_res.and_then(|v| v.get("data").cloned()).unwrap_or_else(|| json!([])),
+                "blogs": blogs_res.and_then(|v| v.get("data").cloned()).unwrap_or_else(|| json!([])),
+                "online_judges": health_res.get("online_judges").cloned().unwrap_or_else(|| json!(0)),
+            })
+        }
+        "/problems" => {
+            let probs = crate::api::v2_routes::fetch_public_problems_cached(pool, lang, 1, 30).await?;
+            json!({ "problems_res": probs })
+        }
+        "/contests" => {
+            let cq = crate::api::contests::PublicContestsQuery {
+                lang,
+                category: "all",
+                limit: 50,
+                offset: 0,
+                search_raw: None,
+                tag_filter: None,
+                format_filter: None,
+            };
+            let contests = crate::api::contests::fetch_public_contests_cached(pool, &cq).await?;
+            json!({
+                "contests": contests.get("data").cloned().unwrap_or_else(|| json!([]))
+            })
+        }
+        "/ranking" => {
+            let rankings = crate::api::v2_routes::fetch_public_rankings_cached(
+                pool,
+                "overall",
+                crate::api::v2_routes::UserSortOrder::PointsDesc,
+                1,
+                25,
+                None,
+            )
+            .await?;
+            json!({ "rankings_res": rankings })
+        }
+        "/blog" => {
+            let (meta, blog_res) = tokio::join!(
+                crate::api::blog::fetch_public_blog_meta_cached(pool),
+                crate::api::blog::fetch_public_blog_list_cached(pool, lang, false, 10),
+            );
+            json!({
+                "meta": meta.get("data").cloned().unwrap_or(serde_json::Value::Null),
+                "blog_res": blog_res.unwrap_or(serde_json::Value::Null),
+            })
+        }
+        "/pvp" => {
+            let settings = crate::api::pvp::load_pvp_settings(pool).await;
+            let queue_size: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM pvp_queue_entries WHERE mode = '1v1'")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap_or(0);
+            json!({
+                "settings": settings,
+                "queue_size": queue_size,
+            })
+        }
+        _ => return None,
+    };
+
+    let envelope = json!({
+        "route": route,
+        "lang": lang,
+        "ts": Utc::now().timestamp_millis(),
+        "data": data,
+    });
+    let serialized = json_for_script(&envelope);
+    if serialized.len() > SSR_DATA_MAX_BYTES {
+        return None;
+    }
+    crate::utils::redis_cache::cache_set_json_jittered(&cache_key, &envelope, 20, 5).await;
+    Some(envelope)
 }
 
 /// Clears cached sitemap XML (used when branding or public content changes).
@@ -1148,10 +1400,12 @@ fn set_html_lang_attr(html: &str, lang: &str) -> String {
     html.to_string()
 }
 
-fn render_document_with_seo(
+fn render_document_with_seo_and_hydration(
     template: &str,
     cfg: &SiteBrandingConfig,
     seo: &RouteSeo,
+    ssr_data: Option<&serde_json::Value>,
+    modulepreloads: &[String],
 ) -> String {
     let lang = if cfg.default_locale.eq_ignore_ascii_case("en") {
         "en"
@@ -1300,7 +1554,31 @@ fn render_document_with_seo(
     let cfg_val = serde_json::to_value(cfg).unwrap_or_else(|_| json!({}));
     head_inject.push_str("    <script id=\"tyyoj-site-config\" type=\"application/json\">");
     head_inject.push_str(&json_for_script(&cfg_val));
-    head_inject.push_str("</script>\n  ");
+    head_inject.push_str("</script>\n");
+
+    if let Some(payload) = ssr_data {
+        let serialized = json_for_script(payload);
+        if serialized.len() <= SSR_DATA_MAX_BYTES {
+            head_inject.push_str("    <script id=\"tyyoj-ssr-data\" type=\"application/json\">");
+            head_inject.push_str(&serialized);
+            head_inject.push_str("</script>\n");
+        }
+    }
+
+    for href in modulepreloads {
+        if href.ends_with(".woff2") {
+            head_inject.push_str(&format!(
+                "    <link rel=\"preload\" as=\"font\" type=\"font/woff2\" crossorigin href=\"{}\" />\n",
+                escape_html(href)
+            ));
+        } else {
+            head_inject.push_str(&format!(
+                "    <link rel=\"modulepreload\" href=\"{}\" />\n",
+                escape_html(href)
+            ));
+        }
+    }
+    head_inject.push_str("  ");
 
     if let Some(head_close) = html.to_ascii_lowercase().find("</head>") {
         html.insert_str(head_close, &head_inject);
@@ -1573,7 +1851,17 @@ pub async fn serve_sitemap_xml(State(pool): State<PgPool>) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// Renders HTML shell with route-specific SEO `<head>`, JSON-LD, and inline branding JSON.
+#[cfg(test)]
+fn render_document_with_seo(
+    template: &str,
+    cfg: &SiteBrandingConfig,
+    seo: &RouteSeo,
+) -> String {
+    render_document_with_seo_and_hydration(template, cfg, seo, None, &[])
+}
+
+/// Renders HTML shell with route-specific SEO `<head>`, JSON-LD, inline branding JSON,
+/// and compact SSR initial catalog hydration for anonymous requests.
 pub async fn render_ssr_html(State(pool): State<PgPool>, req: Request<Body>) -> Response {
     let path = req.uri().path().to_string();
 
@@ -1589,9 +1877,39 @@ pub async fn render_ssr_html(State(pool): State<PgPool>, req: Request<Body>) -> 
 
     let cfg = branding::get_site_branding(&pool).await;
     let authenticated = request_looks_authenticated(req.headers());
-    let seo = resolve_route_seo(&pool, &cfg, &path, authenticated).await;
+    let ssr_route = if !authenticated {
+        normalize_ssr_data_route(&path)
+    } else {
+        None
+    };
+    let lang = if cfg.default_locale.eq_ignore_ascii_case("en") {
+        "en"
+    } else {
+        "vi"
+    };
+
+    let (seo, ssr_data) = tokio::join!(
+        resolve_route_seo(&pool, &cfg, &path, authenticated),
+        async {
+            if let Some(route) = ssr_route {
+                fetch_ssr_initial_payload(&pool, route, lang).await
+            } else {
+                None
+            }
+        }
+    );
+
+    let preloads = ssr_route
+        .map(|route| load_route_preloads(route, lang))
+        .unwrap_or_default();
     let template = load_index_html_template();
-    let html = render_document_with_seo(&template, &cfg, &seo);
+    let html = render_document_with_seo_and_hydration(
+        &template,
+        &cfg,
+        &seo,
+        ssr_data.as_ref().filter(|_| seo.status == StatusCode::OK),
+        &preloads,
+    );
 
     Response::builder()
         .status(seo.status)
@@ -1652,5 +1970,74 @@ mod tests {
         assert!(rendered.contains(r#"href="https://oj.example.com/problem/TWOSUM""#));
         assert!(rendered.contains(r#"id="tyyoj-site-config" type="application/json""#));
         assert!(rendered.contains(r#"application/ld+json"#));
+    }
+
+    #[test]
+    fn embeds_escaped_ssr_data_within_size_cap_and_modulepreloads() {
+        let cfg = SiteBrandingConfig::default();
+        let seo = RouteSeo {
+            status: StatusCode::OK,
+            title: "Blog — TYYOJ".to_string(),
+            description: "Articles".to_string(),
+            canonical_path: "/blog".to_string(),
+            og_type: "website",
+            og_image: None,
+            noindex: false,
+            json_ld: None,
+            noscript_heading: "Blog".to_string(),
+        };
+        let payload = json!({
+            "route": "/blog",
+            "lang": "vi",
+            "ts": 1234,
+            "data": { "evil": "</script><img src=x>" }
+        });
+        let preloads = vec!["/assets/BlogView-abc.js".to_string()];
+        let html = render_document_with_seo_and_hydration(
+            DEFAULT_HTML_SHELL,
+            &cfg,
+            &seo,
+            Some(&payload),
+            &preloads,
+        );
+        assert!(html.contains(r#"id="tyyoj-ssr-data" type="application/json""#));
+        assert!(!html.contains("</script><img"));
+        assert!(html.contains(r#"rel="modulepreload" href="/assets/BlogView-abc.js""#));
+
+        let huge = json!({
+            "route": "/blog",
+            "data": "x".repeat(SSR_DATA_MAX_BYTES + 500)
+        });
+        let omitted = render_document_with_seo_and_hydration(
+            DEFAULT_HTML_SHELL,
+            &cfg,
+            &seo,
+            Some(&huge),
+            &[],
+        );
+        assert!(!omitted.contains(r#"id="tyyoj-ssr-data""#));
+    }
+
+    #[test]
+    fn parses_vite_manifest_imports_for_preloads() {
+        let raw = r#"{
+            "src/views/BlogView.tsx": {
+                "file": "assets/BlogView-123.js",
+                "imports": ["_shared.js"]
+            },
+            "_shared.js": {
+                "file": "assets/shared-456.js"
+            }
+        }"#;
+        let map = parse_vite_manifest_preloads(raw);
+        assert_eq!(
+            map.get("src/views/BlogView.tsx").unwrap(),
+            &vec![
+                "/assets/BlogView-123.js".to_string(),
+                "/assets/shared-456.js".to_string(),
+            ]
+        );
+        assert_eq!(normalize_ssr_data_route("/rankings"), Some("/ranking"));
+        assert_eq!(normalize_ssr_data_route("/unknown"), None);
     }
 }

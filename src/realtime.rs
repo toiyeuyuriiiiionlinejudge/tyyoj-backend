@@ -505,6 +505,9 @@ pub fn emit_scoreboard_update(contest_key: &str) {
 }
 
 pub fn emit_contest_update(contest_key: Option<&str>, action: &str) {
+    tokio::spawn(async {
+        crate::utils::redis_cache::invalidate_contests_cache().await;
+    });
     let mut rooms = vec!["contests_feed".to_string()];
     if let Some(ck) = contest_key {
         rooms.push(format!("contest:{}", ck));

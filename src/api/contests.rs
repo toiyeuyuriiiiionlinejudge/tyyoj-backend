@@ -1720,6 +1720,311 @@ async fn apply_rating_for_contest_id_inner(
 // PUBLIC / CONTESTANT ENDPOINTS
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct ContestRowFlags {
+    is_authenticated: bool,
+    can_edit: bool,
+    is_organizer: bool,
+    can_rate: bool,
+    can_clone: bool,
+    can_publish_problems: bool,
+}
+
+fn map_contest_list_row(
+    c: &sqlx::postgres::PgRow,
+    now: DateTime<Utc>,
+    flags: ContestRowFlags,
+) -> serde_json::Value {
+    let cid: i32 = c.get("id");
+    let org_id: Option<i64> = c.get("organization_id");
+    let start_t: DateTime<Utc> = c.get("start_time");
+    let end_t: DateTime<Utc> = c.get("end_time");
+    let access_code: String = c.get("access_code");
+    let status_str = if now < start_t {
+        "upcoming"
+    } else if now <= end_t {
+        "active"
+    } else {
+        "past"
+    };
+
+    let mut item = serde_json::Map::new();
+    item.insert("id".into(), serde_json::json!(cid));
+    item.insert(
+        "contestid".into(),
+        serde_json::json!(c.get::<String, _>("contestid")),
+    );
+    item.insert("key".into(), serde_json::json!(c.get::<String, _>("key")));
+    item.insert(
+        "name".into(),
+        serde_json::json!(c.get::<String, _>("localized_name")),
+    );
+    item.insert(
+        "description".into(),
+        serde_json::json!(c.get::<String, _>("localized_description")),
+    );
+    item.insert(
+        "summary".into(),
+        serde_json::json!(c.get::<String, _>("summary")),
+    );
+    item.insert(
+        "tags".into(),
+        serde_json::json!(c.get::<Vec<String>, _>("tags")),
+    );
+    item.insert("start_time".into(), serde_json::json!(start_t));
+    item.insert("end_time".into(), serde_json::json!(end_t));
+    item.insert(
+        "registration_start".into(),
+        serde_json::json!(c.get::<Option<DateTime<Utc>>, _>("registration_start")),
+    );
+    item.insert(
+        "registration_end".into(),
+        serde_json::json!(c.get::<Option<DateTime<Utc>>, _>("registration_end")),
+    );
+    item.insert(
+        "time_limit_seconds".into(),
+        serde_json::json!(c.get::<Option<f64>, _>("time_limit_seconds")),
+    );
+    item.insert(
+        "format".into(),
+        serde_json::json!(c.get::<String, _>("format")),
+    );
+    item.insert(
+        "format_name".into(),
+        serde_json::json!(c.get::<String, _>("format_name")),
+    );
+    item.insert(
+        "is_frozen".into(),
+        serde_json::json!(c.get::<bool, _>("is_frozen")),
+    );
+    item.insert(
+        "frozen_last_minutes".into(),
+        serde_json::json!(c.get::<i32, _>("frozen_last_minutes")),
+    );
+    item.insert(
+        "points_precision".into(),
+        serde_json::json!(c.get::<i16, _>("points_precision")),
+    );
+    item.insert(
+        "enable_pretests".into(),
+        serde_json::json!(
+            c.get::<bool, _>("enable_pretests") || c.get::<bool, _>("run_pretests_only")
+        ),
+    );
+    item.insert(
+        "auto_system_test".into(),
+        serde_json::json!(c.get::<bool, _>("auto_system_test")),
+    );
+    item.insert(
+        "count_pretest_points".into(),
+        serde_json::json!(c.get::<bool, _>("count_pretest_points")),
+    );
+    item.insert(
+        "system_test_status".into(),
+        serde_json::json!(c.get::<String, _>("system_test_status")),
+    );
+    item.insert(
+        "system_test_total".into(),
+        serde_json::json!(c.get::<i32, _>("system_test_total")),
+    );
+    item.insert(
+        "system_test_completed".into(),
+        serde_json::json!(c.get::<i32, _>("system_test_completed")),
+    );
+    item.insert(
+        "is_rated".into(),
+        serde_json::json!(c.get::<bool, _>("is_rated")),
+    );
+    item.insert(
+        "is_public".into(),
+        serde_json::json!(c.get::<bool, _>("is_public")),
+    );
+    item.insert(
+        "is_private".into(),
+        serde_json::json!(c.get::<bool, _>("is_private")),
+    );
+    item.insert(
+        "is_private_users".into(),
+        serde_json::json!(c.get::<bool, _>("is_private_users")),
+    );
+    item.insert(
+        "is_organization_private".into(),
+        serde_json::json!(c.get::<bool, _>("is_organization_private")),
+    );
+    item.insert("organization_id".into(), serde_json::json!(org_id));
+    item.insert(
+        "org_short_name".into(),
+        serde_json::json!(c.get::<Option<String>, _>("org_short_name")),
+    );
+    item.insert(
+        "org_name".into(),
+        serde_json::json!(c.get::<Option<String>, _>("org_name")),
+    );
+    item.insert(
+        "access_code_required".into(),
+        serde_json::json!(!access_code.is_empty()),
+    );
+    item.insert(
+        "disallow_virtual".into(),
+        serde_json::json!(c.get::<bool, _>("disallow_virtual")),
+    );
+    item.insert(
+        "pinned".into(),
+        serde_json::json!(c.get::<bool, _>("pinned")),
+    );
+    item.insert(
+        "og_image".into(),
+        serde_json::json!(c.get::<String, _>("og_image")),
+    );
+    item.insert(
+        "logo_override_image".into(),
+        serde_json::json!(c.get::<String, _>("logo_override_image")),
+    );
+    item.insert(
+        "participant_count".into(),
+        serde_json::json!(c.get::<i64, _>("participant_count")),
+    );
+    item.insert(
+        "is_authenticated".into(),
+        serde_json::json!(flags.is_authenticated),
+    );
+    item.insert(
+        "is_registered".into(),
+        serde_json::json!(flags.is_authenticated && c.get::<bool, _>("is_registered")),
+    );
+    item.insert("is_organizer".into(), serde_json::json!(flags.is_organizer));
+    item.insert(
+        "spectate".into(),
+        serde_json::json!(flags.is_authenticated && c.get::<bool, _>("is_spectate")),
+    );
+    item.insert("status".into(), serde_json::json!(status_str));
+    item.insert("can_edit".into(), serde_json::json!(flags.can_edit));
+    item.insert(
+        "can_manage_translations".into(),
+        serde_json::json!(flags.can_edit),
+    );
+    item.insert("can_clone".into(), serde_json::json!(flags.can_clone));
+    item.insert("can_rate".into(), serde_json::json!(flags.can_rate));
+    item.insert(
+        "can_view_all_problems".into(),
+        serde_json::json!(flags.is_organizer),
+    );
+    item.insert(
+        "can_download_data".into(),
+        serde_json::json!(flags.is_organizer),
+    );
+    item.insert(
+        "can_publish_problems".into(),
+        serde_json::json!(flags.can_publish_problems),
+    );
+    item.insert(
+        "can_post_announcement".into(),
+        serde_json::json!(flags.is_organizer),
+    );
+    item.insert(
+        "can_answer_clarification".into(),
+        serde_json::json!(flags.is_organizer),
+    );
+    serde_json::Value::Object(item)
+}
+
+/// Parameters for cached anonymous public contest listings shared with SSR hydration.
+pub struct PublicContestsQuery<'a> {
+    pub lang: &'a str,
+    pub category: &'a str,
+    pub limit: i64,
+    pub offset: i64,
+    pub search_raw: Option<&'a str>,
+    pub tag_filter: Option<&'a str>,
+    pub format_filter: Option<&'a str>,
+}
+
+/// Cached anonymous public contest listing shared between `/api/v2/contests` and SSR hydration.
+pub async fn fetch_public_contests_cached(
+    pool: &PgPool,
+    q: &PublicContestsQuery<'_>,
+) -> Option<serde_json::Value> {
+    let sig = format!(
+        "c={}|l={}|lim={}|off={}|s={}|t={}|f={}",
+        q.category,
+        q.lang,
+        q.limit,
+        q.offset,
+        q.search_raw.unwrap_or(""),
+        q.tag_filter.unwrap_or(""),
+        q.format_filter.unwrap_or("")
+    );
+    let cache_key = format!(
+        "{}{}:{}",
+        crate::utils::redis_cache::CONTESTS_LIST_CACHE_PREFIX,
+        super::shortnames::revision(pool).await,
+        crate::utils::redis_cache::sha256_hex(&sig)
+    );
+    let search_pattern = q
+        .search_raw
+        .map(|s| format!("%{}%", escape_like_pattern(s)));
+
+    crate::utils::redis_cache::coalesce_cached(&cache_key, || async move {
+        let rows = sqlx::query(
+            r#"
+            SELECT c.id, c.contestid, c.key,
+                   COALESCE(ct.name, c.name) AS localized_name,
+                   COALESCE(ct.description, c.description) AS localized_description,
+                   c.summary, c.tags, c.start_time, c.end_time, c.registration_start, c.registration_end,
+                   c.time_limit_seconds, c.format, c.format_name, c.is_frozen, c.frozen_last_minutes,
+                   c.points_precision, c.is_rated, c.run_pretests_only, c.enable_pretests,
+                   c.auto_system_test, c.count_pretest_points, c.system_test_status,
+                   c.system_test_total, c.system_test_completed,
+                   c.is_public, c.is_private, c.is_private_users,
+                   c.is_organization_private, c.organization_id::bigint AS organization_id, c.access_code, c.disallow_virtual,
+                   c.pinned, c.og_image, c.logo_override_image,
+                   o.short_name AS org_short_name, o.name AS org_name,
+                   (SELECT COUNT(*) FROM contest_registrations cr WHERE active_participant(cr.contest_id,cr.user_id) AND cr.contest_id = c.id AND COALESCE(cr.spectate, FALSE) = FALSE) AS participant_count,
+                   FALSE AS is_registered,
+                   FALSE AS is_spectate
+            FROM contests c
+            LEFT JOIN judge_contesttranslation ct ON ct.contest_id = c.id AND ct.lang = $1
+            LEFT JOIN organizations o ON o.id = c.organization_id
+            WHERE c.deleted_at IS NULL
+              AND (c.is_public = TRUE AND c.is_private = FALSE AND c.is_private_users = FALSE AND c.is_organization_private = FALSE)
+              AND ($2::text IS NULL OR COALESCE(ct.name, c.name) ILIKE $2 ESCAPE '\' OR c.key ILIKE $2 ESCAPE '\' OR c.summary ILIKE $2 ESCAPE '\')
+              AND ($3::text IS NULL OR $3 = ANY(c.tags))
+              AND ($4::text IS NULL OR LOWER(c.format_name) = $4 OR LOWER(c.format) = $4)
+              AND (
+                  $5 = 'all'
+                  OR ($5 = 'active' AND c.start_time <= NOW() AND c.end_time >= NOW())
+                  OR ($5 = 'upcoming' AND c.start_time > NOW())
+                  OR ($5 = 'past' AND c.end_time < NOW())
+              )
+            ORDER BY c.pinned DESC, c.start_time DESC, c.id DESC
+            LIMIT $6 OFFSET $7
+            "#,
+        )
+        .bind(q.lang)
+        .bind(search_pattern.as_deref())
+        .bind(q.tag_filter)
+        .bind(q.format_filter)
+        .bind(q.category)
+        .bind(q.limit)
+        .bind(q.offset)
+        .fetch_all(pool)
+        .await
+        .ok()?;
+
+        let now = Utc::now();
+        let data: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|c| map_contest_list_row(c, now, ContestRowFlags::default()))
+            .collect();
+        Some((
+            serde_json::json!({ "status": "success", "lang": q.lang, "data": data }),
+            20,
+            10,
+        ))
+    })
+    .await
+}
+
 /// `GET /api/v2/contests`: List contests visible to requester with status filtering and localization.
 pub async fn list_contests(
     OptionalAuthUser(auth_user): OptionalAuthUser,
@@ -1744,12 +2049,12 @@ pub async fn list_contests(
         .unwrap_or(false);
 
     let (_page, limit, offset) = pagination_bounds(params.page, params.limit, 50, 200);
-    let search_pattern = params
+    let search_clean = params
         .search
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("%{}%", escape_like_pattern(s)));
+        .filter(|s| !s.is_empty());
+    let search_pattern = search_clean.map(|s| format!("%{}%", escape_like_pattern(s)));
     let tag_filter = params
         .tag
         .as_deref()
@@ -1768,6 +2073,32 @@ pub async fn list_contests(
         .map(str::trim)
         .unwrap_or("all")
         .to_lowercase();
+
+    if auth_user.is_none()
+        && let Some(cached) = fetch_public_contests_cached(
+            &pool,
+            &PublicContestsQuery {
+                lang: &lang,
+                category: &category,
+                limit,
+                offset,
+                search_raw: search_clean,
+                tag_filter: tag_filter.as_deref(),
+                format_filter: format_filter.as_deref(),
+            },
+        )
+        .await
+    {
+        return (
+            StatusCode::OK,
+            [(
+                axum::http::header::CACHE_CONTROL,
+                "public, max-age=15, stale-while-revalidate=30",
+            )],
+            Json(cached),
+        )
+            .into_response();
+    }
 
     let rows = sqlx::query(
         r#"
@@ -1837,16 +2168,6 @@ pub async fn list_contests(
             for c in list {
                 let cid: i32 = c.get("id");
                 let org_id: Option<i64> = c.get("organization_id");
-                let start_t: DateTime<Utc> = c.get("start_time");
-                let end_t: DateTime<Utc> = c.get("end_time");
-                let access_code: String = c.get("access_code");
-                let status_str = if now < start_t {
-                    "upcoming"
-                } else if now <= end_t {
-                    "active"
-                } else {
-                    "past"
-                };
                 let is_authenticated = auth_user.is_some();
                 let can_edit = if let Some(ref u) = auth_user {
                     can_user_edit_contest(&pool, cid, org_id, u).await
@@ -1871,179 +2192,18 @@ pub async fn list_contests(
                             || u.has_perm("edit_all_problem")
                             || u.has_perm("change_public_visibility")
                     });
-                let mut item = serde_json::Map::new();
-                item.insert("id".into(), serde_json::json!(cid));
-                item.insert("contestid".into(), serde_json::json!(c.get::<String, _>("contestid")));
-                item.insert("key".into(), serde_json::json!(c.get::<String, _>("key")));
-                item.insert(
-                    "name".into(),
-                    serde_json::json!(c.get::<String, _>("localized_name")),
-                );
-                item.insert(
-                    "description".into(),
-                    serde_json::json!(c.get::<String, _>("localized_description")),
-                );
-                item.insert(
-                    "summary".into(),
-                    serde_json::json!(c.get::<String, _>("summary")),
-                );
-                item.insert(
-                    "tags".into(),
-                    serde_json::json!(c.get::<Vec<String>, _>("tags")),
-                );
-                item.insert("start_time".into(), serde_json::json!(start_t));
-                item.insert("end_time".into(), serde_json::json!(end_t));
-                item.insert(
-                    "registration_start".into(),
-                    serde_json::json!(c.get::<Option<DateTime<Utc>>, _>("registration_start")),
-                );
-                item.insert(
-                    "registration_end".into(),
-                    serde_json::json!(c.get::<Option<DateTime<Utc>>, _>("registration_end")),
-                );
-                item.insert(
-                    "time_limit_seconds".into(),
-                    serde_json::json!(c.get::<Option<f64>, _>("time_limit_seconds")),
-                );
-                item.insert(
-                    "format".into(),
-                    serde_json::json!(c.get::<String, _>("format")),
-                );
-                item.insert(
-                    "format_name".into(),
-                    serde_json::json!(c.get::<String, _>("format_name")),
-                );
-                item.insert(
-                    "is_frozen".into(),
-                    serde_json::json!(c.get::<bool, _>("is_frozen")),
-                );
-                item.insert(
-                    "frozen_last_minutes".into(),
-                    serde_json::json!(c.get::<i32, _>("frozen_last_minutes")),
-                );
-                item.insert(
-                    "points_precision".into(),
-                    serde_json::json!(c.get::<i16, _>("points_precision")),
-                );
-                item.insert(
-                    "enable_pretests".into(),
-                    serde_json::json!(
-                        c.get::<bool, _>("enable_pretests")
-                            || c.get::<bool, _>("run_pretests_only")
-                    ),
-                );
-                item.insert(
-                    "auto_system_test".into(),
-                    serde_json::json!(c.get::<bool, _>("auto_system_test")),
-                );
-                item.insert(
-                    "count_pretest_points".into(),
-                    serde_json::json!(c.get::<bool, _>("count_pretest_points")),
-                );
-                item.insert(
-                    "system_test_status".into(),
-                    serde_json::json!(c.get::<String, _>("system_test_status")),
-                );
-                item.insert(
-                    "system_test_total".into(),
-                    serde_json::json!(c.get::<i32, _>("system_test_total")),
-                );
-                item.insert(
-                    "system_test_completed".into(),
-                    serde_json::json!(c.get::<i32, _>("system_test_completed")),
-                );
-                item.insert(
-                    "is_rated".into(),
-                    serde_json::json!(c.get::<bool, _>("is_rated")),
-                );
-                item.insert(
-                    "is_public".into(),
-                    serde_json::json!(c.get::<bool, _>("is_public")),
-                );
-                item.insert(
-                    "is_private".into(),
-                    serde_json::json!(c.get::<bool, _>("is_private")),
-                );
-                item.insert(
-                    "is_private_users".into(),
-                    serde_json::json!(c.get::<bool, _>("is_private_users")),
-                );
-                item.insert(
-                    "is_organization_private".into(),
-                    serde_json::json!(c.get::<bool, _>("is_organization_private")),
-                );
-                item.insert("organization_id".into(), serde_json::json!(org_id));
-                item.insert(
-                    "org_short_name".into(),
-                    serde_json::json!(c.get::<Option<String>, _>("org_short_name")),
-                );
-                item.insert(
-                    "org_name".into(),
-                    serde_json::json!(c.get::<Option<String>, _>("org_name")),
-                );
-                item.insert(
-                    "access_code_required".into(),
-                    serde_json::json!(!access_code.is_empty()),
-                );
-                item.insert(
-                    "disallow_virtual".into(),
-                    serde_json::json!(c.get::<bool, _>("disallow_virtual")),
-                );
-                item.insert(
-                    "pinned".into(),
-                    serde_json::json!(c.get::<bool, _>("pinned")),
-                );
-                item.insert(
-                    "og_image".into(),
-                    serde_json::json!(c.get::<String, _>("og_image")),
-                );
-                item.insert(
-                    "logo_override_image".into(),
-                    serde_json::json!(c.get::<String, _>("logo_override_image")),
-                );
-                item.insert(
-                    "participant_count".into(),
-                    serde_json::json!(c.get::<i64, _>("participant_count")),
-                );
-                item.insert(
-                    "is_authenticated".into(),
-                    serde_json::json!(is_authenticated),
-                );
-                item.insert(
-                    "is_registered".into(),
-                    serde_json::json!(is_authenticated && c.get::<bool, _>("is_registered")),
-                );
-                item.insert("is_organizer".into(), serde_json::json!(is_organizer));
-                item.insert(
-                    "spectate".into(),
-                    serde_json::json!(is_authenticated && c.get::<bool, _>("is_spectate")),
-                );
-                item.insert("status".into(), serde_json::json!(status_str));
-                item.insert("can_edit".into(), serde_json::json!(can_edit));
-                item.insert(
-                    "can_manage_translations".into(),
-                    serde_json::json!(can_edit),
-                );
-                item.insert("can_clone".into(), serde_json::json!(can_clone));
-                item.insert("can_rate".into(), serde_json::json!(can_rate));
-                item.insert(
-                    "can_view_all_problems".into(),
-                    serde_json::json!(is_organizer),
-                );
-                item.insert("can_download_data".into(), serde_json::json!(is_organizer));
-                item.insert(
-                    "can_publish_problems".into(),
-                    serde_json::json!(can_publish_problems),
-                );
-                item.insert(
-                    "can_post_announcement".into(),
-                    serde_json::json!(is_organizer),
-                );
-                item.insert(
-                    "can_answer_clarification".into(),
-                    serde_json::json!(is_organizer),
-                );
-                data.push(serde_json::Value::Object(item));
+                data.push(map_contest_list_row(
+                    &c,
+                    now,
+                    ContestRowFlags {
+                        is_authenticated,
+                        can_edit,
+                        is_organizer,
+                        can_rate,
+                        can_clone,
+                        can_publish_problems,
+                    },
+                ));
             }
             Json(serde_json::json!({ "status": "success", "lang": lang, "data": data }))
                 .into_response()

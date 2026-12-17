@@ -176,4 +176,4 @@ pub fn create_api_router(pool: PgPool) -> Router {
         .fallback_service(crate::seo::render_ssr_html.with_state(pool))
 }
 mod problem_access;
-mod shortnames;
+pub(crate) mod shortnames;
