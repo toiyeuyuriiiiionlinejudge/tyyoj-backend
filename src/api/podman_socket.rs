@@ -15,6 +15,90 @@ const SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SOCKET_OP_TIMEOUT: Duration = Duration::from_secs(15);
 const SOCKET_PULL_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Checks whether a Podman network name matches `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
+pub fn is_valid_podman_network_name(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn strip_matching_quotes(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        t[1..t.len() - 1].trim()
+    } else {
+        t
+    }
+}
+
+fn extract_compose_fallback(template: &str) -> Option<&str> {
+    let inner = template.strip_prefix("${")?.strip_suffix('}')?;
+    let sep_idx = inner.find(":-").map(|i| (i, 2)).or_else(|| inner.find('-').map(|i| (i, 1)));
+    let (idx, len) = sep_idx?;
+    let fallback = strip_matching_quotes(&inner[idx + len..]);
+    if fallback.is_empty() || fallback.contains("${") || fallback.contains('}') {
+        return None;
+    }
+    Some(fallback)
+}
+
+/// Sanitizes an optional environment value, resolving unexpanded `${VAR:-fallback}` literals.
+pub fn sanitize_env_value(key: &str, raw: Option<&str>, default_val: &str) -> String {
+    let Some(raw_str) = raw else {
+        return default_val.to_string();
+    };
+    let cleaned = strip_matching_quotes(raw_str);
+    if cleaned.is_empty() {
+        return default_val.to_string();
+    }
+    if cleaned.contains("${") || cleaned.contains('}') {
+        let resolved = extract_compose_fallback(cleaned)
+            .unwrap_or(default_val)
+            .to_string();
+        tracing::warn!(
+            env_key = %key,
+            raw_value = %cleaned,
+            resolved = %resolved,
+            "Unexpanded compose template in environment variable; using safe fallback"
+        );
+        return resolved;
+    }
+    cleaned.to_string()
+}
+
+/// Reads an environment variable and strips quotes/unexpanded `${...}` compose syntax safely.
+pub fn resolve_sanitized_env(key: &str, default_val: &str) -> String {
+    let raw = std::env::var(key).ok();
+    sanitize_env_value(key, raw.as_deref(), default_val)
+}
+
+/// Sanitizes and validates a Podman network name against `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
+pub fn resolve_sanitized_network_name(
+    key: &str,
+    raw: Option<&str>,
+    default_val: &str,
+) -> String {
+    let candidate = sanitize_env_value(key, raw, default_val);
+    if is_valid_podman_network_name(&candidate) {
+        candidate
+    } else {
+        tracing::warn!(
+            env_key = %key,
+            candidate = %candidate,
+            fallback = %default_val,
+            "Invalid Podman network name detected; using safe default"
+        );
+        default_val.to_string()
+    }
+}
+
 /// Structured diagnostic error captured at an exact Podman lifecycle step.
 #[derive(Debug, Clone)]
 pub struct PodmanOpError {
@@ -1539,6 +1623,12 @@ pub async fn inspect_local_image_id(cli_bin: &str, image: &str) -> Option<String
 
 /// Inspects the running backend container via socket/CLI to discover host volume for `/var/problems`.
 pub async fn resolve_backend_problems_volume(cli_bin: &str) -> String {
+    if let Ok(raw) = std::env::var("TYYOJ_PROBLEMS_VOLUME") {
+        let sanitized = sanitize_env_value("TYYOJ_PROBLEMS_VOLUME", Some(&raw), "");
+        if !sanitized.is_empty() {
+            return sanitized;
+        }
+    }
     if Path::new("/run/.containerenv").exists() {
         let mut candidates = Vec::new();
         if let Ok(h) = std::env::var("HOSTNAME") {
@@ -1583,11 +1673,17 @@ pub async fn resolve_backend_problems_volume(cli_bin: &str) -> String {
 
 /// Inspects the running backend container via socket/CLI to discover primary bridge network.
 pub async fn resolve_backend_network(cli_bin: &str) -> String {
-    if let Ok(explicit) = std::env::var("TYYOJ_PROD_NETWORK") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
+    let default_net = if let Ok(env_val) = std::env::var("TYYOJ_ENV")
+        && env_val.trim().eq_ignore_ascii_case("test")
+    {
+        "tyyoj-net-test"
+    } else {
+        "tyyoj-net-prod"
+    };
+    if let Ok(explicit) = std::env::var("TYYOJ_PROD_NETWORK")
+        && !explicit.trim().is_empty()
+    {
+        return resolve_sanitized_network_name("TYYOJ_PROD_NETWORK", Some(&explicit), default_net);
     }
     if Path::new("/run/.containerenv").exists() {
         for preset in ["tyyoj-net-prod", "tyyoj-net", "tyyoj-net-test"] {
@@ -1602,15 +1698,22 @@ pub async fn resolve_backend_network(cli_bin: &str) -> String {
             }
         }
     }
-    if let Ok(env_val) = std::env::var("TYYOJ_ENV")
-        && env_val.trim().eq_ignore_ascii_case("test")
-    {
-        return "tyyoj-net-test".to_string();
-    }
-    "tyyoj-net-prod".to_string()
+    default_net.to_string()
 }
 
 async fn ensure_socket_network(sock: &Path, network: &str, internal: bool) -> PodmanOpResult<()> {
+    if !is_valid_podman_network_name(network) {
+        return Err(Box::new(PodmanOpError {
+            status: StatusCode::BAD_REQUEST,
+            step: "validate_network".to_string(),
+            exit_code: None,
+            stderr: format!("Invalid Podman network name: {network}"),
+            stdout: String::new(),
+            admin_detail: format!("Refusing to create invalid Podman network '{network}'"),
+            user_summary: format!("Invalid Podman network name '{network}'."),
+            hint: "Set TYYOJ_IDE_NETWORK / TYYOJ_PROD_NETWORK to a concrete [a-zA-Z0-9][a-zA-Z0-9_.-]* name.".to_string(),
+        }));
+    }
     let check_path = format!("/networks/{}", percent_encode_component(network));
     let check = socket_http_request(
         sock,
@@ -2187,5 +2290,51 @@ mod tests {
         framed.extend_from_slice(msg);
         assert_eq!(decode_docker_log_stream(&framed), "INF Tunnel started\n");
         assert_eq!(decode_docker_log_stream(b"plain line\n"), "plain line\n");
+    }
+
+    #[test]
+    fn sanitizes_unexpanded_network_and_image_placeholders() {
+        assert_eq!(
+            resolve_sanitized_network_name(
+                "TYYOJ_IDE_NETWORK",
+                Some("${TYYOJ_IDE_NETWORK:-tyyoj-ide-net}"),
+                "tyyoj-ide-net",
+            ),
+            "tyyoj-ide-net"
+        );
+        assert_eq!(
+            resolve_sanitized_network_name(
+                "TYYOJ_PROD_NETWORK",
+                Some("${TYYOJ_PROD_NETWORK:-tyyoj-net-prod}"),
+                "tyyoj-net-prod",
+            ),
+            "tyyoj-net-prod"
+        );
+        assert_eq!(
+            sanitize_env_value(
+                "TYYOJ_IDE_RUNNER_IMAGE",
+                Some("${TYYOJ_IDE_RUNNER_IMAGE:-localhost/tyyoj-ide-runner:latest}"),
+                "localhost/tyyoj-ide-runner:latest",
+            ),
+            "localhost/tyyoj-ide-runner:latest"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_network_names_and_preserves_valid_custom_names() {
+        for bad in ["bad name!", "", "${UNSET}", "\"${UNSET}\"", "-leading-dash"] {
+            assert_eq!(
+                resolve_sanitized_network_name("TYYOJ_IDE_NETWORK", Some(bad), "tyyoj-ide-net"),
+                "tyyoj-ide-net"
+            );
+        }
+        assert_eq!(
+            resolve_sanitized_network_name(
+                "TYYOJ_IDE_NETWORK",
+                Some("  \"custom-ide-net_1\"  "),
+                "tyyoj-ide-net",
+            ),
+            "custom-ide-net_1"
+        );
     }
 }

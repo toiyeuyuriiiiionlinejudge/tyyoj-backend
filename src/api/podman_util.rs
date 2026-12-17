@@ -28,11 +28,7 @@ struct RuntimeNetworkTarget {
 
 /// Resolves the Podman CLI binary path (`TYYOJ_PODMAN_BIN` or `"podman"`).
 pub fn podman_bin() -> String {
-    std::env::var("TYYOJ_PODMAN_BIN")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "podman".to_string())
+    super::podman_socket::resolve_sanitized_env("TYYOJ_PODMAN_BIN", "podman")
 }
 
 /// Returns the deterministic Podman container name for a judge (`tyyoj-judge-<name>`).
@@ -267,7 +263,25 @@ pub async fn resolve_cloudflared_network_target_async() -> CloudflaredNetworkTar
     let net_override = std::env::var("CLOUDFLARED_NETWORK")
         .ok()
         .filter(|v| !v.trim().is_empty())
-        .or_else(|| std::env::var("TYYOJ_CLOUDFLARED_NETWORK").ok());
+        .map(|v| {
+            super::podman_socket::resolve_sanitized_network_name(
+                "CLOUDFLARED_NETWORK",
+                Some(&v),
+                "tyyoj-net-prod",
+            )
+        })
+        .or_else(|| {
+            std::env::var("TYYOJ_CLOUDFLARED_NETWORK")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| {
+                    super::podman_socket::resolve_sanitized_network_name(
+                        "TYYOJ_CLOUDFLARED_NETWORK",
+                        Some(&v),
+                        "tyyoj-net-prod",
+                    )
+                })
+        });
 
     let names = super::podman_socket::list_running_container_names(&bin).await;
     let ps_stdout = names.join("\n");

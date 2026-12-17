@@ -5,8 +5,9 @@ use super::podman_socket::{
     ManagedContainerSpec, inspect_container, inspect_container_env_value,
     inspect_container_raw_json, inspect_local_image_id, is_ide_runner_container_summary,
     list_all_containers, provision_managed_container, resolve_backend_network,
-    resolve_backend_problems_volume, restart_existing_container, stop_and_remove_container,
-    stop_existing_container, verify_podman_runtime_available,
+    resolve_backend_problems_volume, resolve_sanitized_env, resolve_sanitized_network_name,
+    restart_existing_container, stop_and_remove_container, stop_existing_container,
+    verify_podman_runtime_available,
 };
 use super::podman_util::{judge_container_name, podman_bin};
 use crate::audit::{AuditLogInput, record_admin_audit_best_effort};
@@ -87,27 +88,16 @@ pub fn clamp_ide_resources(
 }
 
 pub fn default_judge_image() -> String {
-    std::env::var("TYYOJ_JUDGE_IMAGE")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_JUDGE_IMAGE.to_string())
+    resolve_sanitized_env("TYYOJ_JUDGE_IMAGE", DEFAULT_JUDGE_IMAGE)
 }
 
 pub fn default_ide_runner_image() -> String {
-    std::env::var("TYYOJ_IDE_RUNNER_IMAGE")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_IDE_RUNNER_IMAGE.to_string())
+    resolve_sanitized_env("TYYOJ_IDE_RUNNER_IMAGE", DEFAULT_IDE_RUNNER_IMAGE)
 }
 
 pub fn default_ide_network() -> String {
-    std::env::var("TYYOJ_IDE_NETWORK")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| DEFAULT_IDE_NETWORK.to_string())
+    let raw = std::env::var("TYYOJ_IDE_NETWORK").ok();
+    resolve_sanitized_network_name("TYYOJ_IDE_NETWORK", raw.as_deref(), DEFAULT_IDE_NETWORK)
 }
 
 pub fn ide_runner_container_name(name: &str) -> String {
