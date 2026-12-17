@@ -30,18 +30,83 @@ pub mod v2_routes;
 use axum::{
     Router,
     extract::DefaultBodyLimit,
-    http::StatusCode,
-    response::IntoResponse,
+    handler::Handler,
     routing::{get, post, put},
 };
 use sqlx::PgPool;
 
-async fn api_fallback() -> impl IntoResponse {
-    crate::error::sanitized_error(StatusCode::NOT_FOUND, "API route not found")
-}
-
 pub fn create_api_router(pool: PgPool) -> Router {
     Router::new()
+        .route(
+            "/api/v2/site/config",
+            get(crate::branding::get_public_site_config).with_state(pool.clone()),
+        )
+        .route(
+            "/api/site/config",
+            get(crate::branding::get_public_site_config).with_state(pool.clone()),
+        )
+        .route(
+            "/api/v2/admin/branding",
+            put(crate::branding::update_admin_branding).with_state(pool.clone()),
+        )
+        .route(
+            "/api/admin/branding",
+            put(crate::branding::update_admin_branding).with_state(pool.clone()),
+        )
+        .route(
+            "/api/v2/admin/branding/upload",
+            post(crate::branding::upload_branding_asset)
+                .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
+                .with_state(pool.clone()),
+        )
+        .route(
+            "/api/admin/branding/upload",
+            post(crate::branding::upload_branding_asset)
+                .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
+                .with_state(pool.clone()),
+        )
+        .route("/branding/{file}", get(crate::branding::serve_branding_asset))
+        .route(
+            "/logo.webp",
+            get(|| crate::branding::serve_branding_asset(axum::extract::Path("logo.webp".to_string()))),
+        )
+        .route(
+            "/og-image.png",
+            get(|| crate::branding::serve_branding_asset(axum::extract::Path("og-image.png".to_string()))),
+        )
+        .route(
+            "/favicon-32.png",
+            get(|| crate::branding::serve_branding_asset(axum::extract::Path("favicon-32.png".to_string()))),
+        )
+        .route(
+            "/apple-touch-icon.png",
+            get(|| {
+                crate::branding::serve_branding_asset(axum::extract::Path(
+                    "apple-touch-icon.png".to_string(),
+                ))
+            }),
+        )
+        .route(
+            "/icon-192.png",
+            get(|| crate::branding::serve_branding_asset(axum::extract::Path("icon-192.png".to_string()))),
+        )
+        .route(
+            "/icon-512.png",
+            get(|| crate::branding::serve_branding_asset(axum::extract::Path("icon-512.png".to_string()))),
+        )
+        .route("/favicon.ico", get(crate::branding::serve_favicon_ico))
+        .route(
+            "/site.webmanifest",
+            get(crate::branding::serve_site_manifest).with_state(pool.clone()),
+        )
+        .route(
+            "/robots.txt",
+            get(crate::seo::serve_robots_txt).with_state(pool.clone()),
+        )
+        .route(
+            "/sitemap.xml",
+            get(crate::seo::serve_sitemap_xml).with_state(pool.clone()),
+        )
         .route(
             "/api/media/upload",
             post(media::upload_media)
@@ -107,8 +172,8 @@ pub fn create_api_router(pool: PgPool) -> Router {
         .nest("/api/auth", auth_routes::router(pool.clone()))
         .nest("/api/v2/auth", auth_routes::router(pool.clone()))
         .nest("/api/problems", polygon_routes::router(pool.clone()))
-        .nest("/api", v2_routes::router(pool))
-        .fallback(api_fallback)
+        .nest("/api", v2_routes::router(pool.clone()))
+        .fallback_service(crate::seo::render_ssr_html.with_state(pool))
 }
 mod problem_access;
 mod shortnames;

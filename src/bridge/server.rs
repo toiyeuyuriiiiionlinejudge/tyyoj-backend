@@ -54,7 +54,9 @@ fn resolve_env_bridge_key() -> Option<String> {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    non_empty("TYYOJ_BRIDGE_AUTH_KEY").or_else(|| non_empty("BRIDGE_HMAC_SECRET"))
+    non_empty("TYYOJ_BRIDGE_AUTH_KEY")
+        .or_else(|| non_empty("TYYOJ_BRIDGE_SECRET"))
+        .or_else(|| non_empty("BRIDGE_HMAC_SECRET"))
 }
 
 /// Returns `true` if `key` matches one of the hardcoded dev/test fallback bridge keys.

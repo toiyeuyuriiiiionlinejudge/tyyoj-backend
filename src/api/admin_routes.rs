@@ -103,13 +103,7 @@ pub async fn get_dynamic_base_url(pool: &PgPool) -> (String, String) {
     if !trimmed_db.is_empty() {
         return (trimmed_db.clone(), trimmed_db);
     }
-    let fallback = std::env::var("BASE_URL")
-        .or_else(|_| std::env::var("TYYOJ_PUBLIC_URL"))
-        .ok()
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "http://localhost:7729".to_string());
-    (String::new(), fallback)
+    (String::new(), crate::branding::resolve_env_public_base_url())
 }
 
 fn validate_system_base_url(raw: &str) -> Result<String, String> {
@@ -3349,6 +3343,7 @@ async fn update_admin_config(
         let mut cfg = SITE_CONFIG.lock().unwrap();
         *cfg = payload.clone();
     }
+    crate::branding::invalidate_branding_cache();
     let after_snap = super::audit_logs::snapshot_site_settings(&pool).await;
     crate::audit::record_admin_audit_best_effort(
         &pool,

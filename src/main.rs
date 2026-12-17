@@ -13,6 +13,7 @@ use tracing_subscriber::registry::LookupSpan;
 mod api;
 pub mod audit;
 mod auth;
+pub mod branding;
 mod bridge;
 mod db;
 pub mod error;
@@ -22,6 +23,7 @@ pub mod permissions;
 pub mod problems;
 pub mod realtime;
 pub mod security;
+pub mod seo;
 pub mod utils;
 
 /// Visitor collecting tracing event fields into a JSON object map.
@@ -181,6 +183,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Err(e) = tokio::fs::create_dir_all(api::backgrounds::background_storage_dir()).await {
         tracing::warn!(error = %e, "Failed to pre-create background storage directory");
     }
+    if let Err(e) = tokio::fs::create_dir_all(branding::branding_storage_dir()).await {
+        tracing::warn!(error = %e, "Failed to pre-create branding storage directory");
+    }
+
+    branding::sync_env_config_defaults(&pool).await;
 
     if migrate_only && !seed_only {
         info!("Database migrations completed successfully (--migrate-only); exiting.");

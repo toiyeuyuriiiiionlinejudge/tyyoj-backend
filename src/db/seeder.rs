@@ -118,14 +118,17 @@ async fn seed_navbar(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
 /// Resolves initial owner credentials strictly once from `INITIAL_OWNER_*` (or legacy `ADMIN_*` fallback).
 fn resolve_initial_owner_env() -> (String, String, String, bool) {
     let u = std::env::var("INITIAL_OWNER_USERNAME")
+        .or_else(|_| std::env::var("TYYOJ_OWNER_USERNAME"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let e = std::env::var("INITIAL_OWNER_EMAIL")
+        .or_else(|_| std::env::var("TYYOJ_OWNER_EMAIL"))
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     let p = std::env::var("INITIAL_OWNER_PASSWORD")
+        .or_else(|_| std::env::var("TYYOJ_OWNER_PASSWORD"))
         .ok()
         .filter(|s| !s.is_empty());
 
