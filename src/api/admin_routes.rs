@@ -2059,7 +2059,8 @@ async fn update_user_permissions(
 // -------------------------------------------------------------
 // 8. JUDGES & LANGUAGES MANAGEMENT
 // -------------------------------------------------------------
-const ALLOWED_JUDGE_LANGUAGES: &[&str] = &["CPP14", "C11", "PAS", "PP", "PY3", "JAVA"];
+const ALLOWED_JUDGE_LANGUAGES: &[&str] =
+    &["CPP14", "cpp_themis", "C11", "PAS", "PP", "PY3", "JAVA"];
 
 fn is_privileged_judge_operator(user: &AuthUser) -> bool {
     user.is_superuser || matches!(user.admin_tier.as_str(), "owner" | "super_admin")
@@ -2088,14 +2089,18 @@ fn normalize_judge_languages(input: Option<Vec<String>>) -> Result<Vec<String>, 
     };
     let mut out = Vec::new();
     for raw in langs {
-        let up = raw.trim().to_ascii_uppercase();
-        if !ALLOWED_JUDGE_LANGUAGES.contains(&up.as_str()) {
+        let canonical = if raw.trim().eq_ignore_ascii_case("cpp_themis") {
+            "cpp_themis".to_string()
+        } else {
+            raw.trim().to_ascii_uppercase()
+        };
+        if !ALLOWED_JUDGE_LANGUAGES.contains(&canonical.as_str()) {
             return Err(
-                "Invalid supported language. Allowed values: CPP14, C11, PAS, PP, PY3, JAVA.",
+                "Invalid supported language. Allowed values: CPP14, cpp_themis, C11, PAS, PP, PY3, JAVA.",
             );
         }
-        if !out.contains(&up) {
-            out.push(up);
+        if !out.contains(&canonical) {
+            out.push(canonical);
         }
     }
     if out.is_empty() {
@@ -3211,6 +3216,7 @@ async fn list_admin_languages(
                         "short_name": l.get::<String, _>("short_name"),
                         "common_name": l.get::<String, _>("common_name"),
                         "ace_mode": l.get::<String, _>("ace_mode"),
+                        "enabled": true,
                     })
                 })
                 .collect();

@@ -373,6 +373,9 @@ pub async fn ping_ide_runner() -> bool {
 /// Normalizes language identifiers to canonical keys supported by `tyyoj-ide-runner`.
 pub fn canonical_ide_language(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "cpp_themis" | "cpp-themis" | "c++_themis" | "c++14_themis" | "themis" => {
+            Some("cpp_themis")
+        }
         "cpp14" | "c++14" | "cpp" | "c++" => Some("CPP14"),
         "cpp17" | "c++17" => Some("CPP17"),
         "cpp20" | "c++20" => Some("CPP20"),
@@ -1101,5 +1104,12 @@ mod tests {
         let rot1 = rank_candidate_runners(tied, 1);
         assert_eq!(rot0[0].id, Some(10));
         assert_eq!(rot1[0].id, Some(20));
+    }
+
+    #[test]
+    fn recognizes_cpp_themis_in_ide_language_canonicalizer() {
+        assert_eq!(canonical_ide_language("cpp_themis"), Some("cpp_themis"));
+        assert_eq!(canonical_ide_language("CPP_THEMIS"), Some("cpp_themis"));
+        assert_eq!(canonical_ide_language("cpp14"), Some("CPP14"));
     }
 }

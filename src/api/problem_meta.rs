@@ -12,7 +12,15 @@ use tyyoj_shared::difficulty::{
     difficulty_tier_opt, legacy_stars_to_rating, normalize_optional_difficulty_rating,
 };
 
-pub const DEFAULT_ALLOWED_LANGUAGES: &[&str] = &["CPP14", "C11", "PAS", "PP", "PY3", "JAVA"];
+pub const DEFAULT_ALLOWED_LANGUAGES: &[&str] = &[
+    "CPP14",
+    "cpp_themis",
+    "C11",
+    "PAS",
+    "PP",
+    "PY3",
+    "JAVA",
+];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]

@@ -420,10 +420,15 @@ impl BridgeServer {
                         if let Ok(Some((_len, payload))) = read_packet_from_slice(&buf[..n])
                             && let Ok(initial) = decode_packet::<InitialPacket>(&payload)
                         {
-                            let (name, key) = match initial {
+                            let (name, key, supported_languages) = match initial {
                                 InitialPacket::Tagged(msg) => match *msg {
-                                    BridgeMessage::Handshake { name, key, .. } => (name, key),
-                                    _ => ("unknown".into(), "".into()),
+                                    BridgeMessage::Handshake {
+                                        name,
+                                        key,
+                                        supported_languages,
+                                        ..
+                                    } => (name, key, supported_languages),
+                                    _ => ("unknown".into(), "".into(), Vec::new()),
                                 },
                                 InitialPacket::Plain {
                                     name,
@@ -435,7 +440,7 @@ impl BridgeServer {
                                         name,
                                         problems.len()
                                     );
-                                    (name, key)
+                                    (name, key, Vec::new())
                                 }
                             };
 
@@ -489,7 +494,10 @@ impl BridgeServer {
                                 }
                                 return;
                             }
-                            info!("Judge authenticated: {}", judge_name);
+                            info!(
+                                "Judge authenticated: {} (languages: {:?})",
+                                judge_name, supported_languages
+                            );
                             let resp = BridgeMessage::HandshakeResponse {
                                 status: "OK".into(),
                                 message: format!("Welcome judge {}", judge_name),

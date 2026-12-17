@@ -47,6 +47,13 @@ pub fn validate_initial_owner_creds(
 async fn seed_languages(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let languages = [
         ("CPP14", "C++14 (GCC 14)", "cpp14", "C++14", "c_cpp"),
+        (
+            "cpp_themis",
+            "C++ Themis (C++14)",
+            "cpp_themis",
+            "C++14",
+            "c_cpp",
+        ),
         ("C11", "C11 (GCC 14)", "c11", "C11", "c_cpp"),
         ("PAS", "Free Pascal 3.2 (.pas)", "pas", "Pascal", "pascal"),
         ("PP", "Free Pascal 3.2 (.pp)", "pp", "Pascal", "pascal"),

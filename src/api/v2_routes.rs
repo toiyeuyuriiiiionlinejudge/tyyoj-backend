@@ -4566,10 +4566,14 @@ async fn create_submission_inner(
                 payload.contest_key = current.contest_key.clone();
             }
 
+            if payload.language.trim().eq_ignore_ascii_case("cpp_themis") {
+                payload.language = "cpp_themis".to_string();
+            }
+
             if !allowed_languages.is_empty() {
                 let req_lang = payload.language.trim().to_uppercase();
                 let family_lang = match req_lang.as_str() {
-                    "CPP20" | "CPP23" | "CPP" => "CPP14",
+                    "CPP20" | "CPP23" | "CPP" | "CPP_THEMIS" => "CPP14",
                     "C" => "C11",
                     other => other,
                 };
@@ -7016,6 +7020,7 @@ async fn list_languages(State(pool): State<PgPool>) -> impl IntoResponse {
                         "short_name": l.get::<String, _>("short_name"),
                         "common_name": l.get::<String, _>("common_name"),
                         "ace_mode": l.get::<String, _>("ace_mode"),
+                        "enabled": true,
                     })
                 })
                 .collect();

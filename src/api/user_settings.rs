@@ -83,9 +83,10 @@ pub fn is_valid_iana_timezone(tz: &str) -> bool {
     )
 }
 
-/// Normalizes default programming language identifiers to canonical uppercase codes.
+/// Normalizes default programming language identifiers to canonical keys.
 pub fn normalize_default_programming_language(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_uppercase().as_str() {
+        "CPP_THEMIS" | "CPP-THEMIS" | "C++_THEMIS" | "THEMIS" => Some("cpp_themis"),
         "CPP14" | "C++14" | "CPP" | "C++" => Some("CPP14"),
         "CPP17" | "C++17" => Some("CPP17"),
         "CPP20" | "C++20" => Some("CPP20"),
@@ -363,7 +364,7 @@ pub async fn apply_user_settings_update(
     if let Some(ref def_lang) = payload.default_language {
         let Some(dl) = normalize_default_programming_language(def_lang) else {
             return Err(Box::new(bad_req(
-                "Invalid default language. Allowed: CPP14, CPP17, CPP20, C11, PAS, PP, PY3, JAVA, JAVA21.",
+                "Invalid default language. Allowed: CPP14, cpp_themis, CPP17, CPP20, C11, PAS, PP, PY3, JAVA, JAVA21.",
             )));
         };
         default_language = Some(dl.to_string());

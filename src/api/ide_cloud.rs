@@ -198,6 +198,7 @@ fn sanitize_folder(raw: &str) -> Result<String, CloudApiError> {
 fn normalize_language(raw: &str) -> Result<String, CloudApiError> {
     let upper = raw.trim().to_ascii_uppercase();
     match upper.as_str() {
+        "CPP_THEMIS" => Ok("cpp_themis".to_string()),
         "CPP14" | "CPP20" | "C11" | "C" | "PY3" | "JAVA" | "PAS" | "PP" => Ok(upper),
         _ => Err(bad_req_err("Unsupported programming language identifier.")),
     }
