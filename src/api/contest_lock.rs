@@ -333,7 +333,6 @@ pub async fn get_active_contests_tracker(
                    WHERE cp.contest_id = c.id
                      AND s.user_id = $1
                      AND s.contest_id = c.id
-                     AND s.status = 'completed'
                      AND s.verdict = 'AC'
                ) AS solved_count
         FROM contests c
