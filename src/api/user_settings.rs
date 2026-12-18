@@ -147,6 +147,9 @@ pub struct UserSettingsPayload {
     pub current_organization_id: Option<Option<i64>>,
     pub custom_script: Option<String>,
     pub custom_script_enabled: Option<bool>,
+    pub holiday_effects_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub priority_contest_id: Option<Option<i32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,6 +169,8 @@ pub struct OwnerSettingsData {
     pub about: String,
     pub custom_script: String,
     pub custom_script_enabled: bool,
+    pub holiday_effects_enabled: bool,
+    pub priority_contest_id: Option<i32>,
     pub avatar_url: String,
     pub background_url: String,
     pub background_opacity: i16,
@@ -191,6 +196,8 @@ impl Default for OwnerSettingsData {
             about: String::new(),
             custom_script: String::new(),
             custom_script_enabled: false,
+            holiday_effects_enabled: true,
+            priority_contest_id: None,
             avatar_url: String::new(),
             background_url: String::new(),
             background_opacity: 78,
@@ -227,6 +234,7 @@ pub async fn fetch_owner_settings_data(pool: &PgPool, user_id: i32) -> OwnerSett
                COALESCE(p.website_url, '') AS website_url,
                p.language, p.site_theme, p.ace_theme, p.math_engine, p.timezone,
                p.default_language, p.about, p.custom_script, p.custom_script_enabled,
+               p.holiday_effects_enabled, p.priority_contest_id,
                COALESCE(p.avatar_url, '') AS avatar_url,
                COALESCE(p.background_url, '') AS background_url,
                p.background_opacity,
@@ -260,6 +268,8 @@ pub async fn fetch_owner_settings_data(pool: &PgPool, user_id: i32) -> OwnerSett
             about: r.get::<String, _>("about"),
             custom_script: r.get::<String, _>("custom_script"),
             custom_script_enabled: r.get::<bool, _>("custom_script_enabled"),
+            holiday_effects_enabled: r.get::<bool, _>("holiday_effects_enabled"),
+            priority_contest_id: r.get::<Option<i32>, _>("priority_contest_id"),
             avatar_url: r.get::<String, _>("avatar_url"),
             background_url: r.get::<String, _>("background_url"),
             background_opacity: r.get::<i16, _>("background_opacity"),
@@ -426,6 +436,21 @@ pub async fn apply_user_settings_update(
 
     ensure_profile_row(pool, user_id).await;
 
+    if let Some(Some(pcid)) = payload.priority_contest_id {
+        let valid = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM contests WHERE id = $1 AND deleted_at IS NULL AND end_time > NOW())",
+        )
+        .bind(pcid)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(false);
+        if !valid {
+            return Err(Box::new(bad_req(
+                "Selected priority contest was not found or has already ended.",
+            )));
+        }
+    }
+
     if first_name.is_some() || last_name.is_some() {
         let ures = sqlx::query(
             r#"
@@ -460,7 +485,9 @@ pub async fn apply_user_settings_update(
             current_organization_id = CASE WHEN $11 THEN $12 ELSE current_organization_id END,
             display_name_override = COALESCE($13, display_name_override),
             school = COALESCE($14, school),
-            website_url = COALESCE($15, website_url)
+            website_url = COALESCE($15, website_url),
+            holiday_effects_enabled = COALESCE($16, holiday_effects_enabled),
+            priority_contest_id = CASE WHEN $17 THEN $18 ELSE priority_contest_id END
         WHERE user_id = $1
         "#,
     )
@@ -479,6 +506,9 @@ pub async fn apply_user_settings_update(
     .bind(display_name_override)
     .bind(school)
     .bind(website_url)
+    .bind(payload.holiday_effects_enabled)
+    .bind(payload.priority_contest_id.is_some())
+    .bind(payload.priority_contest_id.flatten())
     .execute(pool)
     .await;
 
@@ -612,6 +642,8 @@ async fn build_full_settings_response(pool: &PgPool, user: &AuthUser) -> Respons
             "background_blur": settings.background_blur,
             "custom_script": settings.custom_script,
             "custom_script_enabled": settings.custom_script_enabled,
+            "holiday_effects_enabled": settings.holiday_effects_enabled,
+            "priority_contest_id": settings.priority_contest_id,
             "current_organization_id": settings.current_organization_id,
             "member_organizations": member_orgs,
             "security": {

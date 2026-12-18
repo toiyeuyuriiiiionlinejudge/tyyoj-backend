@@ -860,6 +860,14 @@ pub fn router(pool: PgPool) -> Router {
                 .put(super::user_settings::update_user_settings),
         )
         .route(
+            "/user/priority-contest",
+            put(super::contest_lock::update_priority_contest),
+        )
+        .route(
+            "/user/active-contests-tracker",
+            get(super::contest_lock::get_active_contests_tracker),
+        )
+        .route(
             "/user/settings/password",
             post(super::user_settings::change_user_password),
         )
@@ -1290,18 +1298,34 @@ pub fn router(pool: PgPool) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
         )
         .route("/uploads/init", post(super::uploads::init_chunked_upload))
+        .route("/uploads/sessions", post(super::uploads::init_chunked_upload))
         .route(
             "/uploads/{upload_id}/chunk/{chunk_index}",
             axum::routing::put(super::uploads::upload_chunk_part)
-                .layer(axum::extract::DefaultBodyLimit::max(12 * 1024 * 1024)),
+                .layer(axum::extract::DefaultBodyLimit::max(20 * 1024 * 1024)),
+        )
+        .route(
+            "/uploads/sessions/{upload_id}/chunks/{chunk_index}",
+            axum::routing::put(super::uploads::upload_chunk_part)
+                .layer(axum::extract::DefaultBodyLimit::max(20 * 1024 * 1024)),
         )
         .route(
             "/uploads/{upload_id}/complete",
             post(super::uploads::complete_chunked_upload),
         )
         .route(
+            "/uploads/sessions/{upload_id}/finalize",
+            post(super::uploads::complete_chunked_upload),
+        )
+        .route(
             "/uploads/{upload_id}",
-            axum::routing::delete(super::uploads::cancel_chunked_upload),
+            get(super::uploads::get_upload_session_status)
+                .delete(super::uploads::cancel_chunked_upload),
+        )
+        .route(
+            "/uploads/sessions/{upload_id}",
+            get(super::uploads::get_upload_session_status)
+                .delete(super::uploads::cancel_chunked_upload),
         )
         .with_state(pool)
 }
@@ -1490,6 +1514,8 @@ async fn get_current_user(user: AuthUser, State(pool): State<PgPool>) -> impl In
         "background_blur": settings.background_blur,
         "custom_script": settings.custom_script,
         "custom_script_enabled": settings.custom_script_enabled,
+        "holiday_effects_enabled": settings.holiday_effects_enabled,
+        "priority_contest_id": settings.priority_contest_id,
         "current_organization_id": settings.current_organization_id,
         "permissions": perms,
     });
@@ -1763,6 +1789,7 @@ pub async fn fetch_public_rankings_cached(
 
 // 2. Users
 async fn list_users(
+    headers: HeaderMap,
     State(pool): State<PgPool>,
     Query(params): Query<PaginationQuery>,
 ) -> impl IntoResponse {
@@ -1811,15 +1838,11 @@ async fn list_users(
     };
 
     match fetch_public_rankings_cached(&pool, tab, sort, page, limit, search_raw).await {
-        Some(body) => (
-            StatusCode::OK,
-            [(
-                axum::http::header::CACHE_CONTROL,
-                "public, max-age=15, stale-while-revalidate=30",
-            )],
-            Json(body),
-        )
-            .into_response(),
+        Some(body) => crate::utils::http_cache::json_with_etag(
+            &headers,
+            "public, max-age=15, stale-while-revalidate=30",
+            &body,
+        ),
         None => crate::error::sanitized_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "Failed to query rankings",
@@ -2751,15 +2774,11 @@ async fn list_problems(
         )
         .await
     {
-        return (
-            StatusCode::OK,
-            [(
-                axum::http::header::CACHE_CONTROL,
-                "public, max-age=15, stale-while-revalidate=30",
-            )],
-            Json(body),
-        )
-            .into_response();
+        return crate::utils::http_cache::json_with_etag(
+            &headers,
+            "public, max-age=15, stale-while-revalidate=30",
+            &body,
+        );
     }
 
     let rows = sqlx::query(
@@ -3282,6 +3301,12 @@ async fn get_problem_inner(
                 return StatusCode::from_u16(if viewer.is_some() { 403 } else { 401 })
                     .unwrap()
                     .into_response();
+            }
+            if let Some(cid) = access.current().and_then(|c| c.contest_id)
+                && let Some(lock_resp) =
+                    super::contest_lock::enforce_for_contest_id(&pool, viewer, cid).await
+            {
+                return lock_resp;
             }
             let edit = if let Some(u) = viewer {
                 can_user_edit_problem(&pool, prob_id, p.get("author_id"), u).await
@@ -4718,6 +4743,12 @@ async fn create_submission_inner(
                 Json(serde_json::json!({ "error": "You do not have permission to submit to this contest." })),
             )
                 .into_response();
+        }
+
+        if let Some(lock_resp) =
+            super::contest_lock::enforce_for_contest_id(&pool, Some(&user), cid).await
+        {
+            return lock_resp;
         }
 
         let cp_row = sqlx::query(
@@ -7001,7 +7032,7 @@ async fn resolve_short_url(
 }
 
 // 11. Languages & Navbar
-async fn list_languages(State(pool): State<PgPool>) -> impl IntoResponse {
+async fn list_languages(headers: HeaderMap, State(pool): State<PgPool>) -> impl IntoResponse {
     let rows = sqlx::query(
         "SELECT id, key, name, short_name, common_name, ace_mode FROM languages ORDER BY id ASC",
     )
@@ -7024,7 +7055,12 @@ async fn list_languages(State(pool): State<PgPool>) -> impl IntoResponse {
                     })
                 })
                 .collect();
-            Json(serde_json::json!({ "status": "success", "data": data })).into_response()
+            let body = serde_json::json!({ "status": "success", "data": data });
+            crate::utils::http_cache::json_with_etag(
+                &headers,
+                "public, max-age=60, stale-while-revalidate=120",
+                &body,
+            )
         }
         Err(e) => {
             crate::error::sanitized_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response()

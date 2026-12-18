@@ -10,6 +10,7 @@ pub mod backgrounds;
 pub mod blog;
 pub mod chat;
 pub mod cloudflared;
+pub mod contest_lock;
 pub mod contests;
 pub mod entity_lookup;
 pub mod ide_cloud;

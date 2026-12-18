@@ -1851,6 +1851,10 @@ fn map_contest_list_row(
         "is_organization_private".into(),
         serde_json::json!(c.get::<bool, _>("is_organization_private")),
     );
+    item.insert(
+        "is_official".into(),
+        serde_json::json!(c.get::<bool, _>("is_official")),
+    );
     item.insert("organization_id".into(), serde_json::json!(org_id));
     item.insert(
         "org_short_name".into(),
@@ -1977,7 +1981,7 @@ pub async fn fetch_public_contests_cached(
                    c.system_test_total, c.system_test_completed,
                    c.is_public, c.is_private, c.is_private_users,
                    c.is_organization_private, c.organization_id::bigint AS organization_id, c.access_code, c.disallow_virtual,
-                   c.pinned, c.og_image, c.logo_override_image,
+                   c.is_official, c.pinned, c.og_image, c.logo_override_image,
                    o.short_name AS org_short_name, o.name AS org_name,
                    (SELECT COUNT(*) FROM contest_registrations cr WHERE active_participant(cr.contest_id,cr.user_id) AND cr.contest_id = c.id AND COALESCE(cr.spectate, FALSE) = FALSE) AS participant_count,
                    FALSE AS is_registered,
@@ -2089,15 +2093,11 @@ pub async fn list_contests(
         )
         .await
     {
-        return (
-            StatusCode::OK,
-            [(
-                axum::http::header::CACHE_CONTROL,
-                "public, max-age=15, stale-while-revalidate=30",
-            )],
-            Json(cached),
-        )
-            .into_response();
+        return crate::utils::http_cache::json_with_etag(
+            &headers,
+            "public, max-age=15, stale-while-revalidate=30",
+            &cached,
+        );
     }
 
     let rows = sqlx::query(
@@ -2112,7 +2112,7 @@ pub async fn list_contests(
                c.system_test_total, c.system_test_completed,
                c.is_public, c.is_private, c.is_private_users,
                c.is_organization_private, c.organization_id::bigint AS organization_id, c.access_code, c.disallow_virtual,
-               c.pinned, c.og_image, c.logo_override_image,
+               c.is_official, c.pinned, c.og_image, c.logo_override_image,
                o.short_name AS org_short_name, o.name AS org_name,
                (SELECT COUNT(*) FROM contest_registrations cr WHERE active_participant(cr.contest_id,cr.user_id) AND cr.contest_id = c.id AND COALESCE(cr.spectate, FALSE) = FALSE) AS participant_count,
                EXISTS(SELECT 1 FROM contest_registrations cr2 WHERE active_participant(c.id,$1) AND cr2.contest_id = c.id AND cr2.user_id = $1) AS is_registered,
@@ -2297,6 +2297,12 @@ pub async fn get_contest(
     .await
     {
         return forbidden("This contest is private or restricted.");
+    }
+
+    if let Some(lock_resp) =
+        super::contest_lock::enforce_for_contest_id(&pool, auth_user.as_ref(), cid).await
+    {
+        return lock_resp;
     }
 
     let is_authenticated = auth_user.is_some();
@@ -3413,6 +3419,7 @@ pub async fn create_contest_inner(
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
 
+    crate::utils::redis_cache::invalidate_contests_cache().await;
     crate::realtime::emit_contest_update(Some(&key), "created");
 
     let after_snap = super::audit_logs::snapshot_contest(pool, &key).await;
@@ -3614,6 +3621,12 @@ async fn register_contest_impl(
     .await
     {
         return forbidden("You do not have access permission for this contest.");
+    }
+
+    if let Some(lock_resp) =
+        super::contest_lock::enforce_for_contest_id(&pool, Some(&user), cid).await
+    {
+        return lock_resp;
     }
 
     let is_staff_or_cur = is_contest_staff_or_curator(&pool, cid, &user).await;
@@ -5642,6 +5655,7 @@ pub async fn update_admin_contest(
 
     let final_key = new_key.unwrap_or_else(|| key.clone());
     super::shortnames::changed("contest", cid, &key, &final_key).await;
+    crate::utils::redis_cache::invalidate_contests_cache().await;
     crate::realtime::emit_contest_update(Some(&final_key), "updated");
 
     let after_snap = super::audit_logs::snapshot_contest(&pool, &final_key).await;

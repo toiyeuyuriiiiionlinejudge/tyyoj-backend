@@ -740,7 +740,19 @@ async fn execute_blog_list_query(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let items = hydrate_blog_rows(pool, &rows, viewer).await;
+    let mut items = hydrate_blog_rows(pool, &rows, viewer).await;
+    if !filters.admin_mode {
+        for item in &mut items {
+            if let Some(obj) = item.as_object_mut() {
+                if let Some(content) = obj.get("content").and_then(|v| v.as_str()) {
+                    let truncated: String = content.chars().take(360).collect();
+                    obj.insert("content".into(), Value::String(truncated));
+                }
+                obj.remove("base_content");
+                obj.remove("translations");
+            }
+        }
+    }
     let total_pages = ((total + per_page - 1) / per_page).max(1);
     let has_next = (offset + rows.len() as i64) < total;
 
@@ -890,15 +902,11 @@ pub async fn list_blogs(
         })
         .await
         {
-            return (
-                StatusCode::OK,
-                [(
-                    axum::http::header::CACHE_CONTROL,
-                    "public, max-age=15, stale-while-revalidate=30",
-                )],
-                Json(cached),
-            )
-                .into_response();
+            return crate::utils::http_cache::json_with_etag(
+                &headers,
+                "public, max-age=15, stale-while-revalidate=30",
+                &cached,
+            );
         }
     }
 
